@@ -31,9 +31,9 @@ or anywhere, and **edges** with public addresses that answer https and relay to 
   across, with a public yes/no lookup of a single address and signed requests for the rest; or
   open federation, where every instance finds every other by its name, with a block list.
 - **A cluster**: replicated logs per collection, node control (which node keeps what), links
-  between nodes over QUIC with the cluster's own CA, routes through nodes, the files service on
-  several nodes (a leader and replicas, a node takes over), edges that cache, logs shipped to one
-  place.
+  between nodes over QUIC with the cluster's own CA, routes through nodes (a machine in a private
+  network that sees only one node joins through it), the files service on several nodes (a
+  leader and replicas, a node takes over), edges that cache, logs shipped to one place.
 
 ## Install
 

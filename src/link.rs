@@ -439,9 +439,14 @@ impl Link {
             (None, Frame::Join { .. }) if routed => return Err(refuse("no joins through other nodes".into())),
             (None, Frame::Join { node, token, public_key }) => {
                 let handler = self.joins.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let handler = handler.ok_or_else(|| refuse("this node takes no joins".into()))?;
-                let grant = handler(JoinRequest { node: node.clone(), token, public_key }).map_err(&refuse)?;
-                write_frame(&mut send, &Frame::Joined { cert_pem: grant.cert_pem, ca_pem: grant.ca_pem, node: grant.node, by: self.me.0.clone() }).await?;
+                let req = JoinRequest { node: node.clone(), token, public_key };
+                let grant = match handler {
+                    Some(h) => JoinGrant { by: self.me.0.clone(), ..h(req).map_err(&refuse)? },
+                    // a node that reaches only this one (a private network behind it): the join goes
+                    // on to the node that takes joins, over this node's link to it
+                    None => self.pass_join(req).await.map_err(&refuse)?,
+                };
+                write_frame(&mut send, &Frame::Joined { cert_pem: grant.cert_pem, ca_pem: grant.ca_pem, node: grant.node, by: grant.by }).await?;
                 send.finish().map_err(err)?;
                 // The new node closes the connection once it has the answer.
                 let _ = tokio::time::timeout(IDLE, conn.closed()).await;
@@ -771,6 +776,10 @@ impl Link {
                 return;
             }
             Ok(Frame::Ping { n }) => Frame::Pong { n },
+            Ok(Frame::Call { body }) if body.get("osada_takes_joins").is_some() => {
+                Frame::Reply { body: serde_json::json!({ "takes_joins": self.takes_joins() }) }
+            }
+            Ok(Frame::Call { body }) if body.get("osada_join").is_some() => Frame::Reply { body: self.passed_join(peer, &body["osada_join"]) },
             Ok(Frame::Call { body }) => {
                 let handler = self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 match handler {
@@ -782,6 +791,41 @@ impl Link {
         };
         if write_frame(&mut send, &reply).await.is_ok() {
             let _ = send.finish();
+        }
+    }
+
+    /// A join that came to this node, which takes none: to the node that does, among those there is
+    /// a link to (direct or routed), and its answer back. The token is checked there as ever.
+    async fn pass_join(&self, req: JoinRequest) -> Result<JoinGrant, String> {
+        for p in self.peers() {
+            match self.call(&p, serde_json::json!({ "osada_takes_joins": true })).await {
+                Ok(v) if v["takes_joins"] == serde_json::json!(true) => {}
+                _ => continue,
+            }
+            let body = serde_json::json!({ "osada_join": { "node": req.node, "token": req.token, "public_key": req.public_key } });
+            let v = self.call(&p, body).await.map_err(|e| format!("passing the join on to {p}: {e}"))?;
+            if let Some(e) = v["error"].as_str() {
+                println!("{}: the join of {:?} passed on to {p}: refused: {e}", self.me, req.node);
+                return Err(e.to_string());
+            }
+            let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+            println!("{}: the join of {:?} passed on to {p}: let in", self.me, req.node);
+            return Ok(JoinGrant { cert_pem: s("cert_pem"), ca_pem: s("ca_pem"), node: s("node"), by: s("by") });
+        }
+        Err("this node takes no joins, and no node it has a link to does".into())
+    }
+
+    /// A join another node of the cluster passes on ([`Link::pass_join`]).
+    fn passed_join(&self, from: &NodeId, j: &serde_json::Value) -> serde_json::Value {
+        let handler = self.joins.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(handler) = handler else { return serde_json::json!({ "error": "this node takes no joins" }) };
+        let s = |k: &str| j[k].as_str().unwrap_or_default().to_string();
+        match handler(JoinRequest { node: s("node"), token: s("token"), public_key: s("public_key") }) {
+            Ok(g) => {
+                println!("{}: a join passed on by {from}", self.me);
+                serde_json::json!({ "cert_pem": g.cert_pem, "ca_pem": g.ca_pem, "node": g.node, "by": self.me.0 })
+            }
+            Err(e) => serde_json::json!({ "error": e }),
         }
     }
 
@@ -1478,6 +1522,42 @@ mod tests {
         edge.ping(&n("home")).await.unwrap();
         until("home to see edge", || home.peers() == [n("edge")]).await;
         home.ping(&n("edge")).await.unwrap();
+    }
+
+    /// A node that reaches only a node of the cluster without the CA (a private network behind
+    /// it) joins through it: the join goes on to the CA's node and the answer comes back.
+    #[tokio::test]
+    async fn a_join_passed_on_by_another_node() {
+        let ca = Arc::new(Ca::new().unwrap());
+        let home = node(&ca, "home");
+        let gw = node(&ca, "gw");
+        let issuer = ca.clone();
+        home.take_joins(Arc::new(move |req: JoinRequest| {
+            if req.token != "s3cret" {
+                return Err("unknown or used token".into());
+            }
+            let key = P256PublicKey::from_hex(&req.public_key).map_err(|e| e.to_string())?;
+            let cert_pem = issuer.issue_for(&req.node, &key).map_err(|e| e.to_string())?;
+            Ok(JoinGrant { cert_pem, ca_pem: issuer.cert_pem.clone(), node: req.node.clone(), by: String::new() })
+        }));
+        let fp = ca.fingerprint().unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let req = |token: &str| JoinRequest { node: "branch".into(), token: token.into(), public_key: hex::encode(key.public_key_raw()) };
+        // gw has no link yet: nobody to pass it on to
+        let e = request_join(gw.local_addr().unwrap(), &fp, req("s3cret")).await.unwrap_err();
+        assert!(e.0.contains("no node it has a link to"), "{e}");
+        gw.dial(&n("home"), home.local_addr().unwrap()).await.unwrap();
+        let e = request_join(gw.local_addr().unwrap(), &fp, req("guess")).await.unwrap_err();
+        assert!(e.0.contains("unknown or used token"), "{e}");
+        let grant = request_join(gw.local_addr().unwrap(), &fp, req("s3cret")).await.unwrap();
+        assert_eq!(grant.by, "home");
+        assert_eq!(grant.node, "branch");
+        // with it a link to gw, the only node it reaches
+        let cert = NodeCert { node: grant.node, cert_pem: grant.cert_pem, key_pem: key.serialize_pem(), ca_pem: grant.ca_pem };
+        let branch = Link::bind(&cert.tls().unwrap(), local()).unwrap();
+        branch.spawn_accept();
+        branch.dial(&n("gw"), gw.local_addr().unwrap()).await.unwrap();
+        branch.ping(&n("gw")).await.unwrap();
     }
 
     /// The join the other way round: the new node waits, the CA's node dials it.

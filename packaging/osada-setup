@@ -17,8 +17,9 @@
 #       --edge a certificate for it
 #   osada-setup token --name <node> [--at <its address>] [--roles edge-http,idp,store,blob,worker] [--hours 1]
 #       on the first node: a one-time token for another node; with --at the first node dials it (for
-#       the join and from then on), without it the new node dials the first node (node --peer)
-#   osada-setup node --name <node> --token <token> [--edge] [--peer <first node>@<host>:7441] [--link 0.0.0.0:7441]
+#       the join and from then on), without it the new node dials the first node, or any node of the
+#       cluster it reaches (node --peer: a machine in a private network that sees only that node)
+#   osada-setup node --name <node> --token <token> [--edge] [--peer <a node>@<host>:<its link port>] [--link 0.0.0.0:7441]
 #       another machine joins the cluster; --edge: it answers the public names (443, 80)
 #   osada-setup cert --names osada.example.org[,more.example.org] [--cert osada] [--issuer-node <edge>]
 #       on the first node: a certificate for the public names (Let's Encrypt), issued by an edge and
@@ -423,7 +424,8 @@ token)
         if [ -n "$AT" ]; then
             echo "  this node now dials $NAME at $at (and keeps doing so: osada dial --data $data/node lists it)"
         else
-            echo "  without --at, $NAME must reach this node itself (--peer); for an edge, --at <its address> is simpler"
+            echo "  without --at, $NAME dials a node itself (--peer): this one, or any node of the cluster it reaches"
+            echo "  (in a private network: the node it sees there, which passes the join on); for an edge, --at <its address> is simpler"
         fi
         say "on $NAME, as root:"
         edge=""

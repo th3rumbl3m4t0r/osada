@@ -74,6 +74,10 @@ install -Dm644 -t %{buildroot}%{_datadir}/osada maildot-webmail-*.zip
 %{_datadir}/osada/maildot-webmail-*.zip
 
 %changelog
+* Sun Nov 29 2026 osada <packages@repo.th3rumbl3.com> - 0.3.1-1
+- a machine that reaches only one node of the cluster (a private network) joins through it: that
+  node passes the join on to the first node; INSTALL.md: such machines, routes through nodes
+
 * Sun Nov 29 2026 osada <packages@repo.th3rumbl3.com> - 0.3.0-2
 - the program 0.3.0 itself: 0.3.0-1 had 0.2.0-4's by mistake (its build had failed unseen)
 

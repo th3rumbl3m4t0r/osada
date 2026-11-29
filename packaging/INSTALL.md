@@ -101,6 +101,14 @@ add its addresses to the public name's DNS (admin → dns shows what is missing)
 the first node cannot reach but that can reach the first node: `token` without `--at`, then on the
 node `osada-setup node … --peer <first node's name>@<its address>:7441` (UDP 7441 open there).
 
+A machine in a private network that reaches only one node of the cluster (and maybe nothing
+else, not even the internet): `token` without `--at`, then on the machine `osada-setup node …
+--peer <that node>@<its address in that network>:<its link port>` (7441; 7442 for the edge on
+the first node's machine). That node passes the join on to the first node, and the other nodes
+reach the new one through it (routes through nodes: admin → nodes draws them). Without a way to
+the repository, copy the packages over and install the files: `dnf install ./osada-<version>.el10.x86_64.rpm`,
+`apt-get install ./osada_<version>_amd64.deb`.
+
 The first node's pages straight on a local network (plain http, no edge between):
 `osada-setup first --http 0.0.0.0:80 …`. A first node without an edge of its own: an edge on
 another machine (above), DNS, then on the first node
@@ -170,6 +178,9 @@ a sync timer) should be stopped once the mailboxes are adopted: osada does it no
   a link: the edges reach each other directly (certificates, sites on another node).
 - `--peer name@host:port` makes a node dial that address itself (as the first node's
   `OSADA_PEERS`).
+- Nodes without a link between them reach each other **through other nodes**: every node tells
+  the others which links it has, and each finds the shortest way (a node's card in admin → nodes:
+  its uplinks, "no default route", and per link prefer / normal / backup / off).
 
 ## The edges, files and logs
 
