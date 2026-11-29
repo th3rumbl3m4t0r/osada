@@ -230,6 +230,33 @@ try:
     v = j(b)
     check("/api/backup: both, each with its snapshots and runs", {n["name"]: len(n["snapshots"]) for n in v.get("nightly", [])} == {"nightly": 2, "files-only": 1} and {r["name"] for r in v.get("runs", [])} == {"nightly", "files-only"}, b[:500])
 
+    # 4b. (Round 26) alice's home moved into a storage group (a mirror of home and n1): the files-only
+    # backup reads it from the group; a second run links it
+    pl = j(api("GET", "/api/admin/overview", None, admin)[1])["placement"]
+    for nd in pl["nodes"].values():
+        if "blob" not in nd["roles"]:
+            nd["roles"].append("blob")
+    pl["storage_groups"] = {"mirror2": {"data": 1, "parity": 1, "nodes": sorted(pl["nodes"])}}
+    c, b = api("POST", "/api/admin/placement", pl, admin)
+    check("a storage group: a mirror of home and n1", c == 200, b[:300])
+    time.sleep(2)
+    c, b = api("POST", "/api/files/stores/move", {"owner": "u:alice", "to": "mirror2"}, admin)
+    check("alice's home moved into it", c == 200, b[:300])
+    mv = wait_for("the move", lambda: (lambda o: o if o and (o.get("moving") or "").startswith(("done", "failed")) else None)(next((x for x in j(api("GET", "/api/files/stores", None, admin)[1]).get("owners", []) if x["owner"] == "u:alice"), None)), 60)
+    check("... done; nothing of it left on home's disk", mv and mv["moving"].startswith("done") and not os.listdir(f"{D}/home/users/alice"), mv)
+    c, b, bk = run("files-only")
+    r4 = [x for x in (bk or {}).get("runs", []) if x["name"] == "files-only"][:1]
+    check("files-only again: ok", r4 and r4[0]["ok"] is True, r4)
+    snaps2 = sorted(x for x in os.listdir(f"{S}/root/box2") if x[:2] == "20")
+    last = f"{S}/root/box2/{snaps2[-1]}"
+    got = {p: open(f"{last}/users/alice/{p}").read() if os.path.exists(f"{last}/users/alice/{p}") else None for p in ["a.txt", "docs/b.txt"]}
+    check("... alice's files in the snapshot, read from the group", got == {"a.txt": "changed", "docs/b.txt": "bee"}, got)
+    man = j(open(f"{last}/manifest.json").read())
+    check("... in its manifest with their sha256", man.get("files", {}).get("users/alice/a.txt", [0, 0, 0, ""])[3] == hashlib.sha256(b"changed").hexdigest(), man.get("files", {}).get("users/alice/a.txt"))
+    c, b, bk = run("files-only")
+    r5 = [x for x in (bk or {}).get("runs", []) if x["name"] == "files-only"][:1]
+    check("... and once more: linked, not sent", r5 and r5[0]["ok"] is True and r5[0]["uploaded"] == 0 and r5[0]["linked"] >= 2, r5)
+
     # 5. the admin log: the move, never the key
     c, b = api("POST", "/api/admin/logs/query", {"kind": "admin", "limit": 200}, admin)
     check("the admin log has the move", "storage backup-sftp: added" in b and "moved here" in b and "backups_changed" in b, b[:400])

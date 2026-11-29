@@ -5,13 +5,22 @@ program: on one machine, or spread over several (a **first node** that keeps the
 or anywhere, and **edges** with public addresses that answer https and relay to it over QUIC).
 
 - **Files**: folders per user and per group, versions, sharing with people (by name or UPN,
-  `name@your-domain`) and by public links, sync for the phone app, an editor for text and
-  office documents (LibreOffice in the browser), pictures, previews of many formats.
+  `name@your-domain`) and by public links, sync for the phone app, pictures, previews of many
+  formats; homes and group folders on a node's disk or in a storage group (data and parity
+  pieces over the nodes, sealed at rest).
+- **Editors that save by themselves** and take in what others save meanwhile (a three-way
+  merge): text, Markdown, CSV, rich text, and **the office**, LibreOffice compiled to
+  WebAssembly with its whole interface, for documents, spreadsheets, presentations and drawings
+  (Word, Excel, PowerPoint and OpenDocument files), merged by sheet, row and cell, paragraph and
+  table, slide and shape. Basic and VBA macros run when the person says so (osada's own build
+  of the engine, `deploy/office-engine/`).
+- **A desktop app** for EL9 and EL10 (`osada-desktop`, Electron): your osada in a window of its
+  own, and the same office for files on the computer, saving by itself.
 - **Wiki** in several languages, with a built-in guide (`docs/wiki/osada`).
 - **Sign-in**: accounts, groups, organisational units and roles; TOTP and security keys; an
   OpenID Connect provider for other programs (webmail, mail clients, your own apps); sign-in
   from outside limited per account to networks you name; fail2ban-like bans on every edge.
-- **Chat**: rooms and direct messages, live.
+- **Chat**: rooms and direct messages, live, with pictures and files.
 - **Mail** through [Stalwart](https://stalw.art): `osada-setup mail` sets it up whole (the
   domain, Let's Encrypt, the webmail, sign-in through osada); osada keeps the domains and
   mailboxes, every account's UPN is an address of its mailbox, and each person makes the app
@@ -22,7 +31,9 @@ or anywhere, and **edges** with public addresses that answer https and relay to 
   across, with a public yes/no lookup of a single address and signed requests for the rest; or
   open federation, where every instance finds every other by its name, with a block list.
 - **A cluster**: replicated logs per collection, node control (which node keeps what), links
-  between nodes over QUIC with the cluster's own CA, edges that cache, logs shipped to one place.
+  between nodes over QUIC with the cluster's own CA, routes through nodes, the files service on
+  several nodes (a leader and replicas, a node takes over), edges that cache, logs shipped to one
+  place.
 
 ## Install
 
@@ -41,6 +52,10 @@ Then the first node, on one machine with a public address and a name in the DNS:
 
     osada-setup first --edge --public-name osada.example.org --firewall
 
+The desktop app, on Rocky Linux, AlmaLinux and RHEL 9 and 10 (the same repository):
+
+    dnf install -y osada-desktop
+
 The whole guide, every way to start (one machine; nodes in private networks and edges with
 public addresses, in any mix; more nodes), mail, certificates, upgrades:
 [packaging/INSTALL.md](packaging/INSTALL.md), also at https://repo.th3rumbl3.com/. Other Linux
@@ -48,7 +63,8 @@ systems: the tarball there, with the same program and `./osada-setup`.
 
 ## Build
 
-Rust 1.89 or newer (edition 2024), a C compiler (SQLite is built in):
+Rust 1.89 or newer (edition 2024), a C compiler and libclang (SQLite is built in, its bindings
+made with bindgen; on EL: `dnf install gcc clang-devel`):
 
     cargo build --release          # target/release/osada
     cargo test --release --lib     # the unit tests, the cluster simulation among them
@@ -66,7 +82,9 @@ for EL9, EL10 and Fedora, .debs and the apt repository, and their page).
 | `src/` | the node: cluster log, replication, node control, links, the web front, edges, sites, mail admin |
 | `src/osada1/` | files, wiki, sharing, public links, OIDC provider, federation (the modules from 0.1) |
 | `static/`, `static1/` | the pages (vanilla JS, no build step) |
-| `web/zetaoffice/` | the office page (LibreOffice compiled to WebAssembly) |
+| `web/zetaoffice/` | the office page (LibreOffice compiled to WebAssembly): autosave, the merge, macros; `deploy/zetaoffice-site.sh` puts it on a node |
+| `deploy/office-engine/` | the engine's build: LibreOffice for WebAssembly with Basic and VBA (patches to its WASM bridge) |
+| `desktop/` | the desktop app (Electron) and its RPM |
 | `packaging/` | `osada-setup`, the RPM specs and the Debian packaging, the repository's build, INSTALL.md |
 | `deploy/selinux/` | an SELinux policy (not packaged yet) |
 | `docs/` | ARCHITECTURE.md (the design), API.md, OIDC.md, FEDERATION.md, the wiki guide |
@@ -81,4 +99,6 @@ GNU Affero General Public License as published by the Free Software Foundation, 
 License ([LICENSE](LICENSE)). It is distributed in the hope that it will be useful, but WITHOUT
 ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
 PURPOSE. Stalwart, which the `stalwart` package repackages, is its authors' work under the
-AGPL-3.0.
+AGPL-3.0. The office engine is LibreOffice (MPL-2.0) and zetajs (MIT, `web/zetaoffice/`); the
+desktop app bundles Electron (MIT); the Excel files in `tests/data/office28/` come from
+LibreOffice's tests (MPL-2.0).

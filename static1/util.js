@@ -441,3 +441,95 @@ function busy(on) {
   const el = $('#busy');
   if (el) el.hidden = busyN === 0;
 }
+
+/* ---- merging, for the editors that save by themselves (edit.js): what changed here and what
+   changed in the file since the two last agreed ---- */
+
+/* a 53-bit hash of a string, as a key for long things (a paragraph, a slide) */
+function hash53(s) {
+  let a = 0xdeadbeef, b = 0x41c6ce57;
+  for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); a = Math.imul(a ^ c, 2654435761); b = Math.imul(b ^ c, 1597334677); }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
+}
+
+/* where the lists of strings a and b differ: [a0, a1, b0, b1] for a[a0..a1) that became b[b0..b1),
+   in order. Myers' diff between the common head and tail; past `limit` differences the rest of
+   the middle counts as one changed stretch. */
+function diffHunks(a, b, limit) {
+  const hunks = [];
+  let s = 0, ea = a.length, eb = b.length;
+  while (s < ea && s < eb && a[s] === b[s]) s++;
+  while (ea > s && eb > s && a[ea - 1] === b[eb - 1]) { ea--; eb--; }
+  if (s === ea && s === eb) return hunks;
+  const N = ea - s, M = eb - s, runs = [];   // runs: [x, y, n], the same n items at a[s+x], b[s+y]
+  if (N && M) {
+    const max = Math.min(N + M, limit || 2000), off = max + 1, V = new Int32Array(2 * max + 3), trace = [];
+    let D = -1;
+    for (let d = 0; d <= max && D < 0; d++) {
+      for (let k = -d; k <= d; k += 2) {
+        let x = k === -d || (k !== d && V[off + k - 1] < V[off + k + 1]) ? V[off + k + 1] : V[off + k - 1] + 1, y = x - k;
+        while (x < N && y < M && a[s + x] === b[s + y]) { x++; y++; }
+        V[off + k] = x;
+        if (x >= N && y >= M) { D = d; break; }
+      }
+      trace.push(V.slice(off - d, off + d + 1));   // trace[d][k + d]
+    }
+    if (D >= 0) {
+      let x = N, y = M;
+      for (let d = D; d > 0; d--) {
+        const P = trace[d - 1], k = x - y, at = j => P[j + d - 1];
+        const down = k === -d || (k !== d && at(k - 1) < at(k + 1));
+        const pk = down ? k + 1 : k - 1, px = at(pk), py = px - pk;
+        const mx = down ? px : px + 1, my = mx - k;
+        if (x > mx) runs.push([mx, my, x - mx]);
+        x = px; y = py;
+      }
+      if (x > 0) runs.push([0, 0, x]);
+      runs.reverse();
+    }
+  }
+  let pa = 0, pb = 0;
+  for (const [x, y, n] of runs.concat([[N, M, 0]])) {
+    if (x > pa || y > pb) hunks.push([s + pa, s + x, s + pb, s + y]);
+    pa = x + n; pb = y + n;
+  }
+  return hunks;
+}
+
+/* A three-way merge of lists. B: as the two copies last agreed ({items, keys}; keysT: the same
+   base as read back from the file, the same length, for comparing with theirs, when that reads
+   back a little differently from the editor's own copy); M: mine, as it is here; T: theirs, the
+   file now ({items, keys} each). A stretch changed on one side takes that side's version; one
+   both changed goes to both(base items, mine, theirs), mine by default. Returns {out, clashes,
+   ours, at, tOut}: ours, how many stretches kept a change made here (none: the result is theirs);
+   at[i], where mine's item i went (for the cursor); tOut[j], where theirs' item j is in out, when
+   it is there as itself or as mine's copy of it (an unchanged one), for the next base. */
+function merge3(B, M, T, both) {
+  const bt = B.keysT && B.keysT.length === B.keys.length ? B.keysT : B.keys;
+  const hs = diffHunks(B.keys, M.keys).map(x => ({ a0: x[0], a1: x[1], b0: x[2], b1: x[3], m: true }))
+    .concat(diffHunks(bt, T.keys).map(x => ({ a0: x[0], a1: x[1], b0: x[2], b1: x[3], m: false })))
+    .sort((x, y) => x.a0 - y.a0 || (x.a1 - x.a0) - (y.a1 - y.a0));   // an insertion before a change at the same place
+  const out = [], at = new Array(M.items.length), tOut = new Array(T.items.length);
+  let pos = 0, dm = 0, dt = 0, clashes = 0, ours = 0;
+  for (let i = 0; i < hs.length;) {
+    // the changes that overlap (two insertions at the same place do too)
+    const g = [hs[i++]], s = g[0].a0;
+    let e = g[0].a1;
+    while (i < hs.length && (hs[i].a0 < e || (hs[i].a0 === e && s === e && hs[i].a1 === hs[i].a0))) { e = Math.max(e, hs[i].a1); g.push(hs[i++]); }
+    for (; pos < s; pos++) { at[pos + dm] = tOut[pos + dt] = out.length; out.push(M.items[pos + dm]); }
+    let gm = 0, gt = 0, nm = 0, nt = 0;
+    for (const x of g) { if (x.m) { nm++; gm += (x.b1 - x.b0) - (x.a1 - x.a0); } else { nt++; gt += (x.b1 - x.b0) - (x.a1 - x.a0); } }
+    const m0 = s + dm, m1 = e + dm + gm, mine = M.items.slice(m0, m1), theirs = T.items.slice(s + dt, e + dt + gt);
+    let take = mine;
+    const o = out.length;
+    if (!nm) { take = theirs; for (let j = 0; j < theirs.length; j++) tOut[s + dt + j] = o + j; }
+    else { ours++; if (nt) { clashes++; if (both) take = both((B.items || []).slice(s, e), mine, theirs); } }
+    for (let j = m0; j < m1; j++) at[j] = o + Math.min(j - m0, Math.max(0, take.length - 1));
+    for (const x of take) out.push(x);
+    pos = e; dm += gm; dt += gt;
+  }
+  for (; pos < B.keys.length; pos++) { at[pos + dm] = tOut[pos + dt] = out.length; out.push(M.items[pos + dm]); }
+  return { out, clashes, ours, at, tOut };
+}

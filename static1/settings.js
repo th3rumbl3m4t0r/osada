@@ -123,6 +123,15 @@ async function settingsPage() {
         : h('p', { class: 'dim', text: tx('none yet. storage shows up under places in the file list, only for you.') }),
       h('div', { class: 'row' }, btn(tx('add sftp storage'), null, () => mountDialog(null).then(v => { if (v) again(); }), 'primary'))]),
     phones.el,
+    // Round 28: where documents open, for this browser
+    S.me.office ? win(tx('editing documents'), [
+      h('div', {}, ...[['office', tx('in the office: LibreOffice in the browser, everything it has, macros too (needs a big screen and 2 GB of memory)')],
+        ['quick', tx('in the quick editors: light, for phones and small changes (odt, ods, odp, rtf; other formats become a copy)')]].map(([v, label]) => {
+        const r = h('input', { type: 'radio', name: 'editor', value: v, checked: (localStorage.getItem('osada.editor') || 'office') === v });
+        r.addEventListener('change', () => { if (r.checked) { localStorage.setItem('osada.editor', v); toast(tx('documents open {where} now', { where: v === 'office' ? tx('in the office') : tx('in the quick editors') })); } });
+        return h('label', { class: 'chk block' }, r, ' ', label);
+      })),
+      h('p', { class: 'dim', text: tx('both save by themselves and take in what others save meanwhile. the file page has the other one too (edit / quick edit).') })]) : null,
     win(tx('API keys'), [
       keys.length ? h('table', { class: 'x11' }, h('thead', {}, h('tr', {}, ['name', 'folder', 'access', 'expires', 'last used', ''].map(t => h('th', { text: tx(t) })))), h('tbody', {}, keyRows(keys, again, true)))
         : h('p', { class: 'dim', text: tx('none yet. a key lets a program list, download and (if it may edit) upload, move and delete files in one folder.') }),

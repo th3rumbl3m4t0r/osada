@@ -39,8 +39,8 @@ function encodeText(s, enc) {
 /* for the editors: the whole file as it is now, never a copy from the browser's
    cache (which Chromium can piece together from an older, shorter range);
    anything but a full 200 would be saved back cut short */
-async function fetchBytes(url, max) {
-  const r = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+async function fetchBytes(url, max, headers) {
+  const r = await fetch(url, { credentials: 'same-origin', cache: 'no-store', headers: headers || {} });
   if (!r.ok) {
     if (r.status === 401 && window.onUnauthorized) window.onUnauthorized();
     throw new Error(r.status + ' ' + r.statusText);
@@ -125,6 +125,10 @@ class TextEditor {
     this.saved = this.ta.value;
     this.wasDirty = false;
     this.ta.addEventListener('input', () => { this.changed(); if (this.md) this.preview(); });
+    // an input method composing: the text is not to be changed under it
+    this.composing = false;
+    this.ta.addEventListener('compositionstart', () => { this.composing = true; });
+    this.ta.addEventListener('compositionend', () => { this.composing = false; });
     this.ta.addEventListener('keydown', e => this.keys(e));
     const st = () => { cancelAnimationFrame(this.raf); this.raf = requestAnimationFrame(() => this.status()); };
     this.ta.addEventListener('keyup', st);
@@ -222,11 +226,31 @@ class TextEditor {
   }
 
   get dirty() { return this.ta.value !== this.saved; }
+  get busy() { return this.composing; }
   changed() {
     const d = this.dirty;
     if (d !== this.wasDirty) { this.wasDirty = d; this.opts.onChange(d); }
   }
   markSaved(text) { this.saved = text; this.changed(); }
+  /* someone else saved: their text, with the changes made here on top (by line; inside lines
+     both changed, by character: where both changed the same characters, these) */
+  rebase(theirs) {
+    const ta = this.ta, mine = ta.value, r = mergeText(this.saved, mine, theirs);
+    this.saved = theirs;
+    if (r.text !== mine) {
+      const s0 = r.place(ta.selectionStart), s1 = r.place(ta.selectionEnd), top = ta.scrollTop, left = ta.scrollLeft;
+      // only the stretch that differs, so the rest stays as it is
+      let a = 0, e1 = mine.length, e2 = r.text.length;
+      while (a < e1 && a < e2 && mine.charCodeAt(a) === r.text.charCodeAt(a)) a++;
+      while (e1 > a && e2 > a && mine.charCodeAt(e1 - 1) === r.text.charCodeAt(e2 - 1)) { e1--; e2--; }
+      ta.setRangeText(r.text.slice(a, e2), a, e1, 'preserve');
+      ta.setSelectionRange(s0, s1);
+      ta.scrollTop = top;
+      ta.scrollLeft = left;
+      if (this.md) this.preview();
+    }
+    this.changed();
+  }
   text() { return this.eol === '\n' ? this.ta.value : this.ta.value.replace(/\n/g, '\r\n'); }
   status() {
     const v = this.ta.value, p = this.ta.selectionStart;
@@ -239,11 +263,128 @@ class TextEditor {
   destroy() { clearTimeout(this.pt); }
 }
 
-/* ---- the edit page: md / text / csv / rtf / odt / odp, saved with If-Match ---- */
+/* ---- merging text: by line (util.js merge3); lines both sides changed, by character ---- */
+function mergeText(base, mine, theirs) {
+  const B = base.split('\n'), M = mine.split('\n'), T = theirs.split('\n');
+  const r = merge3({ items: B, keys: B }, { items: M, keys: M }, { items: T, keys: T }, (b, m, t) => {
+    const bs = b.join('\n'), ms = m.join('\n'), ts = t.join('\n');
+    if (ms === ts) return m;
+    const cb = bs.split(''), cm = ms.split(''), ct = ts.split('');
+    return merge3({ items: cb, keys: cb }, { items: cm, keys: cm }, { items: ct, keys: ct }).out.join('').split('\n');
+  });
+  const out = r.out, starts = [0];
+  for (let i = 0; i + 1 < out.length; i++) starts.push(starts[i] + out[i].length + 1);
+  const mstarts = [0];
+  for (let i = 0; i + 1 < M.length; i++) mstarts.push(mstarts[i] + M[i].length + 1);
+  /* an offset in mine to the same place in the result: the same column of the line it went to */
+  const place = p => {
+    let lo = 0, hi = M.length - 1;
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (mstarts[mid] <= p) lo = mid; else hi = mid - 1; }
+    const l = Math.min(r.at[lo] === undefined ? out.length - 1 : r.at[lo], out.length - 1);
+    return starts[l] + Math.min(p - mstarts[lo], out[l].length);
+  };
+  return { text: out.join('\n'), clashes: r.clashes, place };
+}
+
+/* ---- saving by itself, every editor: every few seconds what changed goes to the file (If-Match);
+   when someone else saved meanwhile, their file comes in with the changes made here on top (by
+   line, row, paragraph or slide; where both changed the same place, the change made here wins);
+   with nothing to save, a change made elsewhere comes in by itself. The same for two people
+   with it open at once: each one's changes reach the other within a few seconds. ---- */
+const TICK = 5000;
+
+/* io = {max: the file's size limit, dirty(), busy() (not now: a cell or an input method being
+   typed in), flush() (before leaving: what is being typed goes in), pack() -> {bytes, done()}
+   (or null: not saving, see held), rebase(bytes) (async: their file, the changes made here on
+   top)}; show() repaints the titlebar's mark */
+function autosave(loc, path, etag, io, show) {
+  let saving = false, job = Promise.resolve(), failed = '', running = false, told = 0, stopped = false;
+  /* the editing in the files log (Round 27): one line when it opens, one when it closes, the saves
+     between counted there (x-edit-id), not a line each */
+  const edit = { id: null };
+  const opened = () => api('POST', '/api/edit/open', { loc, path }).then(r => { if (!stopped) edit.id = r.id; }).catch(() => {});
+  opened();
+  const mine = () => (edit.id ? { 'x-edit-id': edit.id } : {});
+  const closed = () => {
+    if (!edit.id) return;
+    const id = edit.id;
+    edit.id = null;
+    // as the page goes away a beacon is what still gets out (a fetch with keepalive where there is none)
+    const body = JSON.stringify({ id });
+    // both: whichever gets there closes it (the other finds it closed)
+    if (navigator.sendBeacon) navigator.sendBeacon('/api/edit/close', new Blob([body], { type: 'text/plain' }));
+    fetch('/api/edit/close', { method: 'POST', keepalive: true, credentials: 'same-origin', headers: { 'x-shelf': '1', 'content-type': 'text/plain' }, body }).catch(() => {});
+  };
+  const alive = setInterval(() => { if (edit.id) api('POST', '/api/edit/alive', { id: edit.id }).then(r => { if (r && r.known === false && !stopped) { edit.id = null; opened(); } }).catch(() => {}); }, 60000);
+  const back = e => { if (e.persisted && !stopped && !edit.id) opened(); };
+  window.addEventListener('pagehide', closed);
+  window.addEventListener('pageshow', back);
+  // one thing at a time; the same error again is not shown again
+  const run = f => (job = job.then(f).then(() => { failed = ''; }, e => { if (e.message !== failed) fail(e); failed = e.message; }));
+  // with two people at it the file comes in every few seconds: say so once a minute at most
+  const note = msg => { if (Date.now() - told > 60000) { told = Date.now(); toast(msg, 'warn'); } };
+  async function reload(msg) {
+    const cur = await fetchBytes(U.raw(loc, path), io.max, mine());
+    await io.rebase(cur.bytes);
+    etag = cur.etag;
+    note(msg);
+  }
+  async function save() {
+    for (let tries = 0; io.dirty(); tries++) {
+      const p = await io.pack();
+      if (!p) return;
+      saving = true;
+      show();
+      try {
+        etag = (await putRaw(U.raw(loc, path), p.bytes, { 'if-match': etag, ...mine() })).etag;
+        p.done();
+        return;
+      } catch (e) {
+        if (e.status !== 412 || tries >= 2) throw e;
+      } finally {
+        saving = false;
+        show();
+      }
+      await reload(tx('changed elsewhere meanwhile: your edits went on top of that version'));
+    }
+  }
+  async function tick() {
+    if (io.busy()) return;
+    if (io.dirty()) return save();
+    if (document.hidden) return;
+    const l = await api('GET', U.ls(loc, path));
+    if (l.file && l.file.etag !== etag && !io.busy() && !io.dirty()) await reload(tx('changed elsewhere: reloaded'));
+  }
+  const timer = setInterval(() => { if (running) return; running = true; run(tick).then(() => { running = false; }); }, TICK);
+  const now = () => { if (io.flush) io.flush(); return run(save); };
+  const vis = () => { if (document.hidden) now(); };
+  document.addEventListener('visibilitychange', vis);
+  return {
+    get saving() { return saving; },
+    save: now,
+    leave: url => now().then(() => navigate(url)),
+    stop: () => {
+      stopped = true;
+      clearInterval(timer); clearInterval(alive); document.removeEventListener('visibilitychange', vis);
+      window.removeEventListener('pagehide', closed); window.removeEventListener('pageshow', back);
+      // what is still being saved goes first, then the editing closes
+      job.then(closed, closed);
+    },
+  };
+}
+
+/* ---- the edit page: md / text / csv / rtf / odt / odp, saving by itself ---- */
 async function editPage(loc, path, parts) {
   const ls = await api('GET', U.ls(loc, path));
   if (!ls.file) return { redirect: U.files(loc, path) };
-  const name = ls.file.name, kind = editorOf(name), dir = parentPath(path);
+  const name = ls.file.name, dir = parentPath(path);
+  /* Round 28: documents, spreadsheets, presentations and drawings open in the office (its own page:
+     LibreOffice needs a cross-origin isolated one); ?quick=1 keeps the quick editor */
+  if (officeEdits(name) && new URLSearchParams(location.search).get('quick') !== '1') {
+    location.replace(officeUrl(loc, path, ls.write, U.files(loc, dir)));
+    return { el: h('section', { class: 'win' }, h('div', { class: 'dlg-text dim', text: tx('opening the office…') })), title: name };
+  }
+  const kind = editorOf(name);
   if (!kind) return { redirect: U.view(loc, path) };
   if (!ls.write) return { redirect: U.view(loc, path) };
   if (kind === 'sheet') return sheetPage(loc, path, ls, parts);
@@ -252,17 +393,27 @@ async function editPage(loc, path, parts) {
   // documents (rtf, odt) in the document editor (rich.js), presentations (odp) in the slide editor (slides.js), the rest as text
   const rich = kind === 'rtf' || kind === 'odt' || kind === 'odp';
   const x = rich || kind === 'csv' ? await parts.hold(kind) : {};
-  const doc = kind === 'odt' ? await x.ODT.parse(bytes) : kind === 'rtf' ? x.RTF.parse(x.RTF.bytesToString(bytes)) : kind === 'odp' ? await x.ODP.parse(bytes) : null;
+  const parse = b => (kind === 'odt' ? x.ODT.parse(b) : kind === 'rtf' ? x.RTF.parse(x.RTF.bytesToString(b)) : kind === 'odp' ? x.ODP.parse(b) : null);
+  const doc = await parse(bytes);
 
   const host = h('div', { class: 'edit-host edit-' + kind });
   const mark = h('span', { class: 'dirty', text: '' });
-  const saveBtn = btn(tx('save'), tx('save (ctrl+s)'), () => save(), 'primary');
+  // saving is held back (it would drop something, or lose characters): this saves anyway
+  const saveBtn = btn(tx('save'), tx('save (ctrl+s)'), () => { held = ''; lostOk = true; saver.save(); }, 'primary');
+  saveBtn.hidden = true;
   const encSel = h('select', { title: tx('text encoding of the file') });
   const note = h('div', { class: 'note warn', hidden: true });
-  let ed = null, enc = 'utf-8', bom = false, statusText = '', lostOk = false, saving = false;
+  let ed = null, enc = 'utf-8', bom = false, statusText = '', lostOk = false, held = '', saver = null;
+  // what this copy and the file last agreed on: csv rows; documents' and slides' keys (and the bytes, for how they read back)
+  let base = null;
 
-  const onChange = d => { mark.textContent = d ? '* ' + tx('modified') : ''; saveBtn.disabled = !d; };
+  const show = () => {
+    mark.textContent = saver && saver.saving ? tx('saving…') : held ? tx('not saved') : ed && ed.dirty ? '* ' + tx('modified') : '';
+    saveBtn.hidden = !held;
+  };
+  const onChange = () => show();
   const onStatus = t => { statusText = t; setStatus((!rich ? enc + (bom ? ' bom' : '') + ' | ' : '') + t); };
+  const text = b => { let t = decodeBytes(b, enc).text; if (t.startsWith('\uFEFF')) t = t.slice(1); return t; };
 
   function load(forceEnc) {
     if (ed && ed.destroy) ed.destroy();
@@ -271,77 +422,72 @@ async function editPage(loc, path, parts) {
         : new x.DocEditor(host, doc, { onChange, format: kind === 'rtf' ? x.RTF_FORMAT : x.ODT_FORMAT });
       const lost = Object.keys(ed.lost);
       if (lost.length) { note.hidden = false; note.textContent = tx('this file has {what}: the editor does not keep them, saving drops them.', { what: lost.map(k => tx(k)).join(', ') }); }
+      base = ed.snapshot();   // as opened: the editor's copy reads as the file does
+      base.keysT = base.keys;
       onStatus(kind);
       return;
     }
     const d = decodeBytes(bytes, forceEnc);
     enc = d.enc;
-    let text = d.text;
-    bom = text.startsWith('\uFEFF');
-    if (bom) text = text.slice(1);
-    encSel.replaceChildren(...['utf-8'].concat(LEGACY).map(x => h('option', { value: x, text: x })));
+    let t = d.text;
+    bom = t.startsWith('\uFEFF');
+    if (bom) t = t.slice(1);
+    encSel.replaceChildren(...['utf-8'].concat(LEGACY).map(e => h('option', { value: e, text: e })));
     encSel.value = enc;
-    if (kind === 'csv') ed = new x.CsvGrid(host, text, { name, onChange, onStatus });
-    else ed = new TextEditor(host, text, { md: kind === 'md', onChange, onStatus, imgBase: '/api/raw/' + loc + encP(dir) + '/', linkBase: '/view/' + loc + encP(dir) + '/' });
+    if (kind === 'csv') { ed = new x.CsvGrid(host, t, { name, onChange, onStatus }); base = ed.snapshot(); }
+    else ed = new TextEditor(host, t, { md: kind === 'md', onChange, onStatus, imgBase: '/api/raw/' + loc + encP(dir) + '/', linkBase: '/view/' + loc + encP(dir) + '/' });
     if (ed.status) ed.status();
-    onChange(false);
+    show();
     if (!forceEnc && enc !== 'utf-8') toast(tx('not UTF-8: opened as {enc}, pick another encoding if it looks wrong', { enc }), 'warn');
   }
   encSel.addEventListener('change', async () => {
     if (ed.dirty && !(await confirmBox(tx('encoding'), tx('reload the file as {enc}? the changes are lost.', { enc: encSel.value }), tx('reload'), true))) { encSel.value = enc; return; }
+    lostOk = false;
+    held = '';
     load(encSel.value);
   });
 
-  async function save(force) {
-    if (saving || (!ed.dirty && !force)) return;
-    const lost = rich ? Object.keys(ed.lost) : [];
-    if (lost.length && !lostOk) {
-      if (!(await confirmBox(tx('save'), tx('saving drops the {what} in this file. save anyway?', { what: lost.map(k => tx(k)).join(', ') }), tx('save'), true))) return;
+  /* what goes to the file now, and what to note once it is stored */
+  async function pack() {
+    if (held) return null;
+    if (rich) {
+      const lost = Object.keys(ed.lost);
+      if (lost.length && !lostOk) {
+        if (!(await confirmBox(tx('save'), tx('saving drops the {what} in this file. save anyway?', { what: lost.map(k => tx(k)).join(', ') }), tx('save'), true))) { held = 'lost'; show(); return null; }
+        lostOk = true;
+      }
+      // the copy and the file it makes, at the same moment (typing may go on meanwhile)
+      const rev = ed.rev, snap = ed.snapshot(), made = await ed.file(snap);
+      const out = typeof made === 'string' ? new TextEncoder().encode(made) : made;   // rtf is text (ASCII)
+      return { bytes: out, done: () => { base = Object.assign(snap, { bytes: out }); if (ed.rev === rev) ed.markSaved(); } };
+    }
+    const snap = kind === 'csv' ? ed.snapshot() : ed.ta.value, depth = kind === 'csv' ? ed.undos.length : 0;
+    const r = encodeText((bom ? '\uFEFF' : '') + ed.text(), enc);
+    if (r.lost && !lostOk) {
+      if (!(await confirmBox(tx('encoding'), tx('{n} characters cannot be stored in {enc} and would become "?". save anyway? (or switch the encoding to utf-8)', { n: r.lost, enc }), tx('save'), true))) { held = 'enc'; show(); return null; }
       lostOk = true;
     }
-    const snap = ed.ta ? ed.ta.value : null;   // what "saved" means if typing goes on during the upload
-    const mark = () => (ed.ta ? ed.markSaved(snap) : ed.markSaved());
-    let body = await ed.text();
-    if (!rich) {
-      const r = encodeText((bom ? '\uFEFF' : '') + body, enc);
-      if (r.lost && !(await confirmBox(tx('encoding'), tx('{n} characters cannot be stored in {enc} and would become "?". save anyway? (or switch the encoding to utf-8)', { n: r.lost, enc }), tx('save'), true))) return;
-      body = r.bytes;
-    }
-    saving = true;
-    saveBtn.disabled = true;
-    busy(true);
-    let conflict = false;
-    try {
-      const r = await putRaw(U.raw(loc, path), body, { 'if-match': force ? '*' : etag });
-      etag = r.etag;
-      bytes = body instanceof Uint8Array ? body : new TextEncoder().encode(body);
-      mark();
-      toast(tx('saved'));
-    } catch (e) {
-      if (e.status === 412) conflict = true; else fail(e);
-    } finally {
-      saving = false;
-      busy(false);
-      saveBtn.disabled = !ed.dirty;
-    }
-    if (!conflict) return;
-    const how = await dialog({
-      title: tx('conflict'), body: h('div', { class: 'dlg-text', text: tx('{name} was changed by someone else since you opened it.', { name }) }),
-      buttons: [{ label: tx('cancel'), value: null }, { label: tx('save as a copy'), value: 'copy' }, { label: tx('overwrite theirs'), value: 'over', danger: true, primary: true }],
-    });
-    if (how === 'over') return save(true);
-    if (how !== 'copy') return;
-    const ext = extOf(name);
-    const copy = await dialogAsk(tx('save as a copy'), tx('name'), tx('{name} (copy)', { name: stem(name) }) + (ext ? '.' + ext : ''), tx('save'), async v => {
-      const bad = checkName(v);
-      if (bad) return bad;
-      await putRaw(U.raw(loc, joinPath(dir, v)) + '?mode=new', body);
-    });
-    if (copy) {
-      mark();
-      navigate(U.edit(loc, joinPath(dir, copy)), true);
-    }
+    return { bytes: r.bytes, done: () => { if (kind === 'csv') { base = snap; ed.storedAt(depth); } else ed.markSaved(snap); } };
   }
+
+  /* someone else saved: their file, with the changes made here on top */
+  async function rebase(b) {
+    if (kind === 'csv') { base = ed.rebase(text(b), base); return; }
+    if (!rich) { ed.rebase(text(b).replace(/\r\n/g, '\n')); return; }
+    const theirs = await parse(b);
+    if (!base.keysT && base.bytes) base.read = await parse(base.bytes);   // how what was saved reads back, for comparing with theirs
+    base = ed.rebase(theirs, base);
+  }
+
+  load();
+  saver = autosave(loc, path, etag, {
+    max,
+    dirty: () => !!(ed && ed.dirty) && !held,
+    busy: () => !!(ed && ed.busy),
+    flush: () => { if (ed.flush) ed.flush(); },
+    pack, rebase,
+  }, show);
+  bytes = null;
 
   /* a copy as docx: downloaded, or saved next to it */
   async function exportDocx() {
@@ -369,71 +515,35 @@ async function editPage(loc, path, parts) {
 
   const el = h('section', { class: 'win editwin' },
     h('div', { class: 'titlebar' }, h('span', { class: 'grip', text: '::' }), crumbs(loc, ls.root_name, path, false), mark,
-      h('span', { class: 'spacer' }), kind === 'odp' ? btn(tx('export .pptx'), tx('a copy in the PowerPoint format'), () => exportPptx().catch(fail))
-        : rich ? btn(tx('export .docx'), tx('a copy in the Word format'), () => exportDocx().catch(fail)) : encSel, saveBtn,
-      btn(tx('view'), tx('view'), () => navigate(U.view(loc, path))),
-      btn(tx('close'), tx('back to the folder'), () => navigate(splitPath(path).length ? U.files(loc, dir) : '/shared'))),
+      h('span', { class: 'spacer' }), h('span', { class: 'dim', text: tx('saves by itself') }), saveBtn,
+      kind === 'odp' ? btn(tx('export .pptx'), tx('a copy in the PowerPoint format'), () => exportPptx().catch(fail))
+        : rich ? btn(tx('export .docx'), tx('a copy in the Word format'), () => exportDocx().catch(fail)) : encSel,
+      btn(tx('view'), tx('view'), () => saver.leave(U.view(loc, path))),
+      btn(tx('close'), tx('back to the folder'), () => saver.leave(splitPath(path).length ? U.files(loc, dir) : '/shared'))),
     note, host);
-  load();
   return {
     el, cls: 'fill', title: name,
     status: '',
-    dirty: () => !!(ed && ed.dirty),
-    save: () => save(),
-    destroy: () => { if (ed && ed.destroy) ed.destroy(); },
+    autosaves: true,
+    dirty: () => !!(ed && ed.dirty) || !!(saver && saver.saving),
+    save: () => { if (held) { held = ''; lostOk = true; } return saver.save(); },
+    destroy: () => { saver.stop(); if (ed && ed.destroy) ed.destroy(); },
     shown: () => { onStatus(statusText); if (ed.focus) ed.focus(); else (ed.page || ed.scroll).focus(); },
   };
 }
 
-/* ---- the sheet page: ods, saved on its own every few seconds ---- */
+/* ---- the sheet page: ods, saving by itself the same way (merged by cell) ---- */
 const SHEET_MAX = 32 << 20;
-const SHEET_TICK = 5000;
 async function sheetPage(loc, path, ls, parts) {
   const name = ls.file.name, dir = parentPath(path);
-  let { bytes, etag } = await fetchBytes(U.raw(loc, path), SHEET_MAX);
+  const { bytes, etag } = await fetchBytes(U.raw(loc, path), SHEET_MAX);
   const { SheetGrid } = await parts.hold('sheet');
   const host = h('div', { class: 'edit-host edit-sheet' });
   const mark = h('span', { class: 'dirty', text: '' });
-  let grid = null, statusText = '', saving = false, job = Promise.resolve(), failed = '';
+  let grid = null, statusText = '', saver = null;
 
-  const show = () => { mark.textContent = saving ? tx('saving…') : grid && grid.dirty ? '* ' + tx('modified') : ''; };
+  const show = () => { mark.textContent = saver && saver.saving ? tx('saving…') : grid && grid.dirty ? '* ' + tx('modified') : ''; };
   const onStatus = t => { statusText = t; setStatus(t); };
-  // one thing at a time; the same error again is not shown again
-  const run = f => (job = job.then(f).then(() => { failed = ''; }, e => { if (e.message !== failed) fail(e); failed = e.message; }));
-
-  /* their file, with the cells changed here on top */
-  async function reload(msg) {
-    const cur = await fetchBytes(U.raw(loc, path), SHEET_MAX);
-    await grid.rebase(cur.bytes);
-    etag = cur.etag;
-    toast(msg, 'warn');
-  }
-
-  async function save() {
-    for (let tries = 0; grid.dirty; tries++) {
-      const out = await grid.pack();
-      saving = true;
-      show();
-      try {
-        etag = (await putRaw(U.raw(loc, path), out.bytes, { 'if-match': etag })).etag;
-        grid.stored(out);
-        return;
-      } catch (e) {
-        if (e.status !== 412 || tries >= 2) throw e;
-      } finally {
-        saving = false;
-        show();
-      }
-      await reload(tx('changed elsewhere meanwhile: your edits went on top of that version'));
-    }
-  }
-
-  async function tick() {
-    if (grid.dirty) return save();
-    if (document.hidden) return;
-    const l = await api('GET', U.ls(loc, path));
-    if (l.file && l.file.etag !== etag) await reload(tx('changed elsewhere: reloaded'));
-  }
 
   /* a copy as xlsx: downloaded, or saved next to it */
   async function exportXlsx() {
@@ -447,25 +557,29 @@ async function sheetPage(loc, path, ls, parts) {
   }
 
   grid = await SheetGrid.open(host, bytes, { name, onChange: show, onStatus });
-  bytes = null;
-  const timer = setInterval(() => run(tick), SHEET_TICK);
-  const vis = () => { if (document.hidden) run(save); };
-  document.addEventListener('visibilitychange', vis);
-  const leave = url => run(save).then(() => navigate(url));
+  saver = autosave(loc, path, etag, {
+    max: SHEET_MAX,
+    dirty: () => grid.dirty,
+    busy: () => !!grid.edit,
+    flush: () => { if (grid.edit) grid.commit(true); },
+    pack: async () => { const out = await grid.pack(); return { bytes: out.bytes, done: () => grid.stored(out) }; },
+    rebase: b => grid.rebase(b),
+  }, show);
 
   const el = h('section', { class: 'win editwin' },
     h('div', { class: 'titlebar' }, h('span', { class: 'grip', text: '::' }), crumbs(loc, ls.root_name, path, false), mark,
       h('span', { class: 'spacer' }), h('span', { class: 'dim', text: tx('saves by itself') }),
       btn(tx('export .xlsx'), tx('a copy in the Excel format'), () => exportXlsx().catch(fail)),
-      btn(tx('view'), tx('view'), () => leave(U.view(loc, path))),
-      btn(tx('close'), tx('back to the folder'), () => leave(splitPath(path).length ? U.files(loc, dir) : '/shared'))),
+      btn(tx('view'), tx('view'), () => saver.leave(U.view(loc, path))),
+      btn(tx('close'), tx('back to the folder'), () => saver.leave(splitPath(path).length ? U.files(loc, dir) : '/shared'))),
     host);
   return {
     el, cls: 'fill', title: name,
     status: '',
-    dirty: () => grid.dirty,
-    save: () => run(save),
-    destroy: () => { clearInterval(timer); document.removeEventListener('visibilitychange', vis); grid.destroy(); },
+    autosaves: true,
+    dirty: () => grid.dirty || saver.saving,
+    save: () => saver.save(),
+    destroy: () => { saver.stop(); grid.destroy(); },
     shown: () => { onStatus(statusText); grid.scroll.focus(); },
   };
 }

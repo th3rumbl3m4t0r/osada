@@ -183,11 +183,35 @@ pub struct Node {
     /// Lines of its logs sent to the logs authority at once (none: 500; D-U41).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_batch: Option<u32>,
+    /// The nodes it reaches the rest through (Round 26, D-R1), in order: the first that is up
+    /// carries its traffic, the next are failovers. None: whatever path is cheapest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uplinks: Vec<NodeId>,
+    /// The same for bulk traffic (piece stores, backups, copies, big files; Round 26's end), when it
+    /// should go another way; none: as `uplinks`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bulk_uplinks: Vec<NodeId>,
+    /// It has no default route (a branch office): it dials nobody but its uplinks, and the others
+    /// reach it through them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_default_route: bool,
 }
 
 impl Node {
     pub fn new(roles: impl IntoIterator<Item = Role>, rules: impl IntoIterator<Item = (Domain, Rule)>) -> Node {
-        Node { name: None, roles: roles.into_iter().collect(), rules: rules.into_iter().collect(), cache_gb: None, addrs: Vec::new(), link: None, files_dir: None, log_batch: None }
+        Node {
+            name: None,
+            roles: roles.into_iter().collect(),
+            rules: rules.into_iter().collect(),
+            cache_gb: None,
+            addrs: Vec::new(),
+            link: None,
+            files_dir: None,
+            log_batch: None,
+            uplinks: Vec::new(),
+            bulk_uplinks: Vec::new(),
+            no_default_route: false,
+        }
     }
 
     pub fn has(&self, role: Role) -> bool {
@@ -396,6 +420,122 @@ pub struct Placement {
     /// What the web nodes do, and which holds the sites' configuration (Round 14).
     #[serde(default, skip_serializing_if = "WebSetup::is_empty")]
     pub web: WebSetup,
+    /// What each link between two nodes is used for (Round 26, D-R1); a pair not here: normal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub link_rules: Vec<LinkRule>,
+    /// Nodes bound together to keep files (Round 26, D-R4), by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub storage_groups: BTreeMap<String, StorageGroup>,
+    /// Where the files service runs besides home, and how requests are spread over it (Round 26's
+    /// end, D-R5).
+    #[serde(default, skip_serializing_if = "FilesService::is_default")]
+    pub files_service: FilesService,
+}
+
+/// How the requests of the files service are spread over its nodes (an edge decides per request).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpreadMode {
+    /// Everything to the leader; another takes over when it dies.
+    #[default]
+    Failover,
+    /// Reads to each healthy node in turn.
+    RoundRobin,
+    /// Reads to the healthy node with the shortest round trip from the edge.
+    Nearest,
+    /// Reads to the healthy node with the fewest requests the edge has open there.
+    LeastBusy,
+}
+
+/// The files service on several nodes (D-R5): one leader takes the writes, the others (replicas)
+/// keep its databases and answer reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilesService {
+    #[serde(default)]
+    pub mode: SpreadMode,
+    /// The nodes that also run it, in the order of leader preference; home first unless listed.
+    /// None: home alone (as ever).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<NodeId>,
+    /// The health checks: every this many ms, down after `fails` missed in a row, up after `passes`.
+    #[serde(default = "FilesService::every")]
+    pub every_ms: u64,
+    #[serde(default = "FilesService::fails")]
+    pub fails: u32,
+    #[serde(default = "FilesService::passes")]
+    pub passes: u32,
+}
+
+impl Default for FilesService {
+    fn default() -> Self {
+        FilesService { mode: SpreadMode::Failover, nodes: Vec::new(), every_ms: Self::every(), fails: Self::fails(), passes: Self::passes() }
+    }
+}
+
+impl FilesService {
+    fn every() -> u64 {
+        2000
+    }
+    fn fails() -> u32 {
+        3
+    }
+    fn passes() -> u32 {
+        2
+    }
+    pub fn is_default(&self) -> bool {
+        *self == FilesService::default()
+    }
+}
+
+/// A storage group (crate::groups): its nodes; each stripe cut into `data` pieces and `parity`
+/// added, each on another node. A mirror is `data` 1, `parity` nodes - 1 (every node a whole copy).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageGroup {
+    pub data: u8,
+    pub parity: u8,
+    pub nodes: Vec<NodeId>,
+}
+
+impl StorageGroup {
+    pub fn is_mirror(&self) -> bool {
+        self.data == 1
+    }
+}
+
+/// A link between two nodes as node control has it (Round 26).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkRule {
+    pub a: NodeId,
+    pub b: NodeId,
+    #[serde(rename = "use")]
+    pub use_: LinkUse,
+    /// Its use for bulk traffic, when not the same (Round 26's end): e.g. a metered line normal for
+    /// the rest, off for bulk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bulk: Option<LinkUse>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkUse {
+    /// Taken before others (its cost a quarter).
+    Prefer,
+    Normal,
+    /// Only when there is no other way (its cost a thousand times).
+    Backup,
+    /// Never: not dialed, no traffic through it.
+    Off,
+}
+
+impl LinkUse {
+    pub fn factor(self) -> Option<f64> {
+        match self {
+            LinkUse::Prefer => Some(0.25),
+            LinkUse::Normal => Some(1.0),
+            LinkUse::Backup => Some(1000.0),
+            LinkUse::Off => None,
+        }
+    }
 }
 
 /// The web module's nodes (Round 14): each web node an edge (it exposes sites), a host of static
@@ -500,9 +640,97 @@ impl Placement {
         self.nodes.iter().find(|(_, n)| n.name.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(s))).map(|(id, _)| id.clone())
     }
 
+    /// The costs of the links as node control sets them (Round 26, D-R1): a node's uplinks in their
+    /// order (the first ×1, the next ×100, ×10 000: failovers), and the links' rules.
+    pub fn route_policy(&self) -> crate::overlay::Policy {
+        let mut p = crate::overlay::Policy::default();
+        for (id, n) in &self.nodes {
+            for (i, u) in n.uplinks.iter().enumerate() {
+                p.set(id, u, Some(100f64.powi(i.min(3) as i32)));
+            }
+        }
+        // bulk (Round 26's end): what the rest has, then each node's bulk uplinks instead of its
+        // uplinks, and the rules' bulk use
+        let mut bulk = p.factor.clone();
+        for (id, n) in &self.nodes {
+            if n.bulk_uplinks.is_empty() {
+                continue;
+            }
+            for u in &n.uplinks {
+                bulk.remove(&crate::overlay::Policy::key(id, u));
+            }
+        }
+        let mut b = crate::overlay::Policy { factor: bulk, bulk: Default::default() };
+        // its bulk uplinks in their order, then its other uplinks as failovers after them
+        for (id, n) in &self.nodes {
+            if n.bulk_uplinks.is_empty() {
+                continue;
+            }
+            let order = n.bulk_uplinks.iter().chain(n.uplinks.iter().filter(|u| !n.bulk_uplinks.contains(u)));
+            for (i, u) in order.enumerate() {
+                b.set(id, u, Some(100f64.powi(i.min(3) as i32)));
+            }
+        }
+        let rule = |m: &mut BTreeMap<(NodeId, NodeId), Option<f64>>, k: (NodeId, NodeId), u: LinkUse| match u.factor() {
+            None => {
+                m.insert(k, None);
+            }
+            Some(f) => {
+                let base = m.get(&k).copied().flatten().unwrap_or(1.0);
+                m.insert(k, Some(base * f));
+            }
+        };
+        for r in &self.link_rules {
+            let k = crate::overlay::Policy::key(&r.a, &r.b);
+            rule(&mut p.factor, k.clone(), r.use_);
+            rule(&mut b.factor, k, r.bulk.unwrap_or(r.use_));
+        }
+        // bulk keeps every pair it says something of (1: as it is), so that the rest's does not count for it
+        let mut keys: std::collections::BTreeSet<(NodeId, NodeId)> = b.factor.keys().cloned().collect();
+        keys.extend(p.factor.keys().cloned());
+        p.bulk = keys.into_iter().map(|k| { let v = b.factor.get(&k).copied().unwrap_or(Some(1.0)); (k, v) }).collect();
+        p
+    }
+
+    /// Whether `from` dials `to` directly (Round 26): not when either has no default route and the
+    /// other is not its uplink, nor when their link is off.
+    pub fn dials_directly(&self, from: &NodeId, to: &NodeId) -> bool {
+        let up = |a: &NodeId, b: &NodeId| self.nodes.get(a).is_some_and(|n| n.uplinks.contains(b) || n.bulk_uplinks.contains(b));
+        let isolated = |a: &NodeId| self.nodes.get(a).is_some_and(|n| n.no_default_route);
+        if (isolated(from) && !up(from, to)) || (isolated(to) && !up(to, from)) {
+            return false;
+        }
+        !self.link_rules.iter().any(|r| r.use_ == LinkUse::Off && crate::overlay::Policy::key(&r.a, &r.b) == crate::overlay::Policy::key(from, to))
+    }
+
     /// What people see for a node: its name, else its id.
     pub fn node_label(&self, id: &NodeId) -> String {
         self.nodes.get(id).and_then(|n| n.name.clone()).unwrap_or_else(|| id.0.clone())
+    }
+
+    /// The nodes of the files service (D-R5), in the order of leader preference: home, unless
+    /// listed elsewhere, and the nodes listed that have the files module. One: home alone.
+    pub fn files_nodes(&self) -> Vec<NodeId> {
+        let home = self.home_node();
+        let listed: Vec<NodeId> = self
+            .files_service
+            .nodes
+            .iter()
+            .filter(|n| self.nodes.get(*n).is_some_and(|x| x.has(Role::Store) && x.has(Role::Blob) && x.rule(Domain::Files) != Rule::Never) || home.as_ref() == Some(*n))
+            .cloned()
+            .collect();
+        let mut v = Vec::new();
+        if let Some(h) = &home {
+            if !listed.contains(h) {
+                v.push(h.clone());
+            }
+        }
+        for n in listed {
+            if !v.contains(&n) {
+                v.push(n);
+            }
+        }
+        v
     }
 
     /// Home, for an edge that relays to it: the authority for files at the
@@ -783,6 +1011,63 @@ impl Placement {
                 out.push(Problem::Module(format!("cert:{name}"), why));
             }
         }
+        // storage groups (Round 26)
+        for (name, g) in &self.storage_groups {
+            let bad = |why: String| Problem::Module(format!("storage group {name}"), why);
+            if !(1..=40).contains(&name.len()) || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+                out.push(bad("a name of a-z, 0-9 and -".into()));
+            }
+            if g.data == 0 || g.parity == 0 {
+                out.push(bad("at least one data and one parity piece (else a node lost is data lost)".into()));
+            }
+            if g.data as usize + g.parity as usize > g.nodes.len() {
+                out.push(bad(format!("{} + {} pieces need as many nodes; it has {}", g.data, g.parity, g.nodes.len())));
+            }
+            if g.data as usize + g.parity as usize > 32 {
+                out.push(bad("at most 32 pieces a stripe".into()));
+            }
+            for (i, n) in g.nodes.iter().enumerate() {
+                match self.nodes.get(n) {
+                    None => out.push(bad(format!("no node {n}"))),
+                    Some(x) if !x.has(Role::Blob) => out.push(bad(format!("{} keeps no pieces (it has no blob role: give it files)", self.node_label(n)))),
+                    _ => {}
+                }
+                if g.nodes[..i].contains(n) {
+                    out.push(bad(format!("{} twice", self.node_label(n))));
+                }
+            }
+        }
+        // the files service (D-R5)
+        {
+            let fs = &self.files_service;
+            let bad = |why: String| Problem::Module("files service".into(), why);
+            if !(250..=60_000).contains(&fs.every_ms) {
+                out.push(bad("health checks every 250 to 60000 ms".into()));
+            }
+            if !(1..=20).contains(&fs.fails) || !(1..=20).contains(&fs.passes) {
+                out.push(bad("1 to 20 checks to go down or up".into()));
+            }
+            for (i, n) in fs.nodes.iter().enumerate() {
+                match self.nodes.get(n) {
+                    None => out.push(bad(format!("no node {n}"))),
+                    Some(x) if !x.has(Role::Store) || !x.has(Role::Blob) || x.rule(Domain::Files) == Rule::Never => {
+                        out.push(bad(format!("{} does not have the files module", self.node_label(n))))
+                    }
+                    _ => {}
+                }
+                if fs.nodes[..i].contains(n) {
+                    out.push(bad(format!("{} twice", self.node_label(n))));
+                }
+            }
+        }
+        let mut pairs = BTreeSet::new();
+        for r in &self.link_rules {
+            if r.a == r.b || !self.nodes.contains_key(&r.a) || !self.nodes.contains_key(&r.b) {
+                out.push(Problem::Module("links".into(), format!("a link between {} and {}", r.a, r.b)));
+            } else if !pairs.insert(crate::overlay::Policy::key(&r.a, &r.b)) {
+                out.push(Problem::Module("links".into(), format!("the link between {} and {} twice", self.node_label(&r.a), self.node_label(&r.b))));
+            }
+        }
         for (id, n) in &self.nodes {
             if let Some(a) = n.addrs.iter().find(|a| a.parse::<std::net::IpAddr>().is_err()) {
                 out.push(Problem::NodeName(id.clone(), format!("{a:?} is not an address")));
@@ -795,6 +1080,28 @@ impl Placement {
             }
             if let Some(b) = n.log_batch.filter(|b| !(50..=20_000).contains(b)) {
                 out.push(Problem::NodeName(id.clone(), format!("log batch {b}: 50 to 20000 lines")));
+            }
+            // routes (Round 26)
+            for (i, u) in n.uplinks.iter().enumerate() {
+                if u == id {
+                    out.push(Problem::NodeName(id.clone(), "an uplink to itself".into()));
+                } else if !self.nodes.contains_key(u) {
+                    out.push(Problem::NodeName(id.clone(), format!("uplink {u}: no such node")));
+                } else if n.uplinks[..i].contains(u) {
+                    out.push(Problem::NodeName(id.clone(), format!("uplink {} twice", self.node_label(u))));
+                }
+            }
+            for (i, u) in n.bulk_uplinks.iter().enumerate() {
+                if u == id {
+                    out.push(Problem::NodeName(id.clone(), "a bulk uplink to itself".into()));
+                } else if !self.nodes.contains_key(u) {
+                    out.push(Problem::NodeName(id.clone(), format!("bulk uplink {u}: no such node")));
+                } else if n.bulk_uplinks[..i].contains(u) {
+                    out.push(Problem::NodeName(id.clone(), format!("bulk uplink {} twice", self.node_label(u))));
+                }
+            }
+            if n.no_default_route && n.uplinks.is_empty() {
+                out.push(Problem::NodeName(id.clone(), "no default route and no uplink: nothing could reach it".into()));
             }
             let Some(name) = n.name.as_deref() else { continue };
             let why = if !valid_node_label(name) {

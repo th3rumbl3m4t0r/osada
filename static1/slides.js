@@ -242,6 +242,9 @@ class SlideEditor {
     this.ro.observe(this.stage);
     this.stage.addEventListener('pointerdown', e => this.down(e));
     this.stage.addEventListener('dblclick', e => this.dbl(e));
+    this.composing = false;   // an input method composing in a text box: nothing changes under it
+    this.stage.addEventListener('compositionstart', () => { this.composing = true; });
+    this.stage.addEventListener('compositionend', () => { this.composing = false; });
     this.thumbs();
     this.paint();
   }
@@ -253,7 +256,59 @@ class SlideEditor {
   get page() { return this.stage; }
   deck() { this.commitText(); return this.d; }
   touch() {
+    this.rev = (this.rev || 0) + 1;   // a change: what was being saved meanwhile is not all of it
     if (!this.dirty) { this.dirty = true; if (this.opts.onChange) this.opts.onChange(true); }
+  }
+
+  /* ---- saving by itself (edit.js) ---- */
+  get busy() { return this.composing; }
+  /* the text being typed into the deck, without ending the typing */
+  peek() {
+    const ed = this.editing, sh = ed && this.slide.shapes[ed.i];
+    if (!sh) return;
+    const blocks = Rich.flat(ed.t).filter(b => !b.rows);
+    sh.paras = blocks.length && blocks.some(b => (b.runs || []).length) ? blocks : [];
+  }
+  /* the slides as they are now, each as JSON with a key */
+  snapshot() {
+    this.peek();
+    const json = this.d.slides.map(s => JSON.stringify(s));
+    return { json, keys: json.map(hash53) };
+  }
+  /* the file of that snapshot (a copy: typing may go on while it is written) */
+  file(snap) { return this.opts.format.write(Object.assign({}, this.d, { slides: snap.json.map(j => JSON.parse(j)) })); }
+  /* someone else saved (theirs: their deck): their slides, with the slides changed here on top; a
+     slide both changed goes by shape (where both changed one, this one; its background and
+     notes theirs unless changed here). base: {json, keys} as the two last agreed, keysT or read
+     (that base read back from the file) for comparing with theirs. Typing in a text box goes
+     on when its slide stays as it is. Gives the new base; undo starts again. */
+  rebase(theirs, base) {
+    this.peek();
+    const key = s => hash53(JSON.stringify(s));
+    const tj = theirs.slides.map(s => JSON.stringify(s)), tk = tj.map(hash53);
+    const keysT = base.keysT || (base.read ? base.read.slides.map(key) : null);
+    const r = merge3({ items: base.json, keys: base.keys, keysT }, { items: this.d.slides, keys: this.d.slides.map(key) }, { items: theirs.slides, keys: tk }, (b, m, t) => {
+      if (b.length !== m.length || m.length !== t.length) return m;
+      return m.map((ms, i) => {
+        const bs = JSON.parse(b[i]), ts = t[i];
+        const sr = merge3({ items: bs.shapes, keys: bs.shapes.map(key) }, { items: ms.shapes, keys: ms.shapes.map(key) }, { items: ts.shapes, keys: ts.shapes.map(key) });
+        const o = Object.assign({}, ms, { shapes: sr.out });
+        for (const p of ['bg', 'notes']) if (JSON.stringify(ms[p]) === JSON.stringify(bs[p])) o[p] = ts[p];
+        return o;
+      });
+    });
+    const was = this.d.slides[this.cur];
+    this.d.slides = r.out.length ? r.out : [{ bg: null, shapes: [] }];
+    this.cur = Math.max(0, Math.min(r.at[this.cur] === undefined ? 0 : r.at[this.cur], this.d.slides.length - 1));
+    this.undos = [];
+    this.redos = [];
+    const same = this.d.slides[this.cur] === was;
+    if (!(this.editing && same)) { this.editing = null; if (!same) this.sel = -1; this.paint(); }
+    this.thumbs();
+    if (r.ours) this.touch(); else this.markSaved();
+    const now = this.d.slides.map(s => JSON.stringify(s)), ok = now.length === r.out.length;
+    const at = j => (ok && r.tOut[j] !== undefined ? r.tOut[j] : -1);
+    return { json: tj.map((s, j) => (at(j) >= 0 ? now[at(j)] : s)), keys: tk.map((k, j) => (at(j) >= 0 ? hash53(now[at(j)]) : k)), keysT: tk };
   }
   markSaved() { this.dirty = false; if (this.opts.onChange) this.opts.onChange(false); }
 

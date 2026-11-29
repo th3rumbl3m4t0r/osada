@@ -19,7 +19,7 @@ use crate::{
 };
 
 /// The logs every node sends.
-pub const SENT: [&str; 4] = ["auth", "admin", "http", "files"];
+pub const SENT: [&str; 5] = ["auth", "admin", "http", "files", "actions"];
 /// Lines in one batch at most.
 const BATCH: usize = 500;
 
@@ -62,7 +62,7 @@ fn kind_of(log: &str) -> Option<LogKind> {
         "auth" => LogKind::Auth,
         "admin" => LogKind::Admin,
         "http" => LogKind::Http,
-        "files" => LogKind::Access,
+        "files" | "actions" => LogKind::Access,
         _ => return None,
     })
 }
@@ -150,10 +150,106 @@ impl Node {
         if text.is_empty() {
             return Answer::Web { value: tokio::task::block_in_place(|| s.sizes()) };
         }
+        if crate::ql::datasets(text, logstore::schemas()).iter().any(|d| d == "users") && !s.users_fresh(30_000) {
+            let rows = self.users_rows(&s);
+            if let Err(e) = tokio::task::block_in_place(|| s.replace_users(&rows)) {
+                return Answer::Refused { why: format!("the users table: {e}") };
+            }
+        }
         let r = tokio::task::block_in_place(|| s.query(text, from, to, limit));
         match r {
             Ok(value) => Answer::Web { value },
             Err(why) => Answer::Refused { why },
+        }
+    }
+
+    /// As the logs authority: one session's chain.
+    pub(super) fn answer_log_chain(&self, sid: &str) -> Answer {
+        let Some(s) = self.log_store() else { return Answer::Refused { why: "this node keeps no logs".into() } };
+        match tokio::task::block_in_place(|| s.chain(sid)) {
+            Ok(value) => Answer::Web { value },
+            Err(why) => Answer::Refused { why },
+        }
+    }
+
+    /// As the logs authority: what a field holds (the query page's suggestions).
+    pub(super) fn answer_log_values(&self, dataset: &str, field: &str, prefix: &str, from: i64, to: i64) -> Answer {
+        let Some(s) = self.log_store() else { return Answer::Refused { why: "this node keeps no logs".into() } };
+        if dataset == "users" && !s.users_fresh(30_000) {
+            let rows = self.users_rows(&s);
+            let _ = tokio::task::block_in_place(|| s.replace_users(&rows));
+        }
+        match tokio::task::block_in_place(|| s.values(dataset, field, prefix, from, to, 30)) {
+            Ok(v) => Answer::Web { value: json!(v.into_iter().map(|(v, n)| json!({ "value": v, "n": n })).collect::<Vec<_>>()) },
+            Err(why) => Answer::Refused { why },
+        }
+    }
+
+    /// The directory's users as rows of the users dataset: who, where, rights, and the factors
+    /// they sign in with, how long each is unchanged (as far as this node keeps their secrets).
+    fn users_rows(&self, s: &Store) -> Vec<Value> {
+        let last = tokio::task::block_in_place(|| s.last_sign_ins());
+        let now = super::now_ms();
+        let days = |t: u64| if t == 0 { Value::Null } else { Value::from(now.saturating_sub(t) / 86_400_000) };
+        self.user_facts()
+            .into_iter()
+            .map(|mut f| {
+                let id = f["id"].as_str().unwrap_or("").to_string();
+                f["last_sign_in"] = last.get(&id).map_or(Value::Null, |t| Value::from(*t));
+                f["password_days"] = days(f["password_set"].as_u64().unwrap_or(0));
+                let oldest = ["password_set", "totp_set", "fido2_set"].iter().filter_map(|k| f[*k].as_u64()).filter(|t| *t > 0).min().unwrap_or(0);
+                f["unchanged_days"] = days(oldest);
+                for k in ["roles", "member_of", "access_to"] {
+                    if let Some(a) = f[k].as_array() {
+                        f[k] = Value::from(a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "));
+                    }
+                }
+                f
+            })
+            .collect()
+    }
+
+    /// One session's chain (admin → query → chain), for someone with logs-read at the root.
+    pub async fn logs_chain(self: &Arc<Self>, viewer: &User, sid: String) -> Result<Value, String> {
+        let root = self.cluster_state().placement.root().ok_or("no OUs yet")?;
+        if !self.may(viewer, Perm::LogsRead, root) {
+            return Err("a session's chain reaches every log: it needs logs-read at the root".into());
+        }
+        let a = self.logs_authority().ok_or("no node keeps the logs (the directory has no authority)")?;
+        let label = self.cluster_state().placement.node_label(&a);
+        match self.ask(&a, Call::LogChain { sid }).await {
+            Ok(Answer::Web { mut value }) => {
+                value["authority"] = Value::from(label);
+                // the cluster's own addresses, so the page tells them from the people's
+                let p = self.cluster_state().placement;
+                let mut na = Vec::new();
+                for (id, n) in &p.nodes {
+                    let link_host = n.link.as_deref().and_then(|l| l.rsplit_once(':').map(|x| x.0.trim_start_matches('[').trim_end_matches(']').to_string()));
+                    for a in n.addrs.iter().map(|a| a.split_once('/').map_or(a.as_str(), |x| x.0).trim().trim_start_matches('[').trim_end_matches(']').to_string()).chain(link_host) {
+                        na.push(json!({ "addr": a, "node": p.node_label(id) }));
+                    }
+                }
+                value["node_addrs"] = Value::from(na);
+                Ok(value)
+            }
+            Ok(Answer::Refused { why }) => Err(why),
+            Ok(other) => Err(format!("{label} answered {other:?}")),
+            Err(e) => Err(format!("{label}, which keeps the logs: {e}")),
+        }
+    }
+
+    /// What a field of a dataset holds, for the query page's suggestions.
+    pub async fn logs_values(self: &Arc<Self>, viewer: &User, dataset: String, field: String, prefix: String, from: i64, to: i64) -> Result<Value, String> {
+        let root = self.cluster_state().placement.root().ok_or("no OUs yet")?;
+        if !self.may(viewer, Perm::LogsRead, root) {
+            return Err("this needs logs-read at the root".into());
+        }
+        let a = self.logs_authority().ok_or("no node keeps the logs")?;
+        match self.ask(&a, Call::LogValues { dataset, field, prefix, from, to }).await {
+            Ok(Answer::Web { value }) => Ok(value),
+            Ok(Answer::Refused { why }) => Err(why),
+            Ok(other) => Err(format!("{other:?}")),
+            Err(e) => Err(e),
         }
     }
 
@@ -303,7 +399,7 @@ impl Node {
                     last_prune = now;
                     let days = |k: LogKind| settings.switches(k).retention.as_secs() / 86_400;
                     if let Ok(o) = logstore::outbox(&dir) {
-                        for log in ["http", "files"] {
+                        for log in ["http", "files", "actions"] {
                             let keep = kind_of(log).map(days).unwrap_or(30);
                             o.prune(log, now.saturating_sub(keep * 86_400_000), sent.at.get(log).copied().unwrap_or(0));
                         }
@@ -313,6 +409,8 @@ impl Node {
                             let mut keep: BTreeMap<String, u64> = SENT.iter().filter_map(|l| kind_of(l).map(|k| (l.to_string(), days(k)))).collect();
                             keep.insert("alerts".into(), 365);
                             keep.insert("bans".into(), 365);
+                            // made again before each query that asks: never too old
+                            keep.insert("users".into(), 36_500);
                             let n = tokio::task::block_in_place(|| s.prune(&keep));
                             if n > 0 {
                                 eprintln!("{}: logs: {n} lines past their retention removed", node.me);

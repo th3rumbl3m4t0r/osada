@@ -279,6 +279,9 @@ fn routes(app: Arc<App>) -> Router<Arc<App>> {
         .route("/api/chat/rooms/{id}/do", post(chat_do))
         .route("/api/chat/rooms/{id}/read", post(chat_read))
         .route("/api/chat/rooms/{id}/typing", post(chat_typing))
+        // pictures and files kept with a room (Round 27)
+        .route("/api/chat/rooms/{id}/file", post(chat_send_file).layer(axum::extract::DefaultBodyLimit::max(crate::chat::MAX_FILE as usize + (64 << 10))))
+        .route("/api/chat/rooms/{id}/files/{hash}", get(chat_get_file))
         .route("/api/account/password", post(change_password))
         .route("/api/account/end-session", post(end_session))
         .route("/api/admin/overview", get(overview))
@@ -310,6 +313,8 @@ fn routes(app: Arc<App>) -> Router<Arc<App>> {
         .route("/api/admin/logs/query", post(query_logs))
         .route("/api/admin/logs/ql", post(logs_ql))
         .route("/api/admin/logs/info", get(logs_info))
+        .route("/api/admin/logs/chain", post(logs_chain))
+        .route("/api/admin/logs/values", post(logs_values))
         .route("/api/admin/rules", get(rules_view))
         .route("/api/admin/rules/test", post(test_rule))
         .route("/api/admin/rules/{name}", put(put_rule).delete(delete_rule))
@@ -1033,6 +1038,44 @@ async fn logs_ql(State(app): State<Arc<App>>, Peer(peer, _): Peer, headers: Head
     }
 }
 
+#[derive(Deserialize)]
+struct ChainReq {
+    sid: String,
+}
+
+/// Everything one session did (Round 27).
+async fn logs_chain(State(app): State<Arc<App>>, Peer(peer, _): Peer, headers: HeaderMap, Json(r): Json<ChainReq>) -> Response {
+    try_resp!(csrf(&headers));
+    let a = try_resp!(staff(&app, &headers, peer));
+    match app.node.logs_chain(&a.user, r.sid.trim().to_string()).await {
+        Ok(v) => ok(v),
+        Err(e) => fail(refusal(&e), e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ValuesReq {
+    dataset: String,
+    field: String,
+    #[serde(default)]
+    prefix: String,
+    #[serde(default)]
+    from: i64,
+    #[serde(default)]
+    to: i64,
+}
+
+/// What a field holds, for the query page's suggestions.
+async fn logs_values(State(app): State<Arc<App>>, Peer(peer, _): Peer, headers: HeaderMap, Json(r): Json<ValuesReq>) -> Response {
+    try_resp!(csrf(&headers));
+    let a = try_resp!(staff(&app, &headers, peer));
+    let prefix: String = r.prefix.chars().take(200).collect();
+    match app.node.logs_values(&a.user, r.dataset, r.field, prefix, r.from, r.to).await {
+        Ok(v) => ok(json!({ "values": v })),
+        Err(e) => fail(refusal(&e), e),
+    }
+}
+
 async fn logs_info(State(app): State<Arc<App>>, Peer(peer, _): Peer, headers: HeaderMap) -> Response {
     let a = try_resp!(staff(&app, &headers, peer));
     match app.node.logs_info(&a.user).await {
@@ -1272,6 +1315,61 @@ async fn chat_do(State(app): State<Arc<App>>, Peer(peer, _): Peer, headers: Head
         Ok(seq) => ok(json!({ "seq": seq })),
         Err(e) => chat_refusal(e),
     }
+}
+
+#[derive(Deserialize)]
+struct FileQuery {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    text: String,
+}
+
+/// A picture or file for the room, its bytes the body (at most chat::MAX_FILE), its type the
+/// Content-Type, its name and the words with it in the query.
+async fn chat_send_file(
+    State(app): State<Arc<App>>,
+    Peer(peer, _): Peer,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<FileQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    try_resp!(csrf(&headers));
+    let a = try_resp!(actor(&app, &headers, peer));
+    let id = try_resp!(room_id(&id));
+    let mime = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
+    match app.node.chat_send_file(&a, id, &q.name, &mime, body.to_vec(), &q.text).await {
+        Ok(seq) => ok(json!({ "seq": seq })),
+        Err(e) => chat_refusal(e),
+    }
+}
+
+/// A file a message of the room carries, for its people: a picture shown as one, anything else
+/// as a download; nothing it holds runs here (a sandbox, no sniffing).
+async fn chat_get_file(State(app): State<Arc<App>>, headers: HeaderMap, Path((id, hash)): Path<(String, String)>) -> Response {
+    let (_, _, u) = try_resp!(signed_in(&app, &headers));
+    let id = try_resp!(room_id(&id));
+    let (att, bytes) = match app.node.chat_file(&u, id, &hash).await {
+        Ok(x) => x,
+        Err(e) => return chat_refusal(e),
+    };
+    let picture = att.is_picture();
+    let mut r = Response::new(Body::from(bytes));
+    let h = r.headers_mut();
+    let mime = if picture { att.mime.as_str() } else { "application/octet-stream" };
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_str(mime).unwrap_or(HeaderValue::from_static("application/octet-stream")));
+    let enc: String = att.name.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    let plain: String = att.name.chars().map(|c| if c.is_ascii_alphanumeric() || "-._ ".contains(c) { c } else { '_' }).collect();
+    let disp = format!("{}; filename=\"{plain}\"; filename*=UTF-8''{enc}", if picture { "inline" } else { "attachment" });
+    if let Ok(v) = HeaderValue::from_str(&disp) {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=86400"));
+    let mut r = secured(r);
+    r.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox"));
+    // the chat page shows pictures from here (same origin), so not DENY for an <img>; no framing
+    r
 }
 
 #[derive(Deserialize)]
@@ -1534,6 +1632,7 @@ pub fn guard_cache(h: &mut HeaderMap) {
 /// to and cc of their newest 500 messages).
 async fn pim_contacts(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let (_, _, u) = try_resp!(signed_in(&app, &headers));
+    crate::activity::record(3, "mail", "contacts_read", &u.name, "contacts", Value::Null, None);
     let people: Vec<Value> = app.node.users().into_iter().filter(|x| !x.disabled).map(|x| json!({
         "id": x.id, "name": x.name, "display": if x.display.trim().is_empty() { x.name.clone() } else { x.display.clone() },
         "email": x.mailbox.as_ref().map(|m| m.address.clone()),
@@ -1609,6 +1708,7 @@ struct Range {
 /// expanded.
 async fn pim_calendar(State(app): State<Arc<App>>, headers: HeaderMap, axum::extract::Query(q): axum::extract::Query<Range>) -> Response {
     let (_, _, u) = try_resp!(signed_in(&app, &headers));
+    crate::activity::record(3, "mail", "calendar_read", &u.name, "calendar", Value::Null, None);
     if u.mailbox.is_none() {
         return fail(StatusCode::NOT_FOUND, "you have no mailbox, so no calendar");
     }
@@ -1649,6 +1749,7 @@ struct NewEvent {
 async fn pim_event(State(app): State<Arc<App>>, headers: HeaderMap, Json(b): Json<NewEvent>) -> Response {
     try_resp!(csrf(&headers));
     let (_, _, u) = try_resp!(signed_in(&app, &headers));
+    crate::activity::record(1, "mail", "calendar_event_made", &u.name, b.title.trim(), Value::Null, None);
     let iss = try_resp!(pim_issuer(&app));
     let mut ev = json!({ "calendarIds": { b.calendar.clone(): true }, "title": b.title.trim(), "start": b.start, "duration": b.duration, "showWithoutTime": b.all_day });
     if let Some(tz) = b.time_zone.filter(|t| !t.is_empty() && !b.all_day) {

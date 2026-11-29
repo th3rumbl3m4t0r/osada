@@ -509,12 +509,46 @@ pub struct CredentialState {
     pub fido2: BTreeMap<String, Vec<crate::webauthn::Credential>>,
     /// Sign-ins before this (s) no longer give tokens, by user (D-U45).
     pub revoked: BTreeMap<String, u64>,
+    /// When each user's password and TOTP were set (ms; the entries' times, Round 27).
+    pub password_at: BTreeMap<String, u64>,
+    pub totp_at: BTreeMap<String, u64>,
 }
 
 /// The most FIDO2 keys one account keeps.
 pub const MAX_FIDO2: usize = 16;
 
 impl CredentialState {
+    /// Notes when a factor was set by `op` (applied), at `time` (ms).
+    pub fn stamp(&mut self, op: &CredOp, time: u64) {
+        match op {
+            CredOp::SetPassword { user, .. } => {
+                self.password_at.insert(user.clone(), time);
+            }
+            CredOp::SetTotp { user, .. } => {
+                self.totp_at.insert(user.clone(), time);
+            }
+            CredOp::RemoveTotp { user } => {
+                self.totp_at.remove(user);
+            }
+            _ => {}
+        }
+    }
+
+    /// A user's factors: names, and when each was set (0: not known).
+    pub fn factors_of(&self, user: &str) -> Vec<(String, u64)> {
+        let mut v = Vec::new();
+        if self.passwords.contains_key(user) {
+            v.push(("password".to_string(), self.password_at.get(user).copied().unwrap_or(0)));
+        }
+        if self.totp.contains_key(user) {
+            v.push(("TOTP".to_string(), self.totp_at.get(user).copied().unwrap_or(0)));
+        }
+        for k in self.fido2.get(user).into_iter().flatten() {
+            v.push((if k.name.trim().is_empty() { "FIDO2 key".to_string() } else { format!("FIDO2 key {}", k.name.trim()) }, k.added));
+        }
+        v
+    }
+
     pub fn apply(&mut self, op: &CredOp) -> Result<(), String> {
         match op {
             CredOp::Revoke { user, before } => {

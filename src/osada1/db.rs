@@ -341,13 +341,19 @@ impl Db {
 
     pub fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Res<T> {
         let c = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        f(&c).map_err(AppError::from)
+        // more than one files node: what changed goes to the others (repl.rs)
+        super::repl::capture(&c, "shelf", f).map_err(AppError::from)
+    }
+
+    /// The connection itself, nothing recorded (repl.rs: applying, snapshots).
+    pub fn raw(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Like `with`, but a missing row is `None` instead of an error.
     pub fn opt<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Res<Option<T>> {
         let c = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        match f(&c) {
+        match super::repl::capture(&c, "shelf", f) {
             Ok(v) => Ok(Some(v)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e.into()),

@@ -107,6 +107,14 @@ pub struct DirPerson {
 /// inside 0.2. Without one (`App::bridge` None), it keeps its own sessions,
 /// as osada 0.1 did.
 pub trait Bridge: Send + Sync {
+    /// A storage group to keep files in (Round 26): its nodes, this node's pieces, the link.
+    fn group_ctx(&self, _group: &str) -> Option<crate::groups::Ctx> {
+        None
+    }
+    /// The storage groups of node control (Round 26).
+    fn storage_group_names(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// The person a session token stands for.
     fn person(&self, token: &str) -> Option<Person>;
     /// The same, by the sha256 of the token (what a apptab pass keeps).
@@ -207,6 +215,8 @@ pub trait Bridge: Send + Sync {
     fn storage(&self, _name: &str) -> Option<crate::storage::Storage> {
         None
     }
+    /// An administrative change made here, for osada 0.2's admin log (Round 27).
+    fn admin_event(&self, _event: serde_json::Value) {}
 }
 
 /// The row of this module's users table for a person of 0.2: found by its

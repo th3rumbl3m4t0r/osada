@@ -12,6 +12,7 @@ pub mod livebackup;
 pub mod crypto;
 pub mod db;
 pub mod edge;
+pub mod edits;
 pub mod error;
 pub mod federation;
 pub mod files;
@@ -24,9 +25,11 @@ pub mod oidc;
 pub mod pictures;
 pub mod public;
 pub mod quota;
+pub mod repl;
 pub mod sendmail;
 pub mod shares;
 pub mod sizes;
+pub mod stores;
 pub mod sync;
 pub mod texts;
 pub mod tls;
@@ -79,6 +82,9 @@ pub struct Config {
     pub ups_url: Option<String>,
     /// `http://192.168.1.10`: sign-in for other programs (oidc.rs) is on, as this issuer
     pub oidc_issuer: Option<String>,
+    /// Its own listeners (LAN, https, edge); a replica of the files service has none (Round 26's
+    /// end: it answers what edges and the other files nodes send it over the links).
+    pub listen: bool,
 }
 
 impl Config {
@@ -100,6 +106,7 @@ impl Config {
             ups_url: var("OSADA_UPS_URL"),
             oidc_issuer: var("OSADA_OIDC_ISSUER").map(|u| u.trim().trim_end_matches('/').to_string()),
             host,
+            listen: true,
         }
     }
 }
@@ -128,6 +135,8 @@ pub struct App {
     pub bridge: Option<Arc<dyn auth::Bridge>>,
     /// Inside osada 0.2: where the router for requests an edge node relays goes (relay.rs), once made.
     pub relayed: Option<Arc<std::sync::OnceLock<Router>>>,
+    /// Inside osada 0.2: the files service on several nodes (crate::spread, Round 26's end).
+    pub spread: Option<Arc<crate::spread::Spread>>,
 }
 
 impl App {
@@ -156,6 +165,8 @@ pub fn open_app(cfg: Config) -> anyhow::Result<App> {
         fs::create_dir_all(cfg.data.join(d))?;
     }
     let db = Arc::new(db::Db::open(&cfg.data.join("shelf.db"))?);
+    // made here, so a replica of the files service has it from its first snapshot on
+    stores::ensure_tables(&db).map_err(|e| anyhow::anyhow!(e.msg))?;
     let key = crypto::Key::load_or_create(&cfg.data.join("secret.key"))?;
     let edge = cfg.edge_bind.is_some().then(|| edge::Edge::load(&cfg.data)).transpose()?;
     // passes are signed with the edge's token, which osada-edge checks them with; without an edge, with
@@ -188,6 +199,7 @@ pub fn open_app(cfg: Config) -> anyhow::Result<App> {
         oidc: Default::default(),
         bridge: None,
         relayed: None,
+        spread: None,
         cfg,
     })
 }
@@ -199,7 +211,8 @@ async fn guard(req: Request, next: Next) -> Response {
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     let path = req.uri().path();
     let api = path.starts_with("/api/");
-    let keyed = path == "/api/v1" || path.starts_with("/api/v1/") || path.starts_with("/api/mail/");
+    // an editor's goodbye is a beacon, which carries no header (edits.rs)
+    let keyed = path == "/api/v1" || path.starts_with("/api/v1/") || path.starts_with("/api/mail/") || path == "/api/edit/close";
     if !safe && api && !keyed && !req.headers().contains_key("x-shelf") {
         return AppError::new(StatusCode::FORBIDDEN, "missing X-Shelf header").into_response();
     }
@@ -210,6 +223,106 @@ async fn guard(req: Request, next: Next) -> Response {
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.entry(header::REFERRER_POLICY).or_insert(HeaderValue::from_static("same-origin"));
     h.entry(header::X_FRAME_OPTIONS).or_insert(HeaderValue::from_static("SAMEORIGIN"));
+    res
+}
+
+/// The administrative calls of this module, and what their changes are called in the admin log.
+fn admin_change(method: &Method, path: &str) -> Option<&'static str> {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return None;
+    }
+    const AREAS: [(&str, &str); 6] = [
+        ("/api/users", "files_users_changed"),
+        ("/api/oidc/clients", "oidc_clients_changed"),
+        ("/api/federation/", "federation_changed"),
+        ("/api/backup", "files_backup_changed"),
+        ("/api/files/stores/", "storage_changed"),
+        ("/api/files/service/", "files_service_changed"),
+    ];
+    if path == "/api/backup/test" {
+        return None;
+    }
+    AREAS.iter().find(|(p, _)| path == p.trim_end_matches('/') || path.starts_with(&format!("{}/", p.trim_end_matches('/')))).map(|x| x.1)
+}
+
+/// What people change of their own on this module's pages besides files (Round 27): the actions
+/// dataset's app and event; whether what was sent is kept (redacted; never a wiki article's text).
+fn user_change(method: &Method, path: &str) -> Option<(&'static str, &'static str, bool)> {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return None;
+    }
+    const AREAS: [(&str, &str, &str, bool); 10] = [
+        ("/api/keys", "files", "api_key_changed", true),
+        ("/api/devices", "files", "device_changed", true),
+        ("/api/sync/me", "files", "device_unpaired", false),
+        ("/api/account/mail-passwords", "mail", "mail_password_changed", true),
+        ("/api/mounts", "files", "mount_changed", true),
+        ("/api/restore", "files", "version_restored", true),
+        ("/api/wiki", "wiki", "wiki_changed", false),
+        ("/api/federated", "files", "federated_dropped", false),
+        ("/api/fedshares", "files", "federated_share_revoked", false),
+        ("/api/me/lang", "account", "language_changed", true),
+    ];
+    AREAS.iter().find(|(p, ..)| path == *p || path.starts_with(&format!("{p}/"))).map(|x| (x.1, x.2, x.3))
+}
+
+/// Who asks (Round 27): the session, the address and the browser, kept while the request is
+/// answered so the lines written meanwhile (files, actions) say them; an administrative change
+/// that went through also goes to the admin log (inside osada 0.2), with what was sent (secrets
+/// left out).
+async fn who_asks(axum::extract::State(app): axum::extract::State<Arc<App>>, req: Request, next: Next) -> Response {
+    let client = req
+        .extensions()
+        .get::<edge::Remote>()
+        .map(|r| r.0)
+        .or_else(|| req.extensions().get::<axum::extract::ConnectInfo<edge::PeerAddr>>().map(|c| (c.0).0.ip()));
+    let who = crate::activity::Req::of(req.headers(), client);
+    if let Some((area, event, keep)) = user_change(req.method(), req.uri().path()) {
+        let json = req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with("application/json"));
+        let token = auth::cookie_token(req.headers());
+        let (method, path) = (req.method().to_string(), req.uri().path().to_string());
+        let (req, sent) = if keep && json {
+            let (parts, body) = req.into_parts();
+            let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+                return AppError::new(StatusCode::PAYLOAD_TOO_LARGE, "too much").into_response();
+            };
+            let mut sent: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            crate::activity::redact(&mut sent);
+            (Request::from_parts(parts, axum::body::Body::from(bytes)), sent)
+        } else {
+            (req, serde_json::Value::Null)
+        };
+        let res = crate::activity::scope(who.clone(), next.run(req)).await;
+        if res.status().is_success() {
+            let name = token.and_then(|t| auth::session_user(&app, &t).ok().flatten()).map(|u| u.username).unwrap_or_default();
+            let detail = if sent.is_null() { serde_json::Value::from(method) } else { serde_json::json!({ "method": method, "sent": sent }) };
+            crate::activity::record_as(&who, 1, area, event, &name, &path, detail, None);
+        }
+        return res;
+    }
+    let Some(event) = admin_change(req.method(), req.uri().path()) else {
+        return crate::activity::scope(who, next.run(req)).await;
+    };
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return AppError::new(StatusCode::PAYLOAD_TOO_LARGE, "too much for an administrative change").into_response();
+    };
+    let mut sent: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    crate::activity::redact(&mut sent);
+    let token = auth::cookie_token(&parts.headers);
+    let (method, path) = (parts.method.to_string(), parts.uri.path().to_string());
+    let req = Request::from_parts(parts, axum::body::Body::from(bytes));
+    let res = crate::activity::scope(who.clone(), next.run(req)).await;
+    if res.status().is_success() {
+        if let (Some(b), Some(tok)) = (&app.bridge, token) {
+            if let Some(p) = b.person(&tok) {
+                b.admin_event(serde_json::json!({
+                    "event": event, "actor": p.sub, "actor_name": p.name, "sid": who.sid, "addr": who.client,
+                    "target": path, "method": method, "changes": sent,
+                }));
+            }
+        }
+    }
     res
 }
 
@@ -292,13 +405,18 @@ pub async fn run(mut app: App, extra: Option<Extra>) -> anyhow::Result<()> {
         app.assets.bridged();
     }
     let app = Arc::new(app);
+    if let Some(s) = &app.spread {
+        s.attach(&app, true);
+    }
     let mut router = Router::new()
         .merge(users::routes())
         .merge(files::routes())
+        .merge(edits::routes())
         .merge(shares::routes())
         .merge(federation::routes())
         .merge(mounts::routes())
         .merge(backup::routes())
+        .merge(stores::routes())
         .merge(versions::routes())
         .merge(pictures::routes())
         .merge(sync::routes())
@@ -317,17 +435,27 @@ pub async fn run(mut app: App, extra: Option<Extra>) -> anyhow::Result<()> {
         .fallback(assets::fallback)
         // JSON bodies; uploads stream past this
         .layer(DefaultBodyLimit::max(8 << 20))
-        .layer(middleware::from_fn(guard));
-    tokio::spawn(housekeeping(app.clone()));
-    tokio::spawn(backup::scheduler(app.clone()));
+        // who asks, for the lines written meanwhile; administrative changes in the admin log (Round 27)
+        .layer(middleware::from_fn_with_state(app.clone(), who_asks))
+        .layer(middleware::from_fn(guard))
+        // the files service on several nodes: writes to the leader, reads anywhere (crate::spread)
+        .layer(middleware::from_fn_with_state(app.clone(), crate::spread::layer));
+    // editors that went without a word are closed in the files log
+    tokio::spawn(edits::sweep());
+    // what only the leader of the files service does (all of it with one files node)
+    crate::spread::spawn_leading(&app, "housekeeping", housekeeping);
+    crate::spread::spawn_leading(&app, "the nightly backup", backup::scheduler);
+    // storage groups: their files checked and repaired (Round 26)
+    crate::spread::spawn_leading(&app, "storage groups' checks", stores::scrub);
+    crate::spread::spawn_leading(&app, "the catalogs' copies", stores::copy_catalogs);
     // Round 17: the nightly backup into the cluster's settings, once
-    tokio::spawn(backup::migrate(app.clone()));
+    crate::spread::spawn_leading(&app, "the nightly backup's move", backup::migrate);
     // the live backups of the files (Round 14)
-    tokio::spawn(livebackup::run(app.clone()));
-    tokio::spawn(backup::ups_watch(app.clone()));
+    crate::spread::spawn_leading(&app, "live backups", livebackup::run);
+    crate::spread::spawn_leading(&app, "the UPS", backup::ups_watch);
     if app.bridge.is_some() {
         refresh_proxies(&app);
-        tokio::spawn(sync_users(app.clone()));
+        crate::spread::spawn_leading(&app, "the users table", sync_users);
         let a = app.clone();
         tokio::spawn(async move {
             let app = a;
@@ -342,6 +470,11 @@ pub async fn run(mut app: App, extra: Option<Extra>) -> anyhow::Result<()> {
         // as the edge listener's, the visitor's address set by the relay instead of osada-edge's token
         let relayed = Router::new().route("/_edge/links", axum::routing::get(edge::links_for_relay)).merge(router.clone());
         let _ = r.set(relayed.layer(middleware::from_fn_with_state(app.clone(), apptab::route)).with_state(app.clone()));
+    }
+    if !app.cfg.listen {
+        // a replica of the files service: what comes over the links only (the router above)
+        tracing::info!("osada {}: the files service here (no listeners), data in {}", env!("CARGO_PKG_VERSION"), app.cfg.data.display());
+        return Ok(());
     }
     let stop = tokio_util::sync::CancellationToken::new();
     tokio::spawn(shutdown(stop.clone()));

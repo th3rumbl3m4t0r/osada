@@ -122,8 +122,8 @@ try:
          "document.querySelector('#app form button[type=submit]').click()")
     b.wait("location.pathname != '/signin'", 10)
     b.errors.clear()
-    b.load(S + '/admin/logs')
-    ok(b.wait("!!document.querySelector('textarea.ql')", 10), 'admin → logs: the query window')
+    b.load(S + '/admin/query')
+    ok(b.wait("!!document.querySelector('textarea.ql')", 10), 'admin → query: the query window (Round 27: not on the logs tab)')
     b.js("const t = document.querySelector('textarea.ql'); t.value = 'dataset = http | top 5 path';"
          "[...document.querySelectorAll('button')].find(x => x.textContent === 'run').click()")
     ok(b.wait("[...document.querySelectorAll('#ql-out td')].some(td => td.textContent === '/wp-login.php')", 10), 'the result in the grid')
@@ -136,7 +136,10 @@ try:
     ok(b.wait("!!document.querySelector('svg.ql-bars rect')", 10), 'a timechart draws bars')
     b.js("document.querySelector('details summary').click()")
     ok(b.wait("[...document.querySelectorAll('dl.ql-datasets dt')].some(d => d.textContent.startsWith('files'))", 5), 'help lists the datasets')
-    ok(b.wait("[...document.querySelectorAll('.lbl')].some(l => l.textContent === 'http requests')", 5), 'log settings: http requests and files')
+    # Round 27: the settings are on the logs tab, which runs no queries ("go to query" on top)
+    b.load(S + '/admin/logs')
+    ok(b.wait("[...document.querySelectorAll('.lbl')].some(l => l.textContent === 'http requests') && [...document.querySelectorAll('.lbl')].some(l => l.textContent === 'files and actions')", 10), 'log settings: http requests, files and actions')
+    ok(b.js("!!document.getElementById('go-query') && !document.querySelector('textarea.ql')"), 'the logs tab: go to query, no query box')
     errs = [e for e in b.errors if 'favicon' not in e]
     ok(not errs, f'no page errors ({errs[:4]})')
 finally:

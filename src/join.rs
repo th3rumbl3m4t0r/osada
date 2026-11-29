@@ -124,7 +124,7 @@ pub fn grant(kv: &dyn Kv, ca: &Ca, cluster: &mut Cluster, req: &JoinRequest, now
         return Err(format!("the cluster has a node {n} already"));
     }
     let rules = Node::proposed_rules(&ticket.roles);
-    p.nodes.insert(node.clone(), Node { name: ticket.name, roles: ticket.roles, rules, cache_gb: None, addrs: Vec::new(), link: None, files_dir: None, log_batch: None });
+    p.nodes.insert(node.clone(), Node { name: ticket.name, roles: ticket.roles, rules, cache_gb: None, addrs: Vec::new(), link: None, files_dir: None, log_batch: None, uplinks: Vec::new(), bulk_uplinks: Vec::new(), no_default_route: false });
     let epoch = cluster.log().head().epoch.max(1);
     cluster.commit(epoch, now, &format!("join:{node}"), Command::Placement(p)).map_err(|e| e.to_string())?;
 

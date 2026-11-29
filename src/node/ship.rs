@@ -217,12 +217,20 @@ impl Node {
         let data = self.data.get().map(|p| p.as_path());
         let mut v = crate::nodeinfo::local(data);
         v["exposure"] = self.exposure_report();
+        // the paths it takes to the others (Round 26)
+        v["routes"] = self.route_report();
+        // data moving between nodes now, and in the last ten minutes (Round 26, D-R3)
+        v["transfers"] = crate::transfers::report(&self.me.0);
         // its own signing key (D-U45), and whether the cluster log has it
         v["idp_key"] = self.idp_key().map_or(Value::Null, |k| {
             let published = self.cluster_state().keys.get(&self.me).is_some_and(|p| p.kid == k.public.kid);
             json!({ "kid": k.public.kid, "since": k.public.since, "published": published })
         });
         if let Some(d) = data {
+            // what it keeps for storage groups, and the room for it (Round 26, D-R4)
+            let fd = self.cluster_state().placement.nodes.get(&self.me).and_then(|n| n.files_dir.clone());
+            let (base, _) = crate::filesdir::base(d, fd.as_deref(), &self.me);
+            v["pieces"] = crate::pieces::Store::new(&base).report_cached();
             v["ship"] = read_status(d);
             v["logs"] = super::logs::read_status(d);
             // what it keeps of files (T2): an edge's caches

@@ -99,6 +99,13 @@ osada-setup node --name edge2 --token osada-join.… --edge --firewall</code></p
 osada-setup mail --firewall</code></pre>
 <p>It sets up Stalwart, its certificate and DKIM, the webmail (<code>https://mail.&lt;domain&gt;/maildot/</code>, signing in with osada) and the mail instance, and prints the DNS records to publish.</p>
 
+<h2>The desktop app (Rocky Linux, AlmaLinux, RHEL 9 and 10)</h2>
+<pre><code>curl -fsSL -o /etc/yum.repos.d/osada.repo {u}/osada.repo
+dnf install -y osada-desktop</code></pre>
+<p>Your osada in a window of its own (signed in once; documents, spreadsheets, presentations and
+drawings open in osada's office), and the same office for files on this computer: LibreOffice in
+WebAssembly with Basic and VBA, saving by itself. From the menu, or <code>osada-desktop FILE</code>.</p>
+
 <h2>The whole guide</h2>
 <p><a href="INSTALL.md">INSTALL.md</a>: every way to start (one VM; home and an edge; more nodes),
 mail, certificates, upgrading, where things are, removing.</p>

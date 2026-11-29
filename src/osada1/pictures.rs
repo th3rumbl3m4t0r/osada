@@ -106,9 +106,73 @@ struct Pic {
 }
 
 impl Pic {
-    fn same_file(&self, m: &fs::Metadata) -> bool {
-        self.size == m.len() && self.mtime == m.mtime() && self.dev == m.dev() && self.ino == m.ino()
+    fn same_file(&self, m: &Meta) -> bool {
+        self.size == m.len && self.mtime == m.mtime && self.dev == m.dev && self.ino == m.ino
     }
+}
+
+/// What the scan knows of a file: from the disk, or from a home kept in a storage group (Round 26),
+/// whose files have no device and inode: `ident` makes them up from the home and the path.
+#[derive(Clone, Copy, Debug)]
+struct Meta {
+    len: u64,
+    mtime: i64,
+    dev: u64,
+    ino: u64,
+}
+
+impl Meta {
+    fn of(m: &fs::Metadata) -> Meta {
+        Meta { len: m.len(), mtime: m.mtime(), dev: m.dev(), ino: m.ino() }
+    }
+}
+
+/// A made-up device and inode for a file of a home kept elsewhere than this disk: the device
+/// names the home (the top bit set, which no disk's has), the inode the path.
+fn ident(owner: &str, path: &str) -> (u64, u64) {
+    let h = |s: &str| u64::from_be_bytes(Sha256::digest(s.as_bytes())[..8].try_into().unwrap_or([0; 8]));
+    ((h(owner) | (1 << 63)) & (i64::MAX as u64 | (1 << 63)), h(path) >> 1)
+}
+
+/// The backend of a home kept elsewhere than this node's disk (a storage group), else None.
+fn kept_elsewhere(app: &App, username: &str) -> Option<Arc<dyn crate::osada1::vfs::Backend>> {
+    let owner = format!("u:{username}");
+    // in a storage group, or on another files node's disk (D-R5)
+    let away = crate::osada1::stores::store_of(app, &owner).is_some() || app.spread.as_ref().is_some_and(|s| s.remote_disk(app, &owner).is_some());
+    away.then(|| files::home_backend(app, username))
+}
+
+/// Pictures under a folder of a backend, all the way down (hidden ones skipped).
+async fn walk_backend(b: &dyn crate::osada1::vfs::Backend, owner: &str, found: &mut Vec<(String, Meta)>) {
+    use crate::osada1::vfs::RelPath;
+    let mut todo = vec![(RelPath::root(), String::new(), 0u32)];
+    while let Some((dir, rel, depth)) = todo.pop() {
+        let Ok(list) = b.list(&dir).await else { continue };
+        for e in list {
+            if e.name.starts_with('.') {
+                continue;
+            }
+            let path = format!("{rel}/{}", e.name);
+            if e.is_dir {
+                if let (Ok(c), true) = (dir.child(&e.name), depth < 64) {
+                    todo.push((c, path, depth + 1));
+                }
+            } else if is_picture(&e.name) {
+                let (dev, ino) = ident(owner, &path);
+                found.push((path, Meta { len: e.size, mtime: e.mtime, dev, ino }));
+            }
+        }
+    }
+}
+
+/// The first `max` bytes of a file of a backend (EXIF is at the start of a JPEG), or all of it.
+async fn read_backend(b: &dyn crate::osada1::vfs::Backend, path: &str, max: usize) -> io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let p = crate::osada1::vfs::RelPath::parse(path).map_err(|e| io::Error::other(e.to_string()))?;
+    let (_, r) = b.open(&p).await.map_err(|e| io::Error::other(e.to_string()))?;
+    let mut out = Vec::new();
+    r.take(max as u64).read_to_end(&mut out).await?;
+    Ok(out)
 }
 
 #[derive(Default)]
@@ -176,6 +240,10 @@ impl Index {
 /// one finished less than `gap` ago. A zero `gap` (files changed) while one
 /// runs gets another after it.
 pub fn kick(app: &Arc<App>, gap: Duration) {
+    // the files service on several nodes: its leader keeps the index, the others get it (D-R5)
+    if !crate::spread::leads(app) {
+        return;
+    }
     {
         let mut st = app.pics.state.lock().unwrap();
         if st.busy {
@@ -191,7 +259,7 @@ pub fn kick(app: &Arc<App>, gap: Duration) {
     let rt = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let t0 = Instant::now();
-        let scanned = scan(&app);
+        let scanned = scan(&app, &rt);
         match &scanned {
             Ok(s) if !s.is_empty() => tracing::info!("pictures: {s} in {:.1} s", t0.elapsed().as_secs_f32()),
             Ok(_) => {}
@@ -219,16 +287,33 @@ pub fn kick(app: &Arc<App>, gap: Duration) {
 }
 
 /// Brings the index up to date with the disk. Returns what changed ("" for nothing).
-fn scan(app: &App) -> anyhow::Result<String> {
+fn scan(app: &App, rt: &tokio::runtime::Handle) -> anyhow::Result<String> {
     let users: Vec<(i64, String)> = app.db.with(|c| {
         let mut st = c.prepare("SELECT id, username FROM users")?;
         let v = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>();
         v
     }).map_err(ah)?;
     let mut files = Vec::new();
+    // homes kept in a storage group (Round 26): walked through their backend
+    let mut elsewhere: HashMap<i64, Arc<dyn crate::osada1::vfs::Backend>> = HashMap::new();
     for (id, name) in &users {
+        if let Some(b) = kept_elsewhere(app, name) {
+            let mut found = Vec::new();
+            // not reachable now (its node down): what the index has of it stays
+            if rt.block_on(b.list(&crate::osada1::vfs::RelPath::root())).is_err() {
+                for p in app.pics.all().iter().filter(|p| p.owner == *id) {
+                    files.push((*id, p.path.clone(), Meta { len: p.size, mtime: p.mtime, dev: p.dev, ino: p.ino }));
+                }
+                elsewhere.insert(*id, b);
+                continue;
+            }
+            rt.block_on(walk_backend(b.as_ref(), &format!("u:{name}"), &mut found));
+            files.extend(found.into_iter().map(|(p, m)| (*id, p, m)));
+            elsewhere.insert(*id, b);
+            continue;
+        }
         let mut dirs = HashSet::new();
-        walk(&app.user_root(name), "", &mut dirs, &mut |path, m| files.push((*id, path, m)));
+        walk(&app.user_root(name), "", &mut dirs, &mut |path, m| files.push((*id, path, Meta::of(&m))));
     }
     app.pics.state.lock().unwrap().total = files.len();
 
@@ -255,21 +340,26 @@ fn scan(app: &App) -> anyhow::Result<String> {
             now.push((*p).clone());
             continue;
         }
-        let id = (m.dev(), m.ino());
+        let id = (m.dev, m.ino);
         let exif = match (exif_of.get(&id), known.get(&id)) {
-            (Some(e), Some(&(size, mtime))) if size == m.len() && mtime == m.mtime() => *e,
+            (Some(e), Some(&(size, mtime))) if size == m.len && mtime == m.mtime => *e,
             _ if is_jpeg(&path) => {
                 read += 1;
-                let mut f = app.user_root(&users.iter().find(|u| u.0 == owner).map(|u| u.1.clone()).unwrap_or_default());
-                f.push(path.trim_start_matches('/'));
-                exif_date(&f)
+                match elsewhere.get(&owner) {
+                    Some(b) => rt.block_on(read_backend(b.as_ref(), &path, 256 << 10)).ok().and_then(|d| exif_in(&d)),
+                    None => {
+                        let mut f = app.user_root(&users.iter().find(|u| u.0 == owner).map(|u| u.1.clone()).unwrap_or_default());
+                        f.push(path.trim_start_matches('/'));
+                        exif_date(&f)
+                    }
+                }
             }
             _ => None,
         };
         exif_of.insert(id, exif);
-        known.insert(id, (m.len(), m.mtime()));
-        let (taken, src) = date_of(exif, &path, m.mtime());
-        let p = Pic { owner, path, size: m.len(), mtime: m.mtime(), dev: m.dev(), ino: m.ino(), exif, taken, src };
+        known.insert(id, (m.len, m.mtime));
+        let (taken, src) = date_of(exif, &path, m.mtime);
+        let p = Pic { owner, path, size: m.len, mtime: m.mtime, dev: m.dev, ino: m.ino, exif, taken, src };
         added += 1;
         fresh.push(p.clone());
         now.push(p);
@@ -377,7 +467,16 @@ fn wall(t: i64) -> i64 {
 
 fn exif_date(path: &Path) -> Option<i64> {
     let f = fs::File::open(path).ok()?;
-    let ex = exif::Reader::new().read_from_container(&mut io::BufReader::new(f)).ok()?;
+    exif_from(&mut io::BufReader::new(f))
+}
+
+/// The date in the EXIF data of a file's first bytes.
+fn exif_in(data: &[u8]) -> Option<i64> {
+    exif_from(&mut Cursor::new(data))
+}
+
+fn exif_from<R: io::BufRead + io::Seek>(r: &mut R) -> Option<i64> {
+    let ex = exif::Reader::new().read_from_container(r).ok()?;
     [exif::Tag::DateTimeOriginal, exif::Tag::DateTimeDigitized, exif::Tag::DateTime].into_iter().find_map(|tag| {
         let exif::Value::Ascii(v) = &ex.get_field(tag, exif::In::PRIMARY)?.value else { return None };
         let d = exif::DateTime::from_ascii(v.first()?).ok()?;
@@ -644,7 +743,11 @@ fn decode_jpeg(data: &[u8], size: Size) -> anyhow::Result<DynamicImage> {
 
 /// A JPEG of `size` from the picture at `src`, upright.
 fn render(src: &Path, size: Size) -> anyhow::Result<Vec<u8>> {
-    let data = fs::read(src)?;
+    render_data(fs::read(src)?, size)
+}
+
+/// A JPEG of `size` from a picture's bytes, upright.
+fn render_data(data: Vec<u8>, size: Size) -> anyhow::Result<Vec<u8>> {
     let (mut img, orient) = if data.starts_with(&[0xff, 0xd8]) {
         let o = exif::Reader::new()
             .read_from_container(&mut Cursor::new(&data))
@@ -674,6 +777,19 @@ fn make(src: &Path, dst: &Path, size: Size) -> io::Result<Vec<u8>> {
         tracing::debug!("pictures: {}: {e:#}", src.display());
         Vec::new()
     });
+    keep_made(dst, out)
+}
+
+/// Makes and keeps the picture from its bytes (a home kept in a storage group).
+fn make_data(data: io::Result<Vec<u8>>, what: &str, dst: &Path, size: Size) -> io::Result<Vec<u8>> {
+    let out = data.map_err(anyhow::Error::from).and_then(|d| render_data(d, size)).unwrap_or_else(|e| {
+        tracing::debug!("pictures: {what}: {e:#}");
+        Vec::new()
+    });
+    keep_made(dst, out)
+}
+
+fn keep_made(dst: &Path, out: Vec<u8>) -> io::Result<Vec<u8>> {
     fs::create_dir_all(dst.parent().unwrap_or(dst))?;
     let tmp = dst.with_extension(format!("tmp{}", std::process::id()));
     fs::write(&tmp, &out)?;
@@ -705,17 +821,32 @@ async fn thumb(
     for s in t.path.segs() {
         src.push(s);
     }
-    let m = tokio::fs::metadata(&src).await.map_err(FsError::from)?;
-    if m.is_dir() {
-        return Err(FsError::IsDir.into());
-    }
+    // a home kept in a storage group (Round 26): the file through its backend, its made-up identity
+    let elsewhere = kept_elsewhere(&app, &owner);
+    let m = match &elsewhere {
+        Some(b) => {
+            let e = b.stat(&t.path).await?;
+            if e.is_dir {
+                return Err(FsError::IsDir.into());
+            }
+            let (dev, ino) = ident(&format!("u:{owner}"), &t.path.to_string());
+            Meta { len: e.size, mtime: e.mtime, dev, ino }
+        }
+        None => {
+            let m = tokio::fs::metadata(&src).await.map_err(FsError::from)?;
+            if m.is_dir() {
+                return Err(FsError::IsDir.into());
+            }
+            Meta::of(&m)
+        }
+    };
     let size = if q.s.as_deref() == Some("screen") { Size::Screen } else { Size::Small };
-    if size == Size::Screen && (!is_jpeg(&name) || m.len() <= SCREEN_MIN) {
+    if size == Size::Screen && (!is_jpeg(&name) || m.len <= SCREEN_MIN) {
         // small enough, or maybe animated: the picture itself
         let (e, r) = t.backend.open(&t.path).await?;
         return Ok(http_util::serve(e, r, &headers, &name, false, false, None).await);
     }
-    let key = cache_key(m.dev(), m.ino(), m.len(), m.mtime());
+    let key = cache_key(m.dev, m.ino, m.len, m.mtime);
     let etag = format!("\"{}{key}\"", size.dir());
     let cached = |b: axum::http::response::Builder| {
         b.header(header::ETAG, &etag).header(header::CACHE_CONTROL, "private, max-age=2592000, immutable")
@@ -737,7 +868,14 @@ async fn thumb(
             let _turn = app.pics.work.acquire().await.map_err(AppError::internal)?;
             match tokio::fs::read(&dst).await {
                 Ok(b) => b,
-                Err(_) => tokio::task::spawn_blocking(move || make(&src, &dst, size)).await.map_err(AppError::internal)?.map_err(AppError::internal)?,
+                Err(_) => match &elsewhere {
+                    Some(b) => {
+                        let data = read_backend(b.as_ref(), &t.path.to_string(), 512 << 20).await;
+                        let what = format!("{owner}{}", t.path);
+                        tokio::task::spawn_blocking(move || make_data(data, &what, &dst, size)).await.map_err(AppError::internal)?.map_err(AppError::internal)?
+                    }
+                    None => tokio::task::spawn_blocking(move || make(&src, &dst, size)).await.map_err(AppError::internal)?.map_err(AppError::internal)?,
+                },
             }
         }
     };
@@ -769,6 +907,7 @@ fn thumbs_ahead(app: &App, rt: &tokio::runtime::Handle) -> anyhow::Result<usize>
     })
     .map_err(ah)?;
     let pics = app.pics.all();
+    let mut elsewhere: HashMap<i64, Option<Arc<dyn crate::osada1::vfs::Backend>>> = HashMap::new();
     // newest first: that is the top of the grid
     let mut order: Vec<&Pic> = pics.iter().collect();
     order.sort_by(|a, b| b.taken.cmp(&a.taken));
@@ -789,9 +928,18 @@ fn thumbs_ahead(app: &App, rt: &tokio::runtime::Handle) -> anyhow::Result<usize>
         let Some(owner) = names.get(&p.owner) else { continue };
         let mut src = app.user_root(owner);
         src.push(p.path.trim_start_matches('/'));
+        let b = elsewhere.entry(p.owner).or_insert_with(|| kept_elsewhere(app, owner)).clone();
         let _turn = rt.block_on(app.pics.work.acquire())?;
         if !dst.exists() {
-            make(&src, &dst, Size::Small)?;
+            match b {
+                Some(b) => {
+                    let data = rt.block_on(read_backend(b.as_ref(), &p.path, 512 << 20));
+                    make_data(data, &format!("{owner}{}", p.path), &dst, Size::Small)?;
+                }
+                None => {
+                    make(&src, &dst, Size::Small)?;
+                }
+            }
             made += 1;
         }
     }

@@ -162,6 +162,12 @@ enum Call {
     LogQl { text: String, from: i64, to: i64, limit: usize },
     /// As the logs authority: how the rules ran (D-U32).
     RuleState,
+    /// As the logs authority: everything one session did (Round 27).
+    LogChain { sid: String },
+    /// As the logs authority: what a field of a dataset holds (the query page's suggestions).
+    LogValues { dataset: String, field: String, #[serde(default)] prefix: String, from: i64, to: i64 },
+    /// A chat file this node keeps (Round 27), by its sha256.
+    ChatFile { hash: String },
     /// As the mail instance's node: an operation on its Stalwart (D-U38).
     Mail { op: Value },
     /// As the mail instance's node: JMAP calls as a person, with a token osada signed (Round 15).
@@ -265,6 +271,8 @@ pub struct Node {
     reconciling: AtomicBool,
     rtts: Mutex<BTreeMap<NodeId, f64>>,
     jobs: Mutex<BTreeMap<String, Job>>,
+    routed_dials: Mutex<std::collections::BTreeSet<NodeId>>,
+    routed_said: Mutex<BTreeMap<NodeId, String>>,
     /// Chat's live part: what changed, who is typing (node/chat.rs).
     chat: chat::Live,
     /// An idp node's signing key (node/idp.rs, D-U45).
@@ -331,6 +339,8 @@ impl Node {
             reconciling: AtomicBool::new(false),
             rtts: Mutex::new(BTreeMap::new()),
             jobs: Mutex::new(BTreeMap::new()),
+            routed_dials: Mutex::new(std::collections::BTreeSet::new()),
+            routed_said: Mutex::new(BTreeMap::new()),
             chat: chat::Live::default(),
             idp_key: Mutex::new(None),
         });
@@ -509,7 +519,13 @@ impl Node {
                 .creds
                 .entry(ou)
                 .or_insert_with(|| Folded::new(id))
-                .catch_up(log, |s, e| s.apply(&serde_json::from_slice(&e.payload).map_err(|e| e.to_string())?)),
+                .catch_up(log, |s, e| {
+                    let op = serde_json::from_slice(&e.payload).map_err(|e| e.to_string())?;
+                    s.apply(&op)?;
+                    // when each factor was set, for the users page (Round 27)
+                    s.stamp(&op, e.time);
+                    Ok(())
+                }),
             Kind::Room => inner.rooms.entry(id).or_insert_with(|| Folded::new(id)).catch_up(log, |s, e| s.apply(e)),
         };
         match res {
@@ -1085,7 +1101,8 @@ impl Node {
         let cap = inner.cluster.state().placement.session_cap(user.ou).map(|(d, _)| u64::from(d) * 86_400_000);
         let expires = started + cap.map_or(life, |c| c.min(life));
         let token = random_hex(32);
-        let session = Session { sid: random_hex(16), user: user.id.clone(), started, expires, node: self.me.0.clone(), addr: addr.into() };
+        // the session's id from its token: what every node that sees the cookie writes in its lines (Round 27)
+        let session = Session { sid: crate::activity::sid_of(&token), user: user.id.clone(), started, expires, node: self.me.0.clone(), addr: addr.into() };
         let ev = json!({
             "event": "sign_in", "sid": session.sid, "user": user.id, "name": user.name, "actor": user.id, "actor_name": user.name,
             "token": sha256_hex(&token), "started": started, "expires": expires, "addr": addr, "factors": factors, "totp_step": totp_step,
@@ -1266,6 +1283,9 @@ impl Node {
             Call::LogBatch { lines, reset } => self.answer_log_batch(from, lines, reset),
             Call::LogQl { text, from: t0, to: t1, limit } => self.answer_log_ql(&text, t0, t1, limit),
             Call::RuleState => self.answer_rule_states(),
+            Call::LogChain { sid } => self.answer_log_chain(&sid),
+            Call::LogValues { dataset, field, prefix, from: t0, to: t1 } => self.answer_log_values(&dataset, &field, &prefix, t0, t1),
+            Call::ChatFile { hash } => self.answer_chat_file(&hash),
             Call::WebFiles { site, op, path, to, data, all } => self.answer_web_files(&site, &op, &path, to.as_deref(), data.as_deref(), all),
             Call::Stop { .. } | Call::Resume { .. } | Call::Head { .. } => self.answer_handover(from, call),
         }
@@ -1764,7 +1784,7 @@ mod tests {
 
         let mut seqs = Vec::new();
         for i in 0..70 {
-            seqs.push(b.chat_do(&anna, id, ChatOp::Say { text: format!("message {i}") }).await.unwrap());
+            seqs.push(b.chat_do(&anna, id, ChatOp::Say { text: format!("message {i}"), files: vec![] }).await.unwrap());
         }
         let rooms = a.chat_rooms(&ben.user);
         assert_eq!(rooms["rooms"][0]["name"], "kitchen");
@@ -1772,7 +1792,7 @@ mod tests {
         assert_eq!(rooms["rooms"][0]["last"]["text"], "message 69");
         assert_eq!(a.chat_rooms(&cyril.user)["rooms"].as_array().unwrap().len(), 0);
         assert!(a.chat_room(&cyril.user, id, None, None, 50).unwrap_err().contains("not in this room"));
-        assert!(a.chat_do(&cyril, id, ChatOp::Say { text: "let me in".into() }).await.unwrap_err().contains("not in this room"));
+        assert!(a.chat_do(&cyril, id, ChatOp::Say { text: "let me in".into(), files: vec![] }).await.unwrap_err().contains("not in this room"));
 
         // history: the latest page, then the one before (with the room's first line)
         let page = a.chat_room(&ben.user, id, None, None, 50).unwrap();
@@ -1818,7 +1838,7 @@ mod tests {
         assert_eq!(CollectionId::parse(&dm).unwrap(), crate::chat::dm_of(&anna.user.id, &ben.user.id));
         assert!(a.chat_dm(&anna, "anna").await.is_err());
         let dm = CollectionId::parse(&dm).unwrap();
-        b.chat_do(&ben, dm, ChatOp::Say { text: "psst".into() }).await.unwrap();
+        b.chat_do(&ben, dm, ChatOp::Say { text: "psst".into(), files: vec![] }).await.unwrap();
         let rooms = a.chat_rooms(&anna.user);
         assert_eq!(rooms["rooms"][0]["name"], "BEN");
         assert_eq!(rooms["rooms"][0]["unread"], 1);
@@ -1829,7 +1849,7 @@ mod tests {
             tokio::spawn(async move { a.chat_wait(v).await })
         };
         tokio::time::sleep(Duration::from_millis(50)).await;
-        b.chat_do(&anna, dm, ChatOp::Say { text: "yes?".into() }).await.unwrap();
+        b.chat_do(&anna, dm, ChatOp::Say { text: "yes?".into(), files: vec![] }).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), wait).await.expect("the wait to end with the change").unwrap();
     }
 

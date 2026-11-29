@@ -1,6 +1,7 @@
 <!DOCTYPE html>
-<!-- osada's office page (Round 18): osada's header (its x11 theme, the user's night/day and accent)
-     over the office suite, ZetaOffice (LibreOffice in WebAssembly).
+<!-- osada's office (Round 28): osada's header (its x11 theme, the user's night/day and accent) over
+     LibreOffice in WebAssembly (with Basic and VBA), the editor osada opens documents,
+     spreadsheets, presentations and drawings in. It saves by itself and takes in what others save.
      Derived from zetajs's examples/web-office (MIT, allotropia). -->
 <html>
 <head>
@@ -18,28 +19,39 @@
   html, body { height: 100%; }
   body { display: flex; flex-direction: column; overflow: hidden; }
   #topbar { flex: none; }
-  #topbar .doc { color: var(--fg); font-weight: bold; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40vw; }
-  #topbar .doc small { color: var(--fg-dim); font-weight: normal; }
-  #msg { font-size: 12px; }
+  #topbar .doc { color: var(--fg); font-weight: bold; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 34vw; }
+  #topbar .mark { color: var(--warn, #d80); font-size: 12px; white-space: nowrap; }
+  #topbar .mark.bad { color: var(--bad, #c33); }
+  #topbar .saves { color: var(--fg-dim); font-size: 12px; white-space: nowrap; }
+  #msg { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 30vw; }
   #msg.dim { color: var(--fg-dim); }
-  /* below the header: the office suite's own window */
+  /* below the header: LibreOffice's own window */
   .stage { position: relative; flex: 1; min-height: 0; background: #fff; border-top: 1px solid var(--border); }
   #loading { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; color: var(--fg-dim); background: var(--bg); text-align: center; padding: 20px; }
+  /* LibreOffice asks something while it opens the file: its window below, this a line above it */
+  #loading.asking { inset: 0 0 auto 0; flex-direction: row; padding: 6px 12px; gap: 8px; z-index: 5; pointer-events: none; border-bottom: 1px solid var(--fg-dim); color: var(--fg); }
+  #loading.asking .spinner { display: none; }
   .spinner { width: 46px; height: 46px; border: 6px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin 1.4s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
   /* Qt wants the canvas with this id, no border nor padding (an outline is fine) */
   #qtcanvas { border: 0 none; padding: 0; outline: none; width: 100%; height: 100%; visibility: hidden; display: block; }
-  /* the share dialog, as osada's */
+  .toast { position: fixed; right: 14px; bottom: 14px; z-index: 120; max-width: 46ch; padding: 8px 12px; background: var(--bg); color: var(--fg); border: 1px solid var(--accent); box-shadow: 0 2px 10px rgba(0,0,0,.3); opacity: 0; pointer-events: none; transition: opacity .2s; font-size: 13px; }
+  .toast.show { opacity: 1; }
+  .toast.warn { border-color: var(--warn, #d80); }
+  .toast.bad { border-color: var(--bad, #c33); }
+  /* the dialogs, as osada's */
   .share-find { flex: 1; min-width: 18em; }
   .share-results { border: 1px solid var(--accent); padding: 4px 8px 8px; margin: 4px 0 8px; }
   td.mono, b.mono { font-family: monospace; }
   .dlg-back { position: fixed; inset: 0; z-index: 100; background: rgba(0, 0, 0, .45); display: flex; align-items: flex-start; justify-content: center; padding: 12vh 10px 10px; }
   .dlg { width: 760px; max-width: 100%; max-height: 80vh; display: flex; flex-direction: column; }
-  .dlg > .body { overflow: auto; min-height: 0; }
+  .dlg > .body { overflow: auto; min-height: 0; padding: 6px 10px; }
   .dlg-buttons { display: flex; justify-content: flex-end; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--border); }
   .dlg-x { padding: 0 6px; font-size: 11px; }
   .dlg .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 6px 0; }
   .dlg .lbl { display: block; margin: 10px 0 3px; }
+  .dlg .lbl-in { width: 5em; color: var(--fg-dim); }
+  .dlg input.wide { flex: 1; min-width: 16em; }
   .dlg td.url { word-break: break-all; }
   .dlg td.act { white-space: nowrap; text-align: right; }
   .dlg input.num { width: 6em; }
@@ -50,17 +62,23 @@
 <header id="topbar"><div class="bar">
   <a class="brand" href="/files/home/">osada <small>// office</small></a>
   <span class="doc" id="name">office</span>
+  <span class="mark" id="mark"></span>
   <span id="msg" class="dim"></span>
   <span class="spacer"></span>
-  <button type="button" id="save" class="primary" disabled title="save it back to osada (LibreOffice's own save does the same)">save</button>
+  <span class="saves" id="saves" hidden title="what you change goes to osada a moment after you stop typing; what others save there comes in here">saves by itself</span>
+  <button type="button" id="saveas" title="a copy in another format (ODF, Word, Excel, PowerPoint, PDF…), next to it or downloaded">save a copy</button>
+  <button type="button" id="pdf" title="a PDF of it, next to it or downloaded">PDF</button>
+  <button type="button" id="print" title="print it: a PDF of it opens in a tab, print it from there">print</button>
   <button type="button" id="share" hidden title="share with users or by link">share</button>
-  <a id="back" class="btn-link" href="/">back to osada</a>
+  <a id="view" class="btn-link" href="/" title="its page in osada">view</a>
+  <a id="close" class="btn-link" href="/" title="back to osada">close</a>
   <span data-x11-controls></span>
 </div></header>
 <div class="stage" onselectstart="event.preventDefault()">
-  <div id="loading"><div class="spinner"></div><div id="loading-text">loading LibreOffice: about 52 MB the first time, kept by the browser after</div></div>
+  <div id="loading"><div class="spinner"></div><div id="loading-text">loading LibreOffice: about 55 MB the first time, kept by the browser after</div></div>
   <canvas id="qtcanvas" contenteditable="true" oncontextmenu="event.preventDefault()" onkeydown="event.preventDefault()"></canvas>
 </div>
+<div id="toast" class="toast"></div>
 <script src="office.js"></script>
 </body>
 </html>

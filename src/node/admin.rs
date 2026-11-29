@@ -318,6 +318,12 @@ impl Node {
         self.log_event(&mut self.lock(), LogKind::Admin, Verbosity::Minimal, event(actor, name, extra));
     }
 
+    /// An administrative change made by a module of this node (osada 0.1's pages, Round 27),
+    /// already a whole event.
+    pub fn log_admin_value(&self, ev: Value) {
+        self.log_event(&mut self.lock(), LogKind::Admin, Verbosity::Minimal, ev);
+    }
+
     pub(super) fn log_auth_as(&self, actor: &Actor, name: &str, level: Verbosity, extra: Value) {
         self.log_event(&mut self.lock(), LogKind::Auth, level, event(actor, name, extra));
     }

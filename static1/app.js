@@ -9,9 +9,17 @@ const S = { me: null, page: null, url: '', seq: 0 };
 function encP(p) { const e = encPath(p); return e ? '/' + e : ''; }
 /* the office suite (Round 18): what it opens, and its page for a file; back: here */
 function officeKind(name) { return !!S.me.office && /^(doc|sheet|slides|rtf|csv)$/.test(kindOf(name)); }
-function officeUrl(loc, path, write) {
-  return S.me.office + '?' + new URLSearchParams({ loc, path, ...(write ? {} : { ro: '1' }), back: location.pathname + location.search });
+function officeUrl(loc, path, write, back) {
+  return S.me.office + '?' + new URLSearchParams({ loc, path, ...(write ? {} : { ro: '1' }), back: back || location.pathname + location.search });
 }
+/* Round 28: documents, spreadsheets, presentations and drawings are edited in the office (LibreOffice
+   with Basic and VBA, saving by itself and taking in what others save), unless this browser is set
+   to the quick editors (settings); csv and plain text stay in the quick editors */
+function officeEdits(name) {
+  return !!(S.me && S.me.office) && !offline() && localStorage.getItem('osada.editor') !== 'quick' && /^(doc|sheet|slides|rtf)$/.test(kindOf(name));
+}
+/* what "edit" does for a file: the office for those, else the quick editors' (util.js) */
+function canEditIn(name) { return officeEdits(name) ? 'office' : editorOf(name); }
 const U = {
   files: (loc, p) => '/files/' + loc + '/' + encPath(p),
   view: (loc, p) => '/view/' + loc + encP(p),
@@ -123,6 +131,8 @@ window.onLangPick = async code => {
 
 async function route() {
   const url = location.pathname + location.search;
+  // an editor that saves by itself saves now, before going; asked only when that did not happen
+  if (S.page && url !== S.url && S.page.autosaves && S.page.dirty && S.page.dirty()) await S.page.save();
   if (S.page && url !== S.url && S.page.dirty && S.page.dirty()) {
     if (!(await confirmBox(tx('unsaved changes'), tx('leave this page? the changes are lost.'), tx('leave'), true))) {
       if (location.pathname + location.search !== S.url) history.pushState(null, '', S.url);
@@ -448,7 +458,7 @@ class FilesView {
     this.bOpen = btn(tx('open'), tx('open (enter)'), () => this.openSel());
     // the office suite (Round 18), straight from the list
     this.bOffice = btn(tx('office'), tx('open it in the office suite in the browser (LibreOffice); saving there writes it back here'), () => this.officeSel());
-    this.bOffice.hidden = !S.me.office || offline();
+    this.bOffice.hidden = !S.me.office || offline() || localStorage.getItem('osada.editor') !== 'quick';
     this.bEdit = btn(tx('edit'), tx('edit in the browser'), () => this.editSel());
     this.bDl = btn(tx('download'), tx('download'), () => this.download());
     this.bRen = btn(tx('rename'), tx('rename (f2)'), () => this.rename().catch(fail));
@@ -600,7 +610,7 @@ class FilesView {
     const s = this.selected(), one = s.length === 1 ? s[0] : null, w = this.write;
     this.bOpen.disabled = !one;
     this.bOffice.disabled = !(one && !one.dir && officeKind(one.name));
-    this.bEdit.disabled = !(one && !one.dir && editorOf(one.name) && w);
+    this.bEdit.disabled = !(one && !one.dir && canEditIn(one.name) && w);
     this.bDl.disabled = !s.length || s.some(e => e.dir);
     this.bDl.title = s.some(e => e.dir) ? tx('folders cannot be downloaded yet') : tx('download');
     this.bRen.disabled = !(one && w);
@@ -1045,7 +1055,8 @@ async function viewPage(loc, path) {
   const go = n => { if (n) navigate(U.view(loc, joinPath(dir, n)), true); };
   const back = inFolder ? U.files(loc, dir) : '/shared';
   // spreadsheets and documents not edited here are edited as an .ods / .odt made from them
-  const canEdit = write && editorOf(name), conv = write && !canEdit ? { sheet: 'ods', doc: 'odt', slides: 'odp' }[kindOf(name)] : null;
+  const canEdit = write && canEditIn(name), conv = write && !canEdit ? { sheet: 'ods', doc: 'odt', slides: 'odp' }[kindOf(name)] : null;
+  const quick = write && canEdit === 'office' && editorOf(name);
   let nav = null;
   if (v.prev || v.next) {
     const p = btn(tx('< prev'), tx('previous (left arrow)'), () => go(v.prev)), n = btn(tx('next >'), tx('next (right arrow)'), () => go(v.next));
@@ -1057,12 +1068,13 @@ async function viewPage(loc, path) {
     h('div', { class: 'titlebar' }, h('span', { class: 'grip', text: '::' }),
       inFolder ? crumbs(loc, ls.root_name, path, false) : h('span', { class: 'crumbs' }, h('span', { class: 'here', text: name })),
       h('span', { class: 'spacer' }), nav,
-      canEdit ? btn(tx('edit'), tx('edit (e)'), () => navigate(U.edit(loc, path))) : null,
+      canEdit ? btn(tx('edit'), canEdit === 'office' ? tx('edit in the office: LibreOffice in the browser, saving by itself (e)') : tx('edit (e)'), () => navigate(U.edit(loc, path))) : null,
+      quick ? btn(tx('quick edit'), tx('edit in the quick editor (saves by itself too)'), () => navigate(U.edit(loc, path) + '?quick=1')) : null,
       conv === 'ods' ? btn(tx('edit as .ods'), tx('spreadsheets are edited as .ods: make one from this next to it, and edit that'), () => withPart('edit', x => x.editAsOds(loc, path, name)).catch(fail)) : null,
       conv === 'odt' ? btn(tx('edit as .odt'), tx('documents are edited as .odt: make one from this next to it, and edit that'), () => withPart('edit', x => x.editAsOdt(loc, path, name)).catch(fail)) : null,
       conv === 'odp' ? btn(tx('edit as .odp'), tx('presentations are edited as .odp: make one from this next to it, and edit that'), () => withPart('edit', x => x.editAsOdp(loc, path, name)).catch(fail)) : null,
       // the office suite (Round 18): LibreOffice in the browser, a site of osada 0.2's at /web/<site>/
-      S.me.office && officeKind(name) && !offline()
+      S.me.office && officeKind(name) && !offline() && canEdit !== 'office'
         ? h('a', { class: 'btn-link', href: officeUrl(loc, path, write), text: tx('open in office'), title: tx('open it in the office suite in the browser (LibreOffice); saving there writes it back here') }) : null,
       loc === 'home' && S.me.versions && !offline() ? btn(tx('versions'), tx('earlier versions of {name}, from the backups', { name }),
         () => withPart('versions', x => x.versionsDialog(loc, path)).then(put => { if (put) route(); }, fail)) : null,

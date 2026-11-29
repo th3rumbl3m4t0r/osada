@@ -1047,6 +1047,12 @@ async fn sync(app: &Arc<App>, j: &Job, conf: &Conf, st: &mut Stats, label: &str,
         }
     }
 
+    // files kept in storage groups (Round 26): read from the group, linked by their SHA-256 when unchanged
+    if j.has("files") {
+        for (r, key, rec) in super::stores::backup_items(app) {
+            remote.push(Remote { remote: r, node: String::new(), part: "group", path: key, rec });
+        }
+    }
     let target = connect(app, conf)?;
     let res = snapshot(app, j, conf, &target, st, label, &items, &dirs, &remote).await;
     target.close().await;
@@ -1129,7 +1135,22 @@ async fn snapshot(
     }
     let mut man = Manifest::default();
     let total = items.len() + remote.len();
+    // the run, and each node's part, shown while they go (Round 26, D-R3)
+    let all: u64 = items.iter().map(|x| x.seen.0).sum::<u64>() + remote.iter().map(|x| x.rec.0).sum::<u64>();
+    let tr = crate::transfers::start("backup", format!("nightly backup {}", j.name), None, None, all);
+    let mut per_node: HashMap<String, (crate::transfers::Handle, u64)> = HashMap::new();
+    for r in remote.iter().filter(|r| !r.node.is_empty()) {
+        per_node
+            .entry(r.node.clone())
+            .or_insert_with(|| (crate::transfers::start("backup", format!("a node's {} for nightly backup {}", r.part, j.name), Some(&r.node), None, 0), 0))
+            .0
+            .add_total(r.rec.0);
+    }
+    let mut done = 0u64;
     for (i, it) in items.iter().enumerate() {
+        tr.set_done(done);
+        tr.set_moved(st.bytes);
+        done += it.seen.0;
         st.checked += 1;
         app.backup.set(format!(
             "{} of {total} files, {} sent ({}), {} linked: {}",
@@ -1170,6 +1191,14 @@ async fn snapshot(
     }
     // the nodes' parts: what the target has is linked, the rest comes over the link
     for (i, it) in remote.iter().enumerate() {
+        tr.set_done(done);
+        tr.set_moved(st.bytes);
+        done += it.rec.0;
+        let node_tr = per_node.get_mut(&it.node).map(|(h, d)| {
+            h.set_done(*d);
+            *d += it.rec.0;
+            h.clone()
+        });
         st.checked += 1;
         app.backup.set(format!(
             "{} of {total} files, {} sent ({}), {} linked: {}",
@@ -1194,8 +1223,12 @@ async fn snapshot(
             }
         }
         let bridge = app.bridge.as_ref().ok_or_else(|| anyhow!("no cluster"))?;
-        let stream = match bridge.backup_get(it.node.clone(), it.part.to_string(), it.path.clone()).await {
-            Ok(s) => s,
+        let got = if it.part == "group" { super::stores::backup_open(app, &it.path).await } else { bridge.backup_get(it.node.clone(), it.part.to_string(), it.path.clone()).await };
+        let stream = match got {
+            Ok(s) => match &node_tr {
+                Some(h) => h.count(s),
+                None => s,
+            },
             Err(e) => {
                 st.missing.push(format!("{}: {e}", it.remote));
                 continue;
@@ -1231,6 +1264,13 @@ async fn snapshot(
         known.insert(rec.3.clone(), format!("{part}/{}", it.remote));
         man.files.insert(it.remote.clone(), rec);
     }
+    tr.set_done(all);
+    tr.set_moved(st.bytes);
+    for (_, (h, d)) in per_node {
+        h.set_done(d);
+        h.finish();
+    }
+    tr.finish();
     man.finished = now();
     b.write(&at("manifest.json")?, once(serde_json::to_vec(&man)?)).await.context("writing manifest.json")?;
     b.rename(&RelPath::parse(&part)?, &RelPath::parse(label)?)

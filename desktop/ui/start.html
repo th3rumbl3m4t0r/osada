@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<!-- osada desktop's start page (Round 28): which osada to open, and files on this computer -->
+<html>
+<head>
+<meta charset="utf-8">
+<title>osada</title>
+<link rel="icon" href="osada.svg" type="image/svg+xml">
+<link rel="stylesheet" href="static/x11.css">
+<script src="static/x11.js"></script>
+<style>
+  body { margin: 0; }
+  main { max-width: 640px; margin: 28px auto; padding: 0 16px; }
+  .win { margin-bottom: 18px; }
+  .win .body { padding: 10px 12px; }
+  .row { display: flex; gap: 8px; align-items: center; margin: 8px 0; }
+  .row input { flex: 1; }
+  .dim { color: var(--fg-dim); font-size: 13px; }
+  .bad { color: var(--bad, #c33); }
+  ul.recent { list-style: none; padding: 0; margin: 6px 0; }
+  ul.recent li { padding: 4px 0; border-bottom: 1px solid var(--border); display: flex; gap: 8px; align-items: baseline; }
+  ul.recent a { cursor: pointer; color: var(--accent); }
+  ul.recent .where { color: var(--fg-dim); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+</style>
+</head>
+<body>
+<header id="topbar"><div class="bar"><span class="brand">osada <small>// desktop</small></span><span class="spacer"></span><span data-x11-controls></span></div></header>
+<main>
+  <section class="win">
+    <div class="titlebar"><span class="grip">::</span> your osada</div>
+    <div class="body">
+      <div class="dim">The address of your osada, as you open it in a browser. You sign in there once; this app keeps the sign-in.</div>
+      <form class="row" id="srv"><input id="url" type="text" placeholder="https://osada.example.org" spellcheck="false" autocomplete="url"><button class="primary" type="submit">open</button></form>
+      <div id="err" class="bad"></div>
+    </div>
+  </section>
+  <section class="win">
+    <div class="titlebar"><span class="grip">::</span> files on this computer</div>
+    <div class="body">
+      <div class="dim">Documents, spreadsheets and presentations open in osada's office (LibreOffice, with its macros), and save by themselves.</div>
+      <div class="row"><button class="primary" id="pick" type="button">open a file…</button></div>
+      <ul class="recent" id="recent"></ul>
+    </div>
+  </section>
+</main>
+<script src="start.js"></script>
+</body>
+</html>

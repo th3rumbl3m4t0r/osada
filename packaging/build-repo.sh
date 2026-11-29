@@ -5,7 +5,10 @@
 # install. On a build host with podman, createrepo_c, rpmsign and gpg, from the source tree:
 #
 #   OSADA_SIGN_KEY=<fingerprint> GNUPGHOME=<its keyring> STALWART_SHA256=<sha256> \
-#       [OSADA_RELEASE=2] packaging/build-repo.sh <out>
+#       [OSADA_RELEASE=2] [OSADA_DESKTOP=<folder>] packaging/build-repo.sh <out>
+#
+# OSADA_DESKTOP: a folder with desktop/build.sh's RPMs (osada-desktop-*.el9 and .el10), signed
+# and put in the EL9 and EL10 repositories with the rest.
 #
 # <out>/site is the site (packages of earlier builds stay in it); <out>/cache keeps cargo's
 # downloads, the build and Stalwart's release between runs. The program is built once, in a
@@ -33,10 +36,14 @@ rm -rf "$WORK"; mkdir -p "$WORK"
 echo "== osada $VER-$REL: the program (Rocky 9)"
 podman run --rm -v "$SRC:/src:ro,Z" -v "$CACHE/cargo:/cargo:Z" -v "$CACHE/target:/target:Z" \
     -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target "$IMG9" bash -euc '
-    dnf -q -y install rust cargo gcc make >/dev/null
-    cd /src && cargo build --release --locked 2>&1 | tail -2
-    /target/release/osada version | head -1'
+    dnf -q -y install rust cargo gcc make clang clang-devel >/dev/null
+    cd /src && if ! cargo build --release --locked > /tmp/build.log 2>&1; then tail -40 /tmp/build.log; exit 1; fi
+    tail -1 /tmp/build.log'
 BIN=$CACHE/target/release/osada
+# the program built now, not one left in the cache by an earlier build
+GOT=$("$BIN" version | head -1)
+[ "$GOT" = "osada $VER" ] || { echo "the program says \"$GOT\", not osada $VER" >&2; exit 1; }
+echo "   $GOT"
 NEED=$(objdump -T "$BIN" | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sort -V | tail -1)
 echo "   needs glibc $NEED at most"
 
@@ -90,6 +97,14 @@ rpms() {
 rpms el9 "$IMG9"
 rpms el10 "$IMG10"
 rpms "fc$FEDORA" "registry.fedoraproject.org/fedora:$FEDORA"
+# the desktop app (desktop/build.sh), EL9 and EL10
+if [ -n "${OSADA_DESKTOP:-}" ]; then
+    for el in el9 el10; do
+        d=$(ls "$OSADA_DESKTOP"/osada-desktop-*."$el".x86_64.rpm 2>/dev/null | sort -V | tail -1)
+        [ -s "$d" ] || { echo "OSADA_DESKTOP: no osada-desktop RPM for $el in $OSADA_DESKTOP" >&2; exit 1; }
+        cp "$d" "$WORK/$el/"
+    done
+fi
 # one Stalwart package for all of them
 cp "$WORK"/el9/stalwart-*.rpm "$WORK/el10/"
 cp "$WORK"/el9/stalwart-*.rpm "$WORK/fc$FEDORA/"

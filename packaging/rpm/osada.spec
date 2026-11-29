@@ -74,6 +74,14 @@ install -Dm644 -t %{buildroot}%{_datadir}/osada maildot-webmail-*.zip
 %{_datadir}/osada/maildot-webmail-*.zip
 
 %changelog
+* Sun Nov 29 2026 osada <packages@repo.th3rumbl3.com> - 0.3.0-2
+- the program 0.3.0 itself: 0.3.0-1 had 0.2.0-4's by mistake (its build had failed unseen)
+
+* Sun Nov 29 2026 osada <packages@repo.th3rumbl3.com> - 0.3.0-1
+- the office (LibreOffice in the browser, with Basic and VBA) as the editor for documents,
+  spreadsheets, presentations and drawings: it saves by itself and takes in what others save;
+  osada-desktop for EL9 and EL10
+
 * Tue Nov 24 2026 osada <packages@repo.th3rumbl3.com> - 0.2.0-3
 - osada-setup mail sets up mail whole (webmail included); nodes anywhere, named anything; the
   header reads osada // <instance>; open federation; default OUs

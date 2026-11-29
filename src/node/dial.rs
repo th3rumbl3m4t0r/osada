@@ -15,7 +15,7 @@
 //! copies of its certificates, sites that run on another node) without going through home.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     net::{SocketAddr, ToSocketAddrs},
     sync::Arc,
     time::Duration,
@@ -162,7 +162,13 @@ impl Node {
                     println!("{}: no longer dialing {who} at {addr}", n.me);
                     break;
                 }
-                let was_up = known.as_ref().is_some_and(|p| n.link.peers().contains(p));
+                // node control says this one is reached through others (Round 26): not dialed while there is a way
+                if known.as_ref().is_some_and(|p| !n.may_dial(&n.cluster_state().placement, p)) {
+                    drop(n);
+                    tokio::time::sleep(UP).await;
+                    continue;
+                }
+                let was_up = known.as_ref().is_some_and(|p| n.link.direct_peers().contains(p));
                 let r = match resolve(&addr) {
                     Err(e) => Err(e),
                     Ok(sa) => match &known {
@@ -225,6 +231,99 @@ impl Node {
 }
 
 impl Node {
+    /// Routes through nodes (Round 26, D-R1), every 5 s with the mesh: node control's costs to the
+    /// router; a routed link to every node without a direct one (or whose best path is not the
+    /// direct link); a direct link set off closed, a routed one closed when the direct link is best.
+    fn routes(self: &Arc<Self>, p: &crate::placement::Placement) {
+        let r = &self.link.router;
+        r.know(p.nodes.keys());
+        let direct = self.link.direct_peers();
+        // a direct link node control does not want (no default route, off) carries nothing here
+        let mut policy = p.route_policy();
+        for id in &direct {
+            if !p.dials_directly(&self.me, id) {
+                policy.set(&self.me, id, None);
+                policy.set_bulk(&self.me, id, None);
+            }
+        }
+        r.set_policy(policy);
+        // a bulk link whose way is the rest's again (Round 26's end)
+        self.link.drop_unneeded_bulk();
+        let routed: Vec<NodeId> = self.link.routed_peers().into_iter().map(|(id, _)| id).collect();
+        let off = |id: &NodeId| p.link_rules.iter().any(|x| x.use_ == crate::placement::LinkUse::Off && crate::overlay::Policy::key(&x.a, &x.b) == crate::overlay::Policy::key(&self.me, id));
+        for id in p.nodes.keys() {
+            if *id == self.me {
+                continue;
+            }
+            let next = r.next_hop(id);
+            if direct.contains(id) {
+                // closed when there is another way; kept (and said once) when it is the only one, so a
+                // setting that cuts a node off can still be put right through it
+                if off(id) || !p.dials_directly(&self.me, id) {
+                    if next.as_ref().is_some_and(|h| h != id) {
+                        self.link.drop_link(id, false);
+                        println!("{}: closed the direct link to {} (node control: through {})", self.me, p.node_label(id), p.node_label(next.as_ref().unwrap_or(id)));
+                    } else {
+                        let mut said = self.routed_said.lock().unwrap_or_else(|e| e.into_inner());
+                        let e = "kept: no other way".to_string();
+                        if said.get(id) != Some(&e) {
+                            eprintln!("{}: node control does not want the direct link to {}; kept, there is no other way yet", self.me, p.node_label(id));
+                            said.insert(id.clone(), e);
+                        }
+                    }
+                }
+                if routed.contains(id) && next.as_ref() == Some(id) {
+                    self.link.drop_link(id, true);
+                }
+            }
+            let wanted = next.as_ref().is_some_and(|h| h != id) || (!direct.contains(id) && next.is_some());
+            if wanted && !routed.contains(id) {
+                let mut busy = self.routed_dials.lock().unwrap_or_else(|e| e.into_inner());
+                if busy.insert(id.clone()) {
+                    let (n, id) = (self.clone(), id.clone());
+                    tokio::spawn(async move {
+                        match n.link.dial_routed(&id).await {
+                            Ok(()) => println!("{}: linked to {} through {}", n.me, n.cluster_state().placement.node_label(&id), n.link.router.next_hop(&id).map_or("?".into(), |h| n.cluster_state().placement.node_label(&h))),
+                            Err(e) => {
+                                let mut said = n.routed_said.lock().unwrap_or_else(|e| e.into_inner());
+                                let e = e.to_string();
+                                if said.get(&id) != Some(&e) {
+                                    eprintln!("{}: a routed link to {}: {e}", n.me, n.cluster_state().placement.node_label(&id));
+                                    said.insert(id.clone(), e);
+                                }
+                            }
+                        }
+                        n.routed_dials.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                    });
+                }
+            }
+        }
+    }
+
+    /// Whether this node dials `id` directly: node control allows it, or there is no other way.
+    fn may_dial(&self, p: &crate::placement::Placement, id: &NodeId) -> bool {
+        p.dials_directly(&self.me, id) || self.link.router.next_hop(id).is_none_or(|h| h == *id)
+    }
+
+    /// The paths this node takes (Round 26), for the map: each node with the hops on the way, and
+    /// the routed links up.
+    pub(crate) fn route_report(&self) -> serde_json::Value {
+        let routed: BTreeMap<String, f64> = self.link.routed_peers().into_iter().map(|(id, rtt)| (id.0, rtt.as_secs_f64() * 1e3)).collect();
+        let routed_bulk: BTreeMap<String, f64> = self.link.routed_bulk_peers().into_iter().map(|(id, rtt)| (id.0, rtt.as_secs_f64() * 1e3)).collect();
+        let (forwarded, dropped) = self.link.router.counts();
+        // bulk's paths where they differ from the rest's
+        let bulk: Vec<crate::overlay::Path> = self.link.router.paths_class(crate::overlay::BULK).into_iter().filter(|x| self.link.router.bulk_differs(&x.to)).collect();
+        serde_json::json!({
+            "paths": self.link.router.paths(),
+            "bulk_paths": bulk,
+            "routed_bulk": routed_bulk,
+            "routed": routed,
+            "direct": self.link.direct_peers(),
+            "forwarded": forwarded,
+            "dropped": dropped,
+        })
+    }
+
     /// Node control learns where `id` was reached: its link, and for an edge without public
     /// addresses, the host when it is a public IP (the dns tab shows what to point at it).
     async fn learn_link(self: &Arc<Self>, id: &NodeId, addr: &str) {
@@ -275,10 +374,12 @@ impl Node {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 let Some(n) = weak.upgrade() else { break };
                 let p = n.cluster_state().placement;
-                // a task ends when its node's link goes; it starts again when there is one
-                started.retain(|id| p.nodes.get(id).is_some_and(|x| x.link.is_some()));
+                n.routes(&p);
+                // a task ends when its node's link goes (or node control says it is not dialed
+                // directly, Round 26); it starts again when there is one
+                started.retain(|id| p.nodes.get(id).is_some_and(|x| x.link.is_some()) && n.may_dial(&p, id));
                 for (id, x) in &p.nodes {
-                    if *id != n.me && x.link.is_some() && !started.contains(id) {
+                    if *id != n.me && x.link.is_some() && !started.contains(id) && n.may_dial(&p, id) {
                         started.insert(id.clone());
                         n.mesh_to(id.clone());
                     }
@@ -296,7 +397,10 @@ impl Node {
                 let Some(n) = weak.upgrade() else { break };
                 let p = n.cluster_state().placement;
                 let Some(addr) = p.nodes.get(&id).and_then(|x| x.link.clone()) else { break };
-                if n.link.peers().contains(&id) {
+                if !n.may_dial(&p, &id) {
+                    break;
+                }
+                if n.link.direct_peers().contains(&id) {
                     wait = Duration::from_secs(5);
                 } else {
                     let r = match resolve(&addr) {

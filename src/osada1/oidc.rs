@@ -680,10 +680,13 @@ fn finish(app: &App, iss: &str, client: &Client, uri: &str, out: &str, req: &Aut
         expires: t + CODE_SECS,
         used: false,
     };
+    let (grant_id, scope_now) = (code.grant.clone(), code.scope.clone());
     let Some(code) = hold(&app.oidc.codes, code, |c| c.expires > t) else {
         return back(out, &[("error", "temporarily_unavailable"), ("error_description", "too many sign-ins at once")], state, iss);
     };
     tracing::info!("{} signed in to {}{}", user.username, client.name, if out != uri { " (through apptab)" } else { "" });
+    // the grant ties what its tokens do later to this sign-in (the chain, Round 27)
+    crate::activity::record(1, "oidc", "oidc_signin", &user.username, &client.name, json!(format!("scope {scope_now}")), Some(&grant_id));
     back(out, &[("code", &code)], state, iss)
 }
 
@@ -797,6 +800,7 @@ fn by_code(app: &App, iss: &str, client: &Client, req: &TokenReq) -> Result<Valu
             if let Some(g) = reused {
                 // someone else may have it: the tokens it gave go too
                 tracing::warn!("a code of {} was used twice; its tokens are revoked", client.name);
+                crate::activity::record(1, "oidc", "oidc_code_reused", "", &client.name, json!("its tokens revoked"), Some(&g));
                 app.db.with(|c| c.execute("DELETE FROM oidc_tokens WHERE grant_id = ?1", [g])).map_err(ie)?;
             }
             return Err(grant_err("unknown, used or expired code"));
@@ -811,7 +815,9 @@ fn by_code(app: &App, iss: &str, client: &Client, req: &TokenReq) -> Result<Valu
         _ => return Err(grant_err("code_verifier does not match the code_challenge")),
     }
     let user = user_by_id(app, code.user).map_err(ie)?.ok_or_else(|| grant_err("the account is disabled"))?;
-    issue(app, iss, client, &user, &code.scope, code.nonce.as_deref(), code.auth_time, &code.grant).map_err(ie)
+    let out = issue(app, iss, client, &user, &code.scope, code.nonce.as_deref(), code.auth_time, &code.grant).map_err(ie)?;
+    crate::activity::record(1, "oidc", "oidc_tokens", &user.username, &client.name, json!("for the code"), Some(&code.grant));
+    Ok(out)
 }
 
 fn by_refresh(app: &App, iss: &str, client: &Client, req: &TokenReq) -> Result<Value, Response> {
@@ -852,7 +858,9 @@ fn by_refresh(app: &App, iss: &str, client: &Client, req: &TokenReq) -> Result<V
     if n == 0 {
         return Err(grant_err("unknown or expired refresh token"));
     }
-    issue(app, iss, client, &user, &scope, None, auth_time, &grant).map_err(ie)
+    let out = issue(app, iss, client, &user, &scope, None, auth_time, &grant).map_err(ie)?;
+    crate::activity::record(1, "oidc", "oidc_refresh", &user.username, &client.name, json!(format!("scope {scope}")), Some(&grant));
+    Ok(out)
 }
 
 /// A short access token for `user` at the client named `client_name`, signed as `issue` signs

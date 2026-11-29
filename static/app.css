@@ -231,3 +231,43 @@ main:has(> .chat) { max-width: none; }
 .cal-event .bar { display: inline-block; width: 4px; height: 12px; margin-right: 6px; vertical-align: middle; }
 .cal-event .t { font-family: var(--font-mono); font-size: 11px; color: var(--fg-dim); }
 @media (max-width: 800px) { .contacts, .calendar { grid-template-columns: 1fr; } }
+
+/* the painter's menus (Round 26) */
+.ctxmenus { position: fixed; inset: 0; pointer-events: none; z-index: 1000; }
+.ctxmenu { position: fixed; pointer-events: auto; min-width: 200px; max-width: 380px; max-height: 80vh; overflow-y: auto; background: var(--panel); border: 1px solid var(--border); box-shadow: 3px 3px 0 rgba(0, 0, 0, .35); padding: 2px 0; font-size: 12px; }
+.ctxmenu .item { display: flex; gap: 6px; align-items: center; padding: 3px 8px; cursor: default; white-space: nowrap; }
+.ctxmenu .item .tick { width: 1em; color: var(--accent); }
+.ctxmenu .item .lbl { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+.ctxmenu .item .more { color: var(--fg-dim); }
+.ctxmenu .item:hover, .ctxmenu .item.open { background: var(--accent); color: var(--bg); }
+.ctxmenu .item:hover .tick, .ctxmenu .item.open .tick, .ctxmenu .item:hover .more, .ctxmenu .item.open .more { color: inherit; }
+.ctxmenu .item.disabled { color: var(--fg-dim); background: none; font-weight: bold; }
+.ctxmenu .item.danger { color: var(--danger); }
+.ctxmenu .item.danger:hover { color: var(--bg); background: var(--danger); }
+.ctxmenu .sep { height: 1px; background: var(--border); margin: 2px 0; }
+/* Round 27: pictures and files in chat */
+.chat-files { display: flex; flex-wrap: wrap; gap: 6px; margin: 3px 0 2px; }
+.chat-pic { display: block; border: 1px solid var(--border); line-height: 0; }
+.chat-pic:hover { border-color: var(--accent); }
+.chat-pic img { max-width: 320px; max-height: 240px; display: block; }
+.chat-file { display: inline-flex; align-items: baseline; gap: 2px; padding: 2px 8px; border: 1px solid var(--border); background: var(--panel-2); color: var(--fg); text-decoration: none; max-width: 420px; }
+.chat-file .n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-file:hover { border-color: var(--accent); color: var(--accent); }
+.chat-file.shared { border-style: dashed; }
+.chat-pane.drop { outline: 2px dashed var(--accent); outline-offset: -4px; }
+.chat-compose button.attach { align-self: stretch; }
+/* Round 27: what the query box offers while typing */
+.ql-wrap { position: relative; }
+.ql-dd { position: absolute; z-index: 30; min-width: 220px; max-width: 520px; max-height: 260px; overflow: auto; background: var(--panel-2); border: 1px solid var(--accent); box-shadow: 2px 2px 0 rgba(0,0,0,.3); font-family: var(--mono, ui-monospace, monospace); font-size: 12px; }
+.ql-dd .opt { padding: 2px 8px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ql-dd .opt:hover { background: var(--panel); color: var(--accent); }
+.ql-dd .opt.sel { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); color: var(--accent); }
+.golink { margin-bottom: 8px; }
+a.chainlink { color: var(--accent); }
+/* Round 27: the chain of a sign-in */
+.chain-top { display: grid; grid-template-columns: minmax(260px, 340px) 1fr; gap: 10px; margin-top: 6px; }
+.chain-left { border: 1px solid var(--border); background: var(--panel); padding: 6px 10px; max-height: 480px; overflow: auto; font-size: 12px; }
+.chain-left h4 { margin: 8px 0 4px; color: var(--accent); font-size: 11px; text-transform: uppercase; letter-spacing: .5px; }
+.chain-graph { border: 1px solid var(--border); height: 480px; background: var(--bg); }
+.chain-lower { margin-top: 10px; }
+.chain-lower .tabs a { cursor: pointer; }

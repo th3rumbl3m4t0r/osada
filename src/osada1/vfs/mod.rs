@@ -9,6 +9,7 @@ use bytes::Bytes;
 use futures_util::Stream;
 use tokio::io::{AsyncRead, AsyncSeek};
 
+pub mod group;
 pub mod local;
 pub mod sftp;
 

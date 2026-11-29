@@ -1,14 +1,26 @@
-/* osada's office page (Round 18): ?loc=<osada's loc>&path=<the file's path>[&ro=1]. The file is
-   fetched from osada (/api/raw, this origin, the signed-in session), opened in ZetaOffice
-   (LibreOffice in WebAssembly; office_thread.js runs in its UNO thread) and written back when
-   LibreOffice saves it: with If-Match, so that a file changed in osada meanwhile is not lost.
-   Saved in another format (LibreOffice's "use ODF format", save as): a new file next to it.
+/* osada's office (Round 28): the editor for documents, spreadsheets, presentations and drawings,
+   LibreOffice in WebAssembly with Basic and VBA, inside osada:
+   ?loc=<osada's loc>&path=<the file's path>[&ro=1][&back=<where it was opened from>].
+   It saves by itself, as osada's quick editors do (static1/edit.js autosave): a few seconds after
+   typing stops (at most 20 s after the first change) what changed goes to the file, with
+   If-Match; when someone else saved meanwhile, their file comes in and its changes go into the
+   document here in place (office_merge.js), then this one is saved on top. With nothing to save,
+   a change made elsewhere comes in by itself. The editing is in osada's files log (open, close,
+   the saves counted). LibreOffice's own Save, Save As, Export as PDF, Print and Close come here.
    Derived from zetajs's examples/web-office (MIT, allotropia). */
 'use strict';
 
+// all in a block: soffice.js (Emscripten's) has globals of its own (run, ...); only Module is shared
+{
+
 const q = new URLSearchParams(location.search);
-const loc = q.get('loc') || '', readOnly = q.get('ro') === '1';
+// the desktop app (desktop/): a file on this computer, read and written through the app (?local=)
+const local = q.get('local') && window.osadaDesktop ? window.osadaDesktop : null;
+const token = q.get('local') || '';
+const loc = q.get('loc') || '';
+let readOnly = q.get('ro') === '1';
 const segs = (q.get('path') || '').split('/').filter(Boolean);
+const path = '/' + segs.join('/');
 const name = segs[segs.length - 1] || '';
 const dir = segs.slice(0, -1);
 const ext = (/\.([A-Za-z0-9]{1,8})$/.exec(name) || [, ''])[1].toLowerCase();
@@ -16,47 +28,113 @@ const stem = ext ? name.slice(0, -(ext.length + 1)) : name;
 const enc = list => list.map(encodeURIComponent).join('/');
 const rawOf = list => '/api/raw/' + loc + (list.length ? '/' + enc(list) : '');
 const viewOf = list => '/view/' + loc + (list.length ? '/' + enc(list) : '');
-// the file in LibreOffice's file system, and where each file there goes in osada (with its etag)
-const FILE = '/tmp/office/file' + (ext ? '.' + ext : '');
-const places = { [FILE]: { segs, etag: null } };
+const filesOf = list => '/files/' + loc + (list.length ? '/' + enc(list) + '/' : '/');
+const lsOf = list => '/api/ls/' + loc + (list.length ? '/' + enc(list) : '');
+// the files in LibreOffice's file system: the one open, what is saved, theirs coming in
+const DIR = '/tmp/office';
+const FILE = DIR + '/file' + (ext ? '.' + ext : '');
+const OUT = DIR + '/out' + (ext ? '.' + ext : '');
+const THEIRS = DIR + '/theirs' + (ext ? '.' + ext : '');
 
 const $ = id => document.getElementById(id);
 const canvas = $('qtcanvas');
-let thrPort = null, modified = false, saving = false;
+let thrPort = null, etag = null, ready = false;
 
 function say(text, cls) { const m = $('msg'); m.textContent = text || ''; m.className = cls || ''; }
 function stopLoading(text, cls) {
+  $('loading').classList.remove('asking');
   $('loading').querySelector('.spinner').style.display = 'none';
   $('loading-text').textContent = text;
   $('loading-text').className = cls || '';
 }
+let toastT = null;
+function toast(text, cls) {
+  const t = $('toast');
+  t.textContent = text;
+  t.className = 'toast show ' + (cls || '');
+  clearTimeout(toastT);
+  toastT = setTimeout(() => { t.className = 'toast'; }, 5000);
+}
 
 $('name').textContent = name || 'office';
 document.title = name ? `${name} · office` : 'office';
-// back where it was opened from (the folder or the file's page), else the file's page
+// back where it was opened from (the folder or the file's page), else the folder
 const back = q.get('back') || '';
-$('back').href = back.startsWith('/') && !back.startsWith('//') ? back : loc && segs.length ? viewOf(segs) : '/';
-$('back').onclick = e => { if ((modified || saving) && !confirm('Not saved to osada yet. Leave anyway?')) e.preventDefault(); else modified = saving = false; };
+const backTo = back.startsWith('/') && !back.startsWith('//') ? back : loc && segs.length ? filesOf(dir) : '/';
+$('close').href = backTo;
+$('view').href = loc && segs.length ? viewOf(segs) : '/';
+if (local) { $('view').hidden = true; $('saves').title = 'what you change goes to the file a moment after you stop typing; what changes it on disk meanwhile comes in here'; document.querySelector('#topbar .brand').removeAttribute('href'); }
 
-// ZetaOffice's module: its files next to this page
-var Module = {
-  canvas,
-  uno_scripts: ['./zeta.js', './office_thread.js'],
-  locateFile: (path, prefix) => (prefix || '') + path,
-};
-
-async function fetchFile() {
-  if (!loc || !name) throw new Error('Open a document from osada: its page in files, then "open in office".');
-  const r = await fetch(rawOf(segs), { credentials: 'same-origin', cache: 'no-store' });
-  if (r.status === 401) throw new Error('Sign in to osada first, then open the file again.');
-  if (!r.ok) throw new Error(`${name}: ${r.status} ${r.statusText}`);
-  places[FILE].etag = r.headers.get('etag');
-  return new Uint8Array(await r.arrayBuffer());
+/* ---- the thread: requests with answers ---- */
+let reqN = 0;
+const waiting = new Map();
+// LibreOffice stopped (WebAssembly aborted): nothing more is answered
+let dead = '';
+function ask(cmd, args) {
+  return new Promise(resolve => {
+    if (dead) { resolve({ error: 'the office stopped: ' + dead }); return; }
+    const id = ++reqN;
+    waiting.set(id, { resolve });
+    thrPort.postMessage(Object.assign({ id, cmd }, args || {}));
+  });
 }
 
-async function put(list, bytes, how) {
+// LibreOffice's module: its files next to this page
+var Module = {
+  canvas,
+  uno_scripts: ['./zeta.js', './office_merge.js', './office_thread.js'],
+  locateFile: (p, prefix) => (prefix || '') + p,
+  // LibreOffice stopped (a crash in WebAssembly): say so, answer what waits, keep the page as it is
+  onAbort: what => {
+    if (dead) return;
+    dead = String(what || 'aborted').slice(0, 200);
+    console.error('office: LibreOffice stopped:', dead);
+    for (const [id, w] of waiting) { waiting.delete(id); w.resolve({ id, error: 'the office stopped: ' + dead }); }
+    say('The office stopped working (' + dead + '). What was saved is in the file; reload the page to go on.', 'bad');
+  },
+};
+
+async function call(method, url, body, headers) {
+  const r = await fetch(url, { method, credentials: 'same-origin', headers: { 'x-shelf': '1', ...(body ? { 'content-type': 'application/json' } : {}), ...(headers || {}) }, body: body ? JSON.stringify(body) : undefined });
+  let data = null;
+  try { data = await r.json(); } catch (e) { /* none */ }
+  if (!r.ok) { const err = new Error((data && data.error) || `${r.status} ${r.statusText}`); err.status = r.status; throw err; }
+  return data;
+}
+
+/* ---- the editing in the files log (Round 27): one line when it opens, one when it closes ---- */
+const edit = { id: null, stopped: false };
+const mine = () => (edit.id ? { 'x-edit-id': edit.id } : {});
+const opened = () => (local ? Promise.resolve() : call('POST', '/api/edit/open', { loc, path }).then(r => { if (!edit.stopped) edit.id = r.id; }).catch(() => {}));
+function closed() {
+  if (!edit.id) return;
+  const body = JSON.stringify({ id: edit.id });
+  edit.id = null;
+  if (navigator.sendBeacon) navigator.sendBeacon('/api/edit/close', new Blob([body], { type: 'text/plain' }));
+  fetch('/api/edit/close', { method: 'POST', keepalive: true, credentials: 'same-origin', headers: { 'x-shelf': '1', 'content-type': 'text/plain' }, body }).catch(() => {});
+}
+setInterval(() => { if (edit.id) call('POST', '/api/edit/alive', { id: edit.id }).then(r => { if (r && r.known === false && !edit.stopped) { edit.id = null; opened(); } }).catch(() => {}); }, 60000);
+window.addEventListener('pagehide', closed);
+window.addEventListener('pageshow', e => { if (e.persisted && !edit.id && !readOnly) opened(); });
+
+async function fetchFile() {
+  if (local) { const r = await local.read(token); return { bytes: new Uint8Array(r.bytes), etag: r.etag }; }
+  if (!loc || !name) throw new Error('Open a document from osada: its page in files, then "edit".');
+  const r = await fetch(rawOf(segs), { credentials: 'same-origin', cache: 'no-store', headers: mine() });
+  if (r.status === 401) throw new Error('Sign in to osada first, then open the file again.');
+  if (!r.ok) throw new Error(`${name}: ${r.status} ${r.statusText}`);
+  if (r.status !== 200) throw new Error(`${name} came back incomplete (${r.status}); open it again`);
+  return { bytes: new Uint8Array(await r.arrayBuffer()), etag: r.headers.get('etag') };
+}
+
+async function putRaw(list, bytes, how) {
+  if (local) {
+    // the file itself (If-Match: as it was on disk), else a new one next to it
+    const self = list.length === segs.length && list.every((x, i) => x === segs[i]);
+    return self ? local.write(token, bytes, how) : local.writeNext(token, list[list.length - 1], bytes, how !== 'new');
+  }
   const url = rawOf(list) + (how === 'new' ? '?mode=new' : '');
-  const headers = { 'x-shelf': '1' };
+  const headers = { 'x-shelf': '1', ...mine() };
   if (how && how !== 'new') headers['if-match'] = how;
   const r = await fetch(url, { method: 'PUT', credentials: 'same-origin', headers, body: bytes });
   let data = null;
@@ -64,86 +142,366 @@ async function put(list, bytes, how) {
   return { status: r.status, ok: r.ok, data, error: (data && data.error) || `${r.status} ${r.statusText}` };
 }
 
-/// LibreOffice saved `url` (a file:// of its own): to osada.
-async function stored(url) {
-  const p = decodeURIComponent(url.replace(/^file:\/\//, ''));
-  let place = places[p];
-  if (!place) {
-    // saved under another name or format: a new file next to the one opened
-    const base = p.split('/').pop();
-    const fresh = base.startsWith('file.') ? stem + base.slice(4) : base;
-    place = places[p] = { segs: [...dir, fresh], etag: null, fresh: true };
-  }
-  const bytes = FS.readFile(p);
-  const label = place.segs[place.segs.length - 1];
-  saving = true;
-  say(`saving ${label}…`, 'dim');
-  try {
-    let r = await put(place.segs, bytes, place.fresh ? 'new' : place.etag || '*');
-    if (r.status === 409 && place.fresh) {
-      if (!confirm(`${label} is in osada already. Replace it?`)) { say(`${label}: not saved`, 'warn'); return; }
-      r = await put(place.segs, bytes, '*');
-    } else if (r.status === 412) {
-      if (confirm(`${label} changed in osada since it was opened here. Replace it with this version anyway?\n(Cancel keeps both: this version is saved next to it as a copy.)`)) {
-        r = await put(place.segs, bytes, '*');
-      } else {
-        const copy = `${stem} (office ${new Date().toISOString().slice(0, 16).replace('T', ' ').replace(':', '.')})${ext ? '.' + ext : ''}`;
-        r = await put([...dir, copy], bytes, 'new');
-        if (r.ok) { say(`saved as ${copy}, next to ${label}`, 'warn'); return; }
-      }
+/* ---- saving by itself ---- */
+const PAUSE = 1500, LONGEST = 20000, TICK = 1000, LOOK = 5000;
+let modified = false, saving = false, held = '', firstChange = 0, lastInput = 0, lastLook = 0, told = 0, failed = '';
+let job = Promise.resolve();
+const run = f => (job = job.then(f).then(() => { failed = ''; }, e => { if (e.message !== failed) { say(e.message, 'bad'); } failed = e.message; }));
+const note = msg => { if (Date.now() - told > 60000) { told = Date.now(); toast(msg, 'warn'); } };
+function show() {
+  const m = $('mark');
+  m.textContent = saving ? 'saving…' : held ? 'not saved' : modified ? '* modified' : '';
+  m.className = 'mark' + (held ? ' bad' : '');
+}
+
+/* their file in, its changes into the document here */
+async function incoming(why) {
+  const cur = await fetchFile();
+  tlog('incoming', why || '', cur.etag, etag);
+  if (cur.etag && cur.etag === etag) return;
+  FS.writeFile(THEIRS, cur.bytes);
+  const r = await ask('merge', { path: THEIRS });
+  if (!r.ok) {
+    // could not be taken in: with nothing changed here their file is opened instead; else this
+    // version is kept next to it as a copy, and theirs opened
+    console.warn('office: merge', r.error);
+    if (window.officeTest) window.officeTest.merges.push({ error: r.error });
+    const st = await ask('state');
+    if (st.modified && !readOnly) {
+      const copy = `${stem} (mine ${new Date().toISOString().slice(0, 16).replace('T', ' ').replace(':', '.')})${ext ? '.' + ext : ''}`;
+      const p = await ask('pack', { to: OUT });
+      if (!p.ok) throw new Error(p.error);
+      const w = await putRaw([...dir, copy], FS.readFile(OUT), 'new');
+      if (!w.ok) throw new Error(`${copy}: ${w.error}`);
+      toast(`${name} changed elsewhere in a way that could not be merged here: your version is saved as ${copy}`, 'warn');
     }
-    if (!r.ok) { say(`${label}: not saved: ${r.error}`, 'bad'); return; }
-    place.etag = (r.data && r.data.etag) || null;
-    place.fresh = false;
+    const rl = await ask('reload', { path: THEIRS });
+    if (!rl.ok) throw new Error(rl.error);
+    etag = cur.etag;
     modified = false;
-    say(`saved to osada at ${new Date().toLocaleTimeString()}${place.segs !== segs && label !== name ? ` (as ${label})` : ''}`, 'ok');
-  } catch (e) {
-    say(`${label}: not saved: ${e.message}`, 'bad');
-  } finally {
-    saving = false;
+    show();
+    if (!st.modified) note(why || 'changed elsewhere: reloaded');
+    return;
+  }
+  etag = cur.etag;
+  modified = !!r.modified;
+  show();
+  const s = r.stats || {};
+  tlog('merged', s);
+  if (window.officeTest) window.officeTest.merges.push(JSON.parse(JSON.stringify(s, (k, v) => (typeof v === 'bigint' ? String(v) : v))));
+  if (s.clashes) note('changed elsewhere meanwhile, also where you changed it: yours kept there');
+  else note(why || 'changed elsewhere: their changes came in');
+}
+
+async function save() {
+  for (let tries = 0; ; tries++) {
+    const st = await ask('state');
+    if (!st.modified || held) { modified = !!st.modified; show(); return; }
+    const p = await ask('pack', { to: OUT });
+    if (!p.ok) throw new Error('not saved: ' + p.error);
+    saving = true;
+    show();
+    let w;
+    try {
+      w = await putRaw(segs, FS.readFile(OUT), etag || '*');
+    } finally {
+      saving = false;
+    }
+    tlog('put', w.status, etag, w.data && w.data.etag, p.rev);
+    if (w.ok) {
+      etag = (w.data && w.data.etag) || etag;
+      const s = await ask('saved', { rev: p.rev });
+      modified = !!s.modified;
+      firstChange = modified ? Date.now() : 0;
+      show();
+      say(`saved at ${new Date().toLocaleTimeString()}`, 'dim');
+      return;
+    }
+    show();
+    if (w.status === 403) { held = 'ro'; readOnly = true; show(); throw new Error(`${name}: you may not change it in osada`); }
+    if (w.status !== 412 || tries >= 2) throw new Error(`${name}: not saved: ${w.error}`);
+    await incoming('changed elsewhere meanwhile: your edits went on top of that version');
   }
 }
 
-async function onThread(e, file) {
+async function tick() {
+  if (!ready) return;
+  const st = await ask('state');
+  modified = !!st.modified;
+  show();
+  if (st.busy) return;
+  const now = Date.now();
+  if (modified && !readOnly) {
+    if (!firstChange) firstChange = now;
+    if (now - lastInput < PAUSE && now - firstChange < LONGEST) return;
+    return save();
+  }
+  firstChange = 0;
+  if (document.hidden || now - lastLook < LOOK) return;
+  // typing goes on here: what came in waits for a pause
+  if (now - lastInput < PAUSE * 2) return;
+  lastLook = now;
+  const l = local ? { file: await local.stat(token) } : await call('GET', lsOf(segs));
+  if (l.file && l.file.etag && l.file.etag !== etag) await incoming();
+}
+let running = false;
+setInterval(() => { if (running || !thrPort || dead) return; running = true; run(tick).then(() => { running = false; }); }, TICK);
+const saveNow = () => run(save);
+document.addEventListener('visibilitychange', () => { if (document.hidden && modified && !readOnly) saveNow(); });
+for (const ev of ['keydown', 'mousedown', 'wheel', 'compositionupdate']) canvas.addEventListener(ev, () => { lastInput = Date.now(); }, { passive: true, capture: true });
+
+/* ---- LibreOffice's own commands that are the page's ---- */
+const FORMATS = {
+  text: [['odt', 'writer8', 'ODF text'], ['docx', 'MS Word 2007 XML', 'Word'], ['docm', 'MS Word 2007 XML VBA', 'Word with macros'], ['doc', 'MS Word 97', 'Word 97-2003'],
+    ['rtf', 'Rich Text Format', 'rich text'], ['txt', 'Text', 'plain text'], ['html', 'HTML (StarWriter)', 'web page'], ['epub', 'EPUB', 'EPUB'], ['pdf', 'writer_pdf_Export', 'PDF']],
+  sheet: [['ods', 'calc8', 'ODF spreadsheet'], ['xlsx', 'Calc MS Excel 2007 XML', 'Excel'], ['xlsm', 'Calc MS Excel 2007 VBA XML', 'Excel with macros'], ['xls', 'MS Excel 97', 'Excel 97-2003'],
+    ['csv', 'Text - txt - csv (StarCalc)', 'CSV'], ['html', 'HTML (StarCalc)', 'web page'], ['pdf', 'calc_pdf_Export', 'PDF']],
+  slides: [['odp', 'impress8', 'ODF presentation'], ['pptx', 'Impress MS PowerPoint 2007 XML', 'PowerPoint'], ['pptm', 'Impress MS PowerPoint 2007 XML VBA', 'PowerPoint with macros'],
+    ['ppt', 'MS PowerPoint 97', 'PowerPoint 97-2003'], ['pdf', 'impress_pdf_Export', 'PDF']],
+  draw: [['odg', 'draw8', 'ODF drawing'], ['pdf', 'draw_pdf_Export', 'PDF'], ['svg', 'draw_svg_Export', 'SVG'], ['png', 'draw_png_Export', 'PNG']],
+};
+let docKind = 'other';
+const pdfFilter = () => ({ text: 'writer_pdf_Export', sheet: 'calc_pdf_Export', slides: 'impress_pdf_Export', draw: 'draw_pdf_Export' }[docKind] || 'writer_pdf_Export');
+
+async function exportBytes(filter, toExt) {
+  const to = DIR + '/export.' + toExt;
+  const r = await ask('export', { to, filter, options: toExt === 'csv' ? '44,34,76,1' : '' });
+  if (!r.ok) throw new Error(r.error);
+  return FS.readFile(to);
+}
+function download(bytes, fname, type) {
+  const href = URL.createObjectURL(new Blob([bytes], { type: type || 'application/octet-stream' }));
+  const a = document.createElement('a');
+  a.href = href; a.download = fname;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(href), 60000);
+}
+async function keepNext(fname, bytes) {
+  let w = await putRaw([...dir, fname], bytes, 'new');
+  if (w.status === 409) {
+    if (!confirm(`${fname} is in osada already. Replace it?`)) return false;
+    w = await putRaw([...dir, fname], bytes, '*');
+  }
+  if (!w.ok) throw new Error(`${fname}: ${w.error}`);
+  toast(`saved ${fname} next to ${name}`, 'ok');
+  return true;
+}
+
+function saveAsDialog(only) {
+  const list = (FORMATS[docKind] || []).filter(f => !only || f[0] === only);
+  if (!list.length) { toast('this one has no other formats here', 'warn'); return; }
+  const sel = el('select', {}, list.map(([x, , label]) => el('option', { value: x, text: `${label} (.${x})` })));
+  const other = list.find(f => f[0] !== ext);
+  sel.value = only || (other ? other[0] : list[0][0]);
+  const nameIn = el('input', { type: 'text', value: stem, class: 'wide', spellcheck: 'false' });
+  const where = el('select', {}, el('option', { value: 'save', text: 'save it next to ' + name }), el('option', { value: 'dl', text: 'download it' }));
+  if (readOnly) where.value = 'dl';
+  const go = async () => {
+    const f = list.find(x => x[0] === sel.value);
+    const fname = (nameIn.value.trim() || stem) + '.' + f[0];
+    box.close();
+    try {
+      say(`making ${fname}…`, 'dim');
+      const bytes = await exportBytes(f[1], f[0]);
+      if (where.value === 'dl') download(bytes, fname); else await keepNext(fname, bytes);
+      say('', 'dim');
+    } catch (e) { say(e.message, 'bad'); }
+  };
+  const box = dialogBox(only === 'pdf' ? 'export as PDF' : 'save a copy as', [
+    el('div', { class: 'row' }, el('span', { class: 'lbl-in', text: 'name' }), nameIn),
+    el('div', { class: 'row' }, el('span', { class: 'lbl-in', text: 'format' }), sel),
+    el('div', { class: 'row' }, el('span', { class: 'lbl-in', text: 'then' }), where),
+    el('div', { class: 'dim', text: `${name} itself stays as it is and goes on saving by itself.` }),
+  ], [['cancel', null], ['make it', go, 'primary']]);
+}
+
+async function printIt() {
+  try {
+    say('making a PDF to print…', 'dim');
+    const bytes = await exportBytes(pdfFilter(), 'pdf');
+    const href = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+    const w = window.open(href, '_blank');
+    if (!w) download(bytes, stem + '.pdf', 'application/pdf');
+    say('the PDF opened in a tab: print it from there', 'dim');
+  } catch (e) { say(e.message, 'bad'); }
+}
+
+async function leave(to) {
+  try { if (modified && !readOnly) await saveNow(); } catch (e) { /* asked below */ }
+  if ((modified || saving) && !readOnly && !confirm('Not saved to osada yet. Leave anyway?')) return;
+  modified = saving = false;
+  edit.stopped = true;
+  closed();
+  if (local) { window.close(); return; }
+  location.assign(to);
+}
+
+function fromLibreOffice(what) {
+  switch (what) {
+    case 'save': saveNow(); break;
+    case 'saveas': saveAsDialog(); break;
+    case 'pdf': saveAsDialog('pdf'); break;
+    case 'print': printIt(); break;
+    case 'close': leave(backTo); break;
+    case 'open': leave(filesOf(dir)); break;
+    case 'share': if (!$('share').hidden) shareDialog(); else toast('only the owner shares it', 'warn'); break;
+    case 'versions': toast('earlier versions: in osada, the file\'s page, versions', 'dim'); break;
+    case 'reload': lastLook = 0; run(() => incoming('reloaded')); break;
+    default: console.log('office: from LibreOffice', what);
+  }
+}
+
+/* a file LibreOffice wrote on its own (its Export dialog): next to the one opened */
+async function stored(url) {
+  const p = decodeURIComponent(String(url || '').replace(/^file:\/\//, ''));
+  if (!p || p === FILE || p.startsWith(DIR + '/out') || p.startsWith(DIR + '/export') || p.startsWith(DIR + '/theirs')) return;
+  let bytes;
+  try { bytes = FS.readFile(p); } catch (e) { return; }
+  const base = p.split('/').pop();
+  const fname = base.startsWith('file.') ? stem + base.slice(4) : base;
+  try { await keepNext(fname, bytes); } catch (e) { say(e.message, 'bad'); }
+}
+
+function onThread(e, file) {
   const d = e.data;
+  if (d.id !== undefined && waiting.has(d.id)) {
+    const w = waiting.get(d.id);
+    waiting.delete(d.id);
+    w.resolve(d);
+    return;
+  }
   switch (d.cmd) {
-    case 'thr_running': {
-      let bytes;
-      try { bytes = await file; } catch (err) { stopLoading(err.message, 'bad'); return; }
-      try { FS.mkdir('/tmp/office'); } catch (err) { /* there */ }
-      FS.writeFile(FILE, bytes);
-      $('loading-text').textContent = `opening ${name}…`;
-      thrPort.postMessage({ cmd: 'open', url: 'file://' + FILE, ro: readOnly });
-      break;
-    }
-    case 'ui_ready':
-      // the embedded window takes the canvas's size
-      window.dispatchEvent(new Event('resize'));
-      setTimeout(() => {
-        $('loading').style.display = 'none';
-        canvas.style.visibility = 'visible';
-        $('save').disabled = readOnly;
-        say(readOnly ? 'read only: you may not change it in osada' : '', readOnly ? 'warn' : 'dim');
-        canvas.focus();
-      }, 1000);
-      break;
+    case 'thr_running': start(file); break;
     case 'modified':
       modified = !!d.on;
-      if (modified && !saving) say('changed, not saved', 'warn');
+      if (modified && !firstChange) firstChange = Date.now();
+      show();
       break;
-    case 'stored':
-      stored(d.url);
-      break;
-    case 'error':
-      if ($('loading').style.display !== 'none' && d.what === 'open') stopLoading(`LibreOffice cannot open ${name}: ${d.message}`, 'bad');
-      else say(`${d.what}: ${d.message}`, 'bad');
-      break;
-    default:
-      console.log('office: from the thread', d);
+    case 'stored': stored(d.url); break;
+    case 'uno': fromLibreOffice(d.what); break;
+    default: console.log('office: from the thread', d);
   }
 }
 
-$('save').onclick = () => { if (thrPort && !readOnly) thrPort.postMessage({ cmd: 'save' }); };
+/* LibreOffice asks before it opens some files (macros: run them?; a password), in its window: that
+   is shown at once for a file with macros or encrypted, and for any file that takes long to open */
+function find(bytes, pat) {
+  const n = bytes.length - pat.length;
+  for (let i = bytes.indexOf(pat[0]); i !== -1 && i <= n; i = bytes.indexOf(pat[0], i + 1)) {
+    let j = 1;
+    while (j < pat.length && bytes[i + j] === pat[j]) j++;
+    if (j === pat.length) return true;
+  }
+  return false;
+}
+const ascii = t => [...t].map(c => c.charCodeAt(0)), utf16 = t => [...t].flatMap(c => [c.charCodeAt(0), 0]);
+const isCfb = bytes => bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0;
+// macros in it: Basic in an ODF file, VBA in Office's (vbaProject.bin; Word's and Excel's OLE files)
+function hasMacros(bytes) {
+  if (isCfb(bytes)) return find(bytes, utf16('_VBA_PROJECT')) || find(bytes, utf16('Macros'));
+  return find(bytes, ascii('Basic/')) || find(bytes, ascii('vbaProject.bin'));
+}
+// encrypted: an OLE file where a zip was due (Word, Excel, PowerPoint), ODF's whole-package encryption
+function mayAsk(bytes, fname) {
+  const ext = (fname.split('.').pop() || '').toLowerCase();
+  return (isCfb(bytes) && /x$|m$/.test(ext)) || (!isCfb(bytes) && find(bytes, ascii('encrypted-package')));
+}
+/* a file with macros: osada asks before LibreOffice opens it (LibreOffice's own question cannot be
+   answered here); the answer kept for the file when asked to */
+const MACROS_KEY = () => 'osada.macros:' + (local ? 'local:' : loc + ':') + (q.get('path') || name);
+function askMacros() {
+  try { const k = localStorage.getItem(MACROS_KEY()); if (k === 'run' || k === 'off') return Promise.resolve(k === 'run'); } catch (e) { /* not kept */ }
+  return new Promise(resolve => {
+    const keep = el('input', { type: 'checkbox', id: 'macros-keep' });
+    let done = false;
+    const answer = run => {
+      if (done) return;
+      done = true;
+      if (keep.checked) { try { localStorage.setItem(MACROS_KEY(), run ? 'run' : 'off'); } catch (e) { /* not kept */ } }
+      box.close();
+      resolve(run);
+    };
+    const box = dialogBox('macros', [
+      el('p', { text: `${name} has macros (Basic or VBA). They run in this page's LibreOffice, on this document: buttons, functions in cells, what happens when it opens. Run them only if you trust where it came from.` }),
+      el('label', { class: 'chk' }, keep, ' remember this for this file'),
+    ], [['run macros', () => answer(true), 'primary'], ['do not run them', () => answer(false)]], () => answer(false));
+  });
+}
+let revealed = false, macrosAsked = '';
+function reveal(why) {
+  if (revealed || ready) return;
+  revealed = true;
+  canvas.style.visibility = 'visible';
+  window.dispatchEvent(new Event('resize'));
+  $('loading').classList.add('asking');
+  $('loading-text').textContent = why;
+  canvas.focus();
+}
+
+async function start(file) {
+  let f;
+  try { f = await file; } catch (err) { stopLoading(err.message, 'bad'); return; }
+  try { FS.mkdir(DIR); } catch (err) { /* there */ }
+  FS.writeFile(FILE, f.bytes);
+  etag = f.etag;
+  $('loading-text').textContent = `opening ${name}…`;
+  let me = null;
+  try { me = local ? await local.user() : await call('GET', '/api/me'); } catch (e) { /* no name then */ }
+  let macros;
+  if (hasMacros(f.bytes)) {
+    $('loading-text').textContent = `${name} has macros: run them?`;
+    macros = await askMacros();
+    macrosAsked = macros ? 'run' : 'off';
+    $('loading-text').textContent = `opening ${name}${macros ? ' with its macros' : ', its macros off'}…`;
+  }
+  const asks = mayAsk(f.bytes, name);
+  const early = setTimeout(() => reveal(asks ? `${name} is encrypted: LibreOffice asks for its password, below` : `opening ${name}… (if LibreOffice asks something, it is below)`), asks ? 0 : 12000);
+  const r = await ask('open', { url: 'file://' + FILE, ro: readOnly, macros, test: location.hash === '#test', user: me ? { name: me.username, mail: me.upn || '' } : null });
+  clearTimeout(early);
+  if (!r.ok) { stopLoading(`LibreOffice cannot open ${name}: ${r.error}`, 'bad'); return; }
+  docKind = r.kind;
+  if (!readOnly) opened();
+  // share: the owner's (as in osada's file list; a file's own listing does not say whose it is)
+  if (!local) call('GET', lsOf(segs.slice(0, -1))).then(l => { if (l && l.owner) $('share').hidden = false; }).catch(() => {});
+  // the embedded window takes the canvas's size
+  window.dispatchEvent(new Event('resize'));
+  setTimeout(() => {
+    $('loading').style.display = 'none';
+    $('loading').classList.remove('asking');
+    canvas.style.visibility = 'visible';
+    ready = true;
+    say(readOnly ? 'read only: you may not change it in osada (changes made elsewhere still come in)' : '', readOnly ? 'warn' : 'dim');
+    $('saves').hidden = readOnly;
+    canvas.focus();
+  }, 1000);
+}
+
+// the tests' hook
+// the tests' log: what the page did (saves, looks, merges), JSON-safe
+const tlog = (...e) => { if (window.officeTest) window.officeTest.log.push(JSON.stringify([Date.now() % 100000, ...e], (k, v) => (typeof v === 'bigint' ? String(v) : v))); };
+if (location.hash === '#test') window.officeTest = { ask, saveNow, merges: [], log: [], get state() { return { modified, saving, held, etag, ready, revealed, macros: macrosAsked, kind: docKind }; } };
+
+$('saveas').onclick = () => saveAsDialog();
+$('pdf').onclick = () => saveAsDialog('pdf');
+$('print').onclick = () => printIt();
+$('close').onclick = e => { e.preventDefault(); leave(backTo); };
+$('view').onclick = e => { e.preventDefault(); leave($('view').href); };
+
+/* a small window of osada's look */
+function dialogBox(title, body, buttons, onDismiss) {
+  const close = () => { backEl.remove(); document.removeEventListener('keydown', esc, true); };
+  // closed without a button (x, esc, a click beside it)
+  const dismiss = () => { close(); if (onDismiss) onDismiss(); };
+  const esc = ev => { if (ev.key === 'Escape') { ev.preventDefault(); dismiss(); } };
+  const win = el('div', { class: 'win dlg', role: 'dialog' },
+    el('div', { class: 'titlebar' }, el('span', { class: 'grip', text: '::' }), title, el('span', { class: 'spacer' }), el('button', { class: 'dlg-x', text: 'x', title: 'close (esc)', onclick: dismiss })),
+    el('div', { class: 'body' }, body),
+    el('div', { class: 'dlg-buttons' }, buttons.map(([label, f, cls]) => el('button', { class: cls || '', text: label, onclick: f || dismiss }))));
+  const backEl = el('div', { class: 'dlg-back', onclick: ev => { if (ev.target === backEl) dismiss(); } }, win);
+  document.body.append(backEl);
+  document.addEventListener('keydown', esc, true);
+  return { close };
+}
 
 /* ---- share (as osada's file list does): users of this server, public links ---- */
 function el(tag, attrs, ...kids) {
@@ -154,13 +512,6 @@ function el(tag, attrs, ...kids) {
   }
   for (const k of kids.flat()) if (k != null && k !== false) e.append(k);
   return e;
-}
-async function call(method, url, body) {
-  const r = await fetch(url, { method, credentials: 'same-origin', headers: { 'x-shelf': '1', ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
-  let data = null;
-  try { data = await r.json(); } catch (e) { /* none */ }
-  if (!r.ok) throw new Error((data && data.error) || `${r.status} ${r.statusText}`);
-  return data;
 }
 const day = t => t ? new Date(t * 1000).toLocaleDateString() : '';
 function shareDialog() {
@@ -266,12 +617,8 @@ function shareDialog() {
   }
   load().catch(e => below.replaceChildren(el('div', { class: 'bad', text: e.message })));
 }
-$('share').onclick = shareDialog;
-// sharing is the owner's (as in the file list)
-if (loc && segs.length && !q.get('ro')) {
-  call('GET', '/api/ls/' + loc + (dir.length ? '/' + enc(dir) : '')).then(v => { $('share').hidden = !v.owner; }, () => {});
-}
-window.addEventListener('beforeunload', e => { if (modified || saving) { e.preventDefault(); e.returnValue = ''; } });
+
+window.addEventListener('beforeunload', e => { if ((modified || saving) && !readOnly) { e.preventDefault(); e.returnValue = ''; } });
 // the wheel scrolls the document, not the page
 canvas.addEventListener('wheel', e => e.preventDefault(), { passive: false });
 // Qt learns of a changed zoom from a second resize
@@ -283,8 +630,8 @@ window.addEventListener('resize', () => setTimeout(() => {
 
 if (!window.crossOriginIsolated) {
   stopLoading('This page needs the headers Cross-Origin-Opener-Policy: same-origin and Cross-Origin-Embedder-Policy: require-corp (admin → web → its site → headers).', 'bad');
-} else if (!loc || !name) {
-  stopLoading('Open a document from osada: its page in files, then "open in office".', 'warn');
+} else if ((!loc && !local) || !name) {
+  stopLoading('Open a document from osada: its page in files, then "edit".', 'warn');
 } else {
   const file = fetchFile();
   file.catch(() => {});
@@ -293,4 +640,6 @@ if (!window.crossOriginIsolated) {
   s.onload = () => Module.uno_main.then(port => { thrPort = port; port.onmessage = e => onThread(e, file); });
   s.onerror = () => stopLoading('LibreOffice\'s files are not on this site (soffice.js)', 'bad');
   document.body.appendChild(s);
+}
+
 }

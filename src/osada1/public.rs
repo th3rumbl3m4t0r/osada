@@ -92,11 +92,13 @@ async fn target(app: &App, token: &str, sub: Option<&String>) -> Res<(Link, Arc<
     let path = if l.is_dir { l.path.join(&RelPath::parse(sub.map_or("", |s| s))?) } else { l.path.clone() };
     let b: Arc<dyn Backend> = match &l.group {
         Some(g) => {
+            // on this disk, or in a storage group (Round 26)
             let dir = app.cfg.data.join("groups").join(g);
-            if !dir.is_dir() {
+            let owner = format!("g:{g}");
+            if !dir.is_dir() && crate::osada1::stores::store_of(app, &owner).is_none() {
                 return Err(AppError::not_found());
             }
-            Arc::new(crate::osada1::vfs::local::Local::new(dir, app.tmp_dir()))
+            crate::osada1::stores::backend(app, &owner, dir)
         }
         None => files::owner_backend(app, &l.owner, l.mount).await?,
     };

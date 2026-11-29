@@ -254,7 +254,7 @@ async fn create_share(State(app): State<Arc<App>>, user: User, Json(req): Json<S
     }
     let to: i64 = app
         .db
-        .opt(|c| c.query_row("SELECT id FROM users WHERE username = ?1 AND disabled = 0", [name], |r| r.get(0)))?
+        .opt(|c| c.query_row("SELECT id FROM users WHERE username = ?1 AND disabled = 0", [&name], |r| r.get(0)))?
         .ok_or_else(|| AppError::bad("no such user"))?;
     if to == user.id {
         return Err(AppError::bad("that is you"));
@@ -269,6 +269,7 @@ async fn create_share(State(app): State<Arc<App>>, user: User, Json(req): Json<S
             )?;
             c.query_row("SELECT id FROM group_shares WHERE group_id = ?1 AND path = ?2 AND recipient_id = ?3", params![gid, path, to], |r| r.get::<_, i64>(0))
         })?;
+        crate::activity::record(1, "files", "share_made", &user.username, &format!("/{}", path.trim_start_matches('/')), json!(format!("with {name}{}", if req.write { ", may change it" } else { "" })), Some(&format!("g{gid}")));
         return Ok(Json(json!({ "id": -id })));
     }
     let id = app.db.with(|c| {
@@ -290,11 +291,13 @@ async fn create_share(State(app): State<Arc<App>>, user: User, Json(req): Json<S
             |r| r.get::<_, i64>(0),
         )
     })?;
+    crate::activity::record(1, "files", "share_made", &user.username, &format!("/{}", path.trim_start_matches('/')), json!(format!("with {name}{}", if req.write { ", may change it" } else { "" })), None);
     Ok(Json(json!({ "id": id })))
 }
 
 /// The owner revokes a share, or the recipient drops it.
 async fn delete_share(State(app): State<Arc<App>>, user: User, Path(id): Path<i64>) -> Res<Json<Value>> {
+    crate::activity::record(1, "files", "share_removed", &user.username, &format!("share {id}"), Value::Null, None);
     if id < 0 {
         // out of a group's folder: its recipient, who made it, or a member now
         let row: Option<(String, i64, Option<i64>)> = app.db.opt(|c| c.query_row("SELECT group_id, recipient_id, by_id FROM group_shares WHERE id = ?1", [-id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))?;
@@ -377,6 +380,7 @@ async fn create_link(State(app): State<Arc<App>>, user: User, Json(req): Json<Li
                 return Err(AppError::bad(format!("not sent to {a}: {why}")));
             }
         }
+        crate::activity::record(1, "files", "link_made", &user.username, &format!("/{}", path.trim_start_matches('/')), json!(format!("public link{}{}", expires.map(|e| format!(" until {e}")).unwrap_or_default(), send_to.as_ref().map(|a| format!(", mailed to {a}")).unwrap_or_default())), Some(&format!("g{gid}")));
         return Ok(Json(json!({ "id": -id, "token": token, "url": link_url(&app, &token), "sent_to": send_to })));
     }
     let id = app.db.with(|c| {
@@ -392,6 +396,7 @@ async fn create_link(State(app): State<Arc<App>>, user: User, Json(req): Json<Li
             return Err(AppError::bad(format!("not sent to {a}: {why}")));
         }
     }
+    crate::activity::record(1, "files", "link_made", &user.username, &format!("/{}", path.trim_start_matches('/')), json!(format!("public link{}{}", expires.map(|e| format!(" until {e}")).unwrap_or_default(), send_to.as_ref().map(|a| format!(", mailed to {a}")).unwrap_or_default())), None);
     Ok(Json(json!({ "id": id, "token": token, "url": link_url(&app, &token), "sent_to": send_to })))
 }
 
@@ -403,6 +408,7 @@ async fn mail_link(app: &App, user: &User, to: &str, path: &str, token: &str, ex
 }
 
 async fn delete_link(State(app): State<Arc<App>>, user: User, Path(id): Path<i64>) -> Res<Json<Value>> {
+    crate::activity::record(1, "files", "link_removed", &user.username, &format!("link {id}"), Value::Null, None);
     if id < 0 {
         let row: Option<(String, Option<i64>)> = app.db.opt(|c| c.query_row("SELECT group_id, by_id FROM group_links WHERE id = ?1", [-id], |r| Ok((r.get(0)?, r.get(1)?))))?;
         let (gid, by) = row.ok_or_else(AppError::not_found)?;

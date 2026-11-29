@@ -44,6 +44,7 @@ p { margin: 0 0 8px; }
 .form3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 12px; max-width: 760px; }
 .span2 { grid-column: 1 / -1; }
 .chk { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; white-space: nowrap; text-transform: none; }
+.chk.block { display: flex; white-space: normal; margin: 4px 0; }
 .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; }
 .row-end { display: flex; justify-content: flex-end; gap: 6px; }
 .lbl.gap { display: block; margin-top: 14px; margin-bottom: 4px; }

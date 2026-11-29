@@ -230,11 +230,15 @@ static MAIL_INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// sync API lists everyone, as before. `<node>/mail-imported` holds its name.
 /// The programs that sign people in (osada 0.1's OIDC clients, changed in the admin pages) into
 /// the cluster log, so every idp node knows them (D-U45): at start and every minute, what differs.
-async fn publish_oidc_clients(node: Arc<Node>, db: Arc<osada1::db::Db>) {
+async fn publish_oidc_clients(node: Arc<Node>, db: Arc<osada1::db::Db>, spread: Arc<crate::spread::Spread>) {
     let mut first = true;
     loop {
         tokio::time::sleep(Duration::from_secs(if first { 20 } else { 60 })).await;
         first = false;
+        // the files service on several nodes: its leader's table is the one (D-R5)
+        if !spread.leading() {
+            continue;
+        }
         let rows = db.with(|c| {
             let mut st = c.prepare("SELECT name, secret_hash, redirect_uris, users FROM oidc_clients")?;
             let rows = st.query_map([], |r| {
@@ -332,8 +336,9 @@ async fn import_mail(node: Arc<Node>, dir: PathBuf, db: Arc<osada1::db::Db>) {
     }
 }
 
-/// The node, as osada 0.1's module sees it.
-struct NodeBridge(Arc<Node>);
+/// The node, as osada 0.1's module sees it; with the files service on several nodes, sessions other
+/// nodes hold too (crate::spread).
+struct NodeBridge(Arc<Node>, Option<Arc<crate::spread::Spread>>);
 
 impl NodeBridge {
     fn person(&self, s: &Session, u: &User) -> Person {
@@ -350,14 +355,36 @@ impl NodeBridge {
 }
 
 impl Bridge for NodeBridge {
+    fn admin_event(&self, event: serde_json::Value) {
+        self.0.log_admin_value(event);
+    }
+
+    fn group_ctx(&self, group: &str) -> Option<crate::groups::Ctx> {
+        let p = self.0.cluster_state().placement;
+        let g = p.storage_groups.get(group)?.clone();
+        let me = self.0.me().clone();
+        let data = self.0.data_dir()?;
+        let fd = p.nodes.get(&me).and_then(|n| n.files_dir.clone());
+        let (base, _) = crate::filesdir::base(&data, fd.as_deref(), &me);
+        Some(crate::groups::Ctx { link: self.0.link_handle(), me, local: crate::pieces::Store::new(&base), name: group.to_string(), group: g, key: None })
+    }
+
+    fn storage_group_names(&self) -> Vec<String> {
+        self.0.cluster_state().placement.storage_groups.keys().cloned().collect()
+    }
+
     fn person(&self, token: &str) -> Option<Person> {
-        let (s, u) = self.0.session(token)?;
-        Some(NodeBridge::person(self, &s, &u))
+        match self.0.session(token) {
+            Some((s, u)) => Some(NodeBridge::person(self, &s, &u)),
+            None => self.1.as_ref()?.person_by_hash(&hex::encode(<sha2::Sha256 as sha2::Digest>::digest(token.as_bytes()))),
+        }
     }
 
     fn person_by_hash(&self, hash: &str) -> Option<Person> {
-        let (s, u) = self.0.session_by_hash(hash)?;
-        Some(NodeBridge::person(self, &s, &u))
+        match self.0.session_by_hash(hash) {
+            Some((s, u)) => Some(NodeBridge::person(self, &s, &u)),
+            None => self.1.as_ref()?.person_by_hash(hash),
+        }
     }
 
     fn sign_in(&self, name: String, password: String, addr: String) -> BoxFuture<'static, Result<String, String>> {
@@ -659,6 +686,7 @@ pub async fn serve(cfg: osada1::Config) -> Result<(), String> {
     node.spawn_certs(lan);
     node.spawn_ship();
     node.spawn_logs();
+    node.spawn_chat_files();
     link.spawn_accept();
     for p in var("OSADA_PEERS").unwrap_or_default().split(',').map(str::trim).filter(|p| !p.is_empty()) {
         // `[<name or id>@]<host:port>`; a name not known (yet): whichever node of the cluster is there (D-U19)
@@ -676,17 +704,26 @@ pub async fn serve(cfg: osada1::Config) -> Result<(), String> {
     }
     import_apptab(&node, &dir, &app).await;
     import_outside(&node, &dir, &app).await;
+    // the files service on several nodes (Round 26's end, D-R5): this node's disk has the homes
+    let spread = crate::spread::Spread::start(node.clone(), dir.clone());
+    if osada1::db::get_setting(&app.db, "files_disk").ok().flatten().as_deref() != Some(node.me().0.as_str()) {
+        let _ = osada1::db::set_setting(&app.db, "files_disk", &node.me().0);
+    }
+    if let Some(pos) = Some(osada1::repl::read_position(&app.cfg.data)).filter(|p| p.0 > 0) {
+        osada1::repl::LOG.load_position(pos.0, pos.1);
+    }
+    app.spread = Some(spread.clone());
     tokio::spawn(import_mail(node.clone(), dir.clone(), app.db.clone()));
-    tokio::spawn(publish_oidc_clients(node.clone(), app.db.clone()));
+    tokio::spawn(publish_oidc_clients(node.clone(), app.db.clone(), spread.clone()));
     if !dir.join("outside-imported").exists() {
         return Err("outside networks of osada 0.1 not brought over yet; not starting (it would empty them)".into());
     }
     println!("{} node of the cluster, links on {} (udp)", tls.node, link.local_addr().map_err(s)?);
-    app.bridge = Some(Arc::new(NodeBridge(node.clone())));
+    app.bridge = Some(Arc::new(NodeBridge(node.clone(), Some(spread.clone()))));
     // requests an edge node relays (relay.rs), from nodes with the role edge-http
     let relayed = Arc::new(std::sync::OnceLock::new());
     app.relayed = Some(relayed.clone());
-    let (roles, names) = (node.clone(), node.clone());
+    let (roles, names, fsp) = (node.clone(), node.clone(), spread.clone());
     // a osada folder (D-U22, D-U29, Round 18): a user's (name or id), a group's, or a public link's,
     // where it is on this node's disk; for sites' folders and containers' osada folders
     let (ldb, lroot, lgroups, lnode) = (app.db.clone(), app.cfg.data.join("users"), app.cfg.data.join("groups"), node.clone());
@@ -789,9 +826,26 @@ pub async fn serve(cfg: osada1::Config) -> Result<(), String> {
         (crate::livetarget::WEB_MIRROR, crate::livetarget::web_mirror_server(dir.clone())),
         (crate::relay::KIND, crate::relay::home(
         relayed,
-        Arc::new(move |peer: &NodeId| roles.cluster_state().placement.nodes.get(peer).is_some_and(|n| n.has(crate::placement::Role::EdgeHttp))),
+        // edges, and the other nodes of the files service (a replica passes writes on, D-R5)
+        Arc::new(move |peer: &NodeId| {
+            let p = roles.cluster_state().placement;
+            p.nodes.get(peer).is_some_and(|n| n.has(crate::placement::Role::EdgeHttp)) || p.files_nodes().contains(peer)
+        }),
         Arc::new(move |host: &str| names.proxies().iter().any(|(_, m)| m.host.as_deref() == Some(host))),
     )),
+        // the pieces storage groups keep here (Round 26), in this node's files folder
+        (crate::pieces::KIND, crate::pieces::server({
+            let (pn, pd) = (node.clone(), dir.clone());
+            Arc::new(move || {
+                let me = pn.me().clone();
+                let fd = pn.cluster_state().placement.nodes.get(&me).and_then(|n| n.files_dir.clone());
+                crate::filesdir::base(&pd, fd.as_deref(), &me).0
+            })
+        })),
+        // the files service on several nodes (D-R5): health, the databases, homes on this disk
+        (crate::spread::HEALTH, fsp.health_server()),
+        (crate::spread::DB, fsp.db_server()),
+        (crate::spread::VFS, fsp.vfs_server()),
         (crate::relay::WEB_KIND, crate::relay::web_runner(site_of, crate::websrv::Web::with_links(&dir, links.clone()), may_web)),
     ]));
     let opts = web::Options { cookie: auth::cookie_name().into(), files: true, hooks: Some(Arc::new(Hooks(app.db.clone(), app.cfg.public_url.clone()))), oidc: None };
@@ -802,4 +856,50 @@ pub async fn serve(cfg: osada1::Config) -> Result<(), String> {
     let res = osada1::run(app, Some(extra)).await.map_err(|e| e.to_string());
     link.close_and_wait().await;
     res
+}
+
+/// The files service on a node that is not the drop-in (Round 26's end, D-R5): a replica of the
+/// leader's databases in `<files folder>/files-app` (its first snapshot fetched when it has none),
+/// answering what edges and the other files nodes send over the links (no listeners of its own);
+/// it may become the leader. Runs until the process ends.
+pub async fn files_replica(node: Arc<Node>, spread: Arc<crate::spread::Spread>, files: PathBuf, relayed: Arc<std::sync::OnceLock<axum::Router>>) {
+    let data = files.join("files-app");
+    let fresh = ["shelf.db", "secret.key", "files-app.json"].iter().any(|f| !data.join(f).exists());
+    let cfg_v: serde_json::Value = if fresh {
+        spread.bootstrap(&data).await
+    } else {
+        let pos = osada1::repl::read_position(&data);
+        osada1::repl::LOG.load_position(pos.0, pos.1);
+        std::fs::read(data.join("files-app.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    };
+    let s = |k: &str| cfg_v[k].as_str().map(str::to_string).filter(|v| !v.is_empty());
+    let cfg = osada1::Config {
+        data: data.clone(),
+        bind: String::new(),
+        public_url: s("public_url"),
+        secure_cookie: cfg_v["secure_cookie"].as_bool().unwrap_or(false),
+        host: s("host").unwrap_or_else(|| "osada".into()),
+        edge_bind: None,
+        tls_bind: None,
+        apptab_host: None,
+        apptab_upstream: None,
+        maildot_url: s("maildot_url"),
+        ups_url: None,
+        oidc_issuer: s("oidc_issuer"),
+        listen: false,
+    };
+    let mut app = match osada1::open_app(cfg) {
+        Ok(a) => a,
+        Err(e) => return eprintln!("{}: the files service in {}: {e}", node.me(), data.display()),
+    };
+    app.bridge = Some(Arc::new(NodeBridge(node.clone(), Some(spread.clone()))));
+    app.relayed = Some(relayed);
+    app.spread = Some(spread);
+    let opts = web::Options { cookie: auth::cookie_name().into(), files: true, hooks: Some(Arc::new(Hooks(app.db.clone(), app.cfg.public_url.clone()))), oidc: None };
+    let pages = node.clone();
+    let extra: osada1::Extra = Box::new(move |app: &Arc<App>| web::router::<Arc<App>>(pages, opts).layer(middleware::from_fn_with_state(app.clone(), outside)));
+    println!("{}: the files service runs here too, data in {}", node.me(), data.display());
+    if let Err(e) = osada1::run(app, Some(extra)).await {
+        eprintln!("{}: the files service: {e}", node.me());
+    }
 }

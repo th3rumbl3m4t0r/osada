@@ -74,6 +74,12 @@ impl<'a> Ctx<'a> {
         v
     }
 
+    /// A user's factors and when each was set (ms, 0: not known); None: this node does not keep
+    /// the secrets of the user's OU.
+    fn factors(&self, u: &User) -> Option<Vec<(String, u64)>> {
+        self.inner.creds.get(&u.ou).map(|c| c.state.factors_of(&u.id))
+    }
+
     fn subject_label(&self, s: &Subject) -> String {
         match s {
             Subject::User { id } => format!("user {}", self.user(id).map_or(id.as_str(), |u| u.name.as_str())),
@@ -104,6 +110,15 @@ impl Row for UserRow<'_> {
             "access_to" => Cell::Texts(self.c.access_of(u).iter().map(|(a, _)| a.module.clone()).collect()),
             "outside" => text(&u.outside),
             "id" => text(&u.id),
+            // Round 27: the factors the account signs in with, and since when the oldest is unchanged
+            "factors" => match self.c.factors(u) {
+                Some(f) => Cell::Texts(f.into_iter().map(|(n, _)| if n.starts_with("FIDO2") { "FIDO2".to_string() } else { n }).collect()),
+                None => text("not kept here"),
+            },
+            "unchanged" => match self.c.factors(u).and_then(|f| f.iter().map(|x| x.1).filter(|t| *t > 0).min()) {
+                Some(t) => Cell::Num(t as f64),
+                None => Cell::Empty,
+            },
             _ => Cell::Empty,
         }
     }
@@ -119,6 +134,7 @@ impl Row for UserRow<'_> {
             "disabled": u.disabled, "admin": u.admin, "roles": roles, "outside": u.outside,
             "member_of": self.c.groups_of(&u.id).iter().map(|g| json!({ "id": g.id, "name": g.name })).collect::<Vec<_>>(),
             "access_to": self.c.access_of(u).iter().map(|(a, via)| json!({ "module": a.module, "via": via })).collect::<Vec<_>>(),
+            "factors": self.c.factors(u).map(|f| f.into_iter().map(|(n, t)| json!({ "name": n, "set": t })).collect::<Vec<_>>()),
         })
     }
 }
@@ -328,6 +344,50 @@ enum Got {
 }
 
 impl Node {
+    /// Every user of the directory as the users dataset has them (Round 27): who, where, rights,
+    /// factors and when each was set (as far as this node keeps their secrets).
+    pub(super) fn user_facts(&self) -> Vec<Value> {
+        let inner = self.lock();
+        let p = &inner.cluster.state().placement;
+        let paths: BTreeMap<OuId, String> = p.ous.keys().map(|&o| (o, p.ou_path(o))).collect();
+        let mut roles: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (&ou, d) in &inner.dirs {
+            for g in d.state.grants.values() {
+                let id = match &g.subject {
+                    Subject::User { id } | Subject::Group { id } => id.clone(),
+                };
+                roles.entry(id).or_default().push(format!("{} @ {}", g.role, paths.get(&ou).map_or("", String::as_str)));
+            }
+        }
+        let c = Ctx { inner: &inner, p, paths, roles };
+        inner
+            .dirs
+            .values()
+            .flat_map(|d| d.state.users.values())
+            .map(|u| {
+                let f = c.factors(u);
+                let at = |pick: &dyn Fn(&str) -> bool| f.as_ref().and_then(|f| f.iter().filter(|x| pick(&x.0)).map(|x| x.1).max()).filter(|t| *t > 0);
+                let keys = f.as_ref().map(|f| f.iter().filter(|x| x.0.starts_with("FIDO2")).count());
+                let names: Option<Vec<String>> = f.as_ref().map(|f| {
+                    let mut n: Vec<String> = f.iter().map(|x| if x.0.starts_with("FIDO2") { "FIDO2".to_string() } else { x.0.clone() }).collect();
+                    n.dedup();
+                    n
+                });
+                json!({
+                    "id": u.id, "name": u.name, "display": u.display, "ou": c.path(u.ou), "state": if u.disabled { "disabled" } else { "active" },
+                    "admin": u.admin, "roles": c.roles.get(&u.id).cloned().unwrap_or_default(),
+                    "member_of": c.groups_of(&u.id).iter().map(|g| g.name.clone()).collect::<Vec<_>>(),
+                    "access_to": c.access_of(u).iter().map(|(a, _)| a.module.clone()).collect::<Vec<_>>(),
+                    "outside": u.outside, "mailbox": u.mailbox.as_ref().map(|m| m.address.clone()),
+                    "factors": names.map(|n| n.join(", ")),
+                    "password_set": at(&|n| n == "password"), "totp_set": at(&|n| n == "TOTP"),
+                    "fido2_keys": keys, "fido2_set": at(&|n| n.starts_with("FIDO2")),
+                    "secrets_here": f.is_some(),
+                })
+            })
+            .collect()
+    }
+
     /// One page of table `name` for `viewer`.
     pub fn table(&self, viewer: &User, name: &str, q: &Query) -> Result<Page, String> {
         match self.rows(viewer, name, q, Want::Page)? {

@@ -10,6 +10,10 @@
 //! - Typing is ephemeral: kept in memory by the node that answers, never written (node/chat.rs).
 //! - The state keeps where each message is (seq, author), not its text: texts are read from the
 //!   log when shown; an edited text is kept until it is deleted.
+//! - Files (Round 27): a message may carry pictures and files. Small ones (up to [`MAX_FILE`])
+//!   are kept with the room: by their sha256, on the node they were sent to and on every node
+//!   that keeps the room (node/chat.rs); the message says which. Bigger ones go to the sender's
+//!   files, in a folder shared with the room's people; the message says where.
 
 use std::collections::BTreeMap;
 
@@ -25,6 +29,68 @@ pub const MAX_TEXT: usize = 8000;
 pub const MAX_NAME: usize = 80;
 pub const MAX_TOPIC: usize = 300;
 pub const MAX_MEMBERS: usize = 1000;
+/// Files one message carries at most.
+pub const MAX_FILES: usize = 10;
+/// The biggest file kept with a room; a bigger one goes to the sender's files (shared).
+pub const MAX_FILE: u64 = 5 << 20;
+
+/// A picture or file a message carries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// `file`: kept with the room; `shared`: in the sender's files, shared with the room's people.
+    pub kind: String,
+    pub name: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mime: String,
+    /// file: its sha256 (hex) and the node it was sent to.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hash: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub node: String,
+    /// shared: whose files (a user name) and the path there (in their home).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
+}
+
+/// The kinds of picture a browser shows inline (others are offered as files).
+pub const PICTURES: [&str; 5] = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"];
+
+impl Attachment {
+    pub fn is_picture(&self) -> bool {
+        PICTURES.contains(&self.mime.as_str())
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        let n = self.name.trim();
+        if n.is_empty() || n.chars().count() > 255 || n.chars().any(|c| c.is_control() || c == '/' || c == '\\') {
+            return Err("a file's name: 1 to 255 characters, no slashes".into());
+        }
+        if self.mime.len() > 100 || self.mime.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err("a file's type is too long".into());
+        }
+        match self.kind.as_str() {
+            "file" => {
+                if self.size > MAX_FILE {
+                    return Err(format!("a file kept with the room is at most {} MiB", MAX_FILE >> 20));
+                }
+                if self.hash.len() != 64 || !self.hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+                    return Err("a file's sha256".into());
+                }
+                Ok(())
+            }
+            "shared" => {
+                if self.owner.is_empty() || self.path.is_empty() || self.path.len() > 2000 || self.path.contains("..") {
+                    return Err("a shared file: whose and where".into());
+                }
+                Ok(())
+            }
+            k => Err(format!("no kind of file {k:?}")),
+        }
+    }
+}
 
 /// The direct-message room of two users (either order).
 pub fn dm_of(a: &str, b: &str) -> CollectionId {
@@ -81,7 +147,11 @@ pub enum ChatOp {
     Add { users: Vec<String> },
     Remove { user: String },
     Leave,
-    Say { text: String },
+    Say {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<Attachment>,
+    },
     Edit { seq: u64, text: String },
     Delete { seq: u64 },
     /// Read up to `seq`.
@@ -136,6 +206,12 @@ pub struct RoomState {
     /// The last entry folded.
     pub head: u64,
     people: Vec<String>,
+    /// The files kept with the room that messages still there carry, by sha256: how many carry it.
+    pub files: BTreeMap<String, (u32, Attachment)>,
+    /// Which files each message carries (to forget them when it is deleted).
+    msg_files: BTreeMap<u64, Vec<String>>,
+    /// Files folded in since the node last looked (it fetches those it lacks).
+    pub fresh: Vec<Attachment>,
 }
 
 fn text_ok(text: &str) -> Result<(), String> {
@@ -252,11 +328,26 @@ impl RoomState {
                 Ok(())
             }
             ChatOp::Leave => room_only("left"),
-            ChatOp::Say { text } => text_ok(text),
+            ChatOp::Say { text, files } => {
+                if files.is_empty() {
+                    return text_ok(text);
+                }
+                if files.len() > MAX_FILES {
+                    return Err(format!("at most {MAX_FILES} files in a message"));
+                }
+                if text.chars().count() > MAX_TEXT {
+                    return Err(format!("a message is at most {MAX_TEXT} characters"));
+                }
+                files.iter().try_for_each(Attachment::check)
+            }
             ChatOp::Edit { seq, text } => {
                 let m = self.message(*seq).ok_or("no such message")?;
                 if self.author(m) != user {
                     return Err("only its author edits a message".into());
+                }
+                // a message with files may lose its words
+                if self.msg_files.contains_key(seq) && text.trim().is_empty() {
+                    return Ok(());
                 }
                 text_ok(text)
             }
@@ -307,10 +398,18 @@ impl RoomState {
             }
             ChatOp::Remove { user: who } => self.drop_member(&who),
             ChatOp::Leave => self.drop_member(&user),
-            ChatOp::Say { .. } => {
+            ChatOp::Say { files, .. } => {
                 let author = self.person(&user);
                 self.messages.push(Msg { seq: e.seq, time: e.time, author });
                 self.read.insert(user, e.seq);
+                let kept: Vec<Attachment> = files.into_iter().filter(|f| f.kind == "file").collect();
+                if !kept.is_empty() {
+                    self.msg_files.insert(e.seq, kept.iter().map(|f| f.hash.clone()).collect());
+                    for f in kept {
+                        self.files.entry(f.hash.clone()).or_insert_with(|| (0, f.clone())).0 += 1;
+                        self.fresh.push(f);
+                    }
+                }
             }
             ChatOp::Edit { seq, text } => {
                 self.edited.insert(seq, (text, e.time));
@@ -320,6 +419,14 @@ impl RoomState {
                     self.messages.remove(i);
                 }
                 self.edited.remove(&seq);
+                for h in self.msg_files.remove(&seq).unwrap_or_default() {
+                    if let Some(x) = self.files.get_mut(&h) {
+                        x.0 -= 1;
+                        if x.0 == 0 {
+                            self.files.remove(&h);
+                        }
+                    }
+                }
             }
             ChatOp::Read { seq } => {
                 let r = self.read.entry(user).or_insert(0);
@@ -372,7 +479,7 @@ mod tests {
     fn a_room_its_members_messages_and_unread() {
         let id = new_room_id();
         let mut s = RoomState::default();
-        assert!(run(&mut s, id, "a", ChatOp::Say { text: "hi".into() }).unwrap_err().contains("no such room"));
+        assert!(run(&mut s, id, "a", say("hi")).unwrap_err().contains("no such room"));
         let bad = ChatOp::Create { kind: RoomKind::Room, name: " ".into(), members: vec![], federated: false };
         assert!(run(&mut s, id, "a", bad).is_err());
         let fed = ChatOp::Create { kind: RoomKind::Room, name: "x".into(), members: vec![], federated: true };
@@ -380,17 +487,17 @@ mod tests {
         run(&mut s, id, "a", ChatOp::Create { kind: RoomKind::Room, name: " kitchen ".into(), members: vec!["b".into()], federated: false }).unwrap();
         assert_eq!(s.name, "kitchen");
         assert!(s.is_owner("a") && s.is_member("b") && !s.is_member("c"));
-        assert!(run(&mut s, id, "c", ChatOp::Say { text: "hi".into() }).unwrap_err().contains("not in this room"));
-        assert!(run(&mut s, id, "a", ChatOp::Say { text: "  ".into() }).is_err());
-        let m1 = run(&mut s, id, "a", ChatOp::Say { text: "hello".into() }).unwrap();
-        let m2 = run(&mut s, id, "a", ChatOp::Say { text: "anyone?".into() }).unwrap();
+        assert!(run(&mut s, id, "c", say("hi")).unwrap_err().contains("not in this room"));
+        assert!(run(&mut s, id, "a", say("  ")).is_err());
+        let m1 = run(&mut s, id, "a", say("hello")).unwrap();
+        let m2 = run(&mut s, id, "a", say("anyone?")).unwrap();
         assert_eq!((s.unread("a"), s.unread("b")), (0, 2));
         run(&mut s, id, "b", ChatOp::Read { seq: m1 }).unwrap();
         assert_eq!(s.unread("b"), 1);
         // reading never goes back, nor past the entry
         run(&mut s, id, "b", ChatOp::Read { seq: 0 }).unwrap();
         assert_eq!(s.unread("b"), 1);
-        let m3 = run(&mut s, id, "b", ChatOp::Say { text: "yes".into() }).unwrap();
+        let m3 = run(&mut s, id, "b", say("yes")).unwrap();
         assert_eq!((s.unread("a"), s.unread("b")), (1, 0));
         // edits by the author only; deletions by the author or an owner
         assert!(run(&mut s, id, "b", ChatOp::Edit { seq: m1, text: "x".into() }).is_err());
@@ -410,6 +517,50 @@ mod tests {
         assert!(run(&mut s, id, "a", ChatOp::Create { kind: RoomKind::Room, name: "again".into(), members: vec![], federated: false }).is_err());
     }
 
+    fn say(text: &str) -> ChatOp {
+        ChatOp::Say { text: text.into(), files: vec![] }
+    }
+
+    fn file(name: &str, hash: char) -> Attachment {
+        Attachment { kind: "file".into(), name: name.into(), size: 10, mime: "image/png".into(), hash: hash.to_string().repeat(64), node: "n1".into(), owner: String::new(), path: String::new() }
+    }
+
+    #[test]
+    fn messages_carry_files() {
+        let id = new_room_id();
+        let mut s = RoomState::default();
+        run(&mut s, id, "a", ChatOp::Create { kind: RoomKind::Room, name: "k".into(), members: vec!["b".into()], federated: false }).unwrap();
+        // files without words; words without files; neither: no
+        let m1 = run(&mut s, id, "a", ChatOp::Say { text: String::new(), files: vec![file("cat.png", 'a'), file("dog.png", 'b')] }).unwrap();
+        let m2 = run(&mut s, id, "b", ChatOp::Say { text: "same cat".into(), files: vec![file("cat2.png", 'a')] }).unwrap();
+        assert!(run(&mut s, id, "a", say("")).is_err());
+        assert_eq!(s.files.len(), 2);
+        assert_eq!(s.files[&"a".repeat(64)].0, 2);
+        assert_eq!(s.fresh.len(), 3);
+        assert!(s.files[&"a".repeat(64)].1.is_picture());
+        // bad files are refused
+        let mut big = file("x", 'c');
+        big.size = MAX_FILE + 1;
+        assert!(run(&mut s, id, "a", ChatOp::Say { text: String::new(), files: vec![big] }).is_err());
+        let mut odd = file("../x", 'c');
+        odd.name = "a/b".into();
+        assert!(run(&mut s, id, "a", ChatOp::Say { text: String::new(), files: vec![odd] }).is_err());
+        let shared = Attachment { kind: "shared".into(), name: "film.mkv".into(), size: 9 << 30, mime: String::new(), hash: String::new(), node: String::new(), owner: "a".into(), path: "/Chat/k/film.mkv".into() };
+        run(&mut s, id, "a", ChatOp::Say { text: String::new(), files: vec![shared] }).unwrap();
+        assert_eq!(s.files.len(), 2, "a shared file is not kept with the room");
+        // a message with files may lose its words
+        run(&mut s, id, "b", ChatOp::Edit { seq: m2, text: String::new() }).unwrap();
+        // deleting a message forgets its files unless another carries them
+        run(&mut s, id, "a", ChatOp::Delete { seq: m1 }).unwrap();
+        assert_eq!(s.files.keys().cloned().collect::<Vec<_>>(), vec!["a".repeat(64)]);
+        run(&mut s, id, "b", ChatOp::Delete { seq: m2 }).unwrap();
+        assert!(s.files.is_empty());
+        // an older entry (no files) still reads
+        let old: ChatOp = serde_json::from_str(r#"{"op":"say","text":"hi"}"#).unwrap();
+        assert_eq!(old, say("hi"));
+        assert_eq!(serde_json::to_string(&say("hi")).unwrap(), r#"{"op":"say","text":"hi"}"#);
+    }
+
     #[test]
     fn a_direct_message_is_the_room_of_the_two() {
         assert_eq!(dm_of("a", "b"), dm_of("b", "a"));
@@ -425,7 +576,7 @@ mod tests {
         for op in [ChatOp::Rename { name: "x".into() }, ChatOp::Add { users: vec!["c".into()] }, ChatOp::Leave] {
             assert!(run(&mut s, id, "a", op).unwrap_err().contains("direct message"));
         }
-        run(&mut s, id, "a", ChatOp::Say { text: "hi".into() }).unwrap();
+        run(&mut s, id, "a", say("hi")).unwrap();
         assert_eq!(s.unread("b"), 1);
     }
 }

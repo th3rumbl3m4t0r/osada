@@ -86,7 +86,7 @@ fn str_bytes(s: &str) -> Vec<u8> {
 /// The headers to pass on: no hop-by-hop ones; from a visitor, no `x-shelf-*` either.
 fn pass_on(h: &HeaderMap, visitor: bool) -> Vec<(String, String)> {
     h.iter()
-        .filter(|(k, _)| !HOP.contains(&k.as_str()) && !(visitor && k.as_str().starts_with("x-shelf-")))
+        .filter(|(k, _)| !HOP.contains(&k.as_str()) && !(visitor && (k.as_str().starts_with("x-shelf-") || k.as_str().starts_with("x-osada-"))))
         .map(|(k, v)| (k.as_str().to_string(), bytes_str(v.as_bytes())))
         .collect()
 }
@@ -373,6 +373,8 @@ struct Edge {
     assets: Mutex<String>,
     /// the sites exposed here (D-U21)
     sites: Option<Arc<WebEdge>>,
+    /// the files service on several nodes: where each request goes (Round 26's end, D-R5)
+    spread: Option<Arc<crate::spread::Spread>>,
 }
 
 /// An answer from home: its head, and its body still on the stream.
@@ -655,11 +657,22 @@ impl Edge {
     async fn ask(&self, method: &Method, pq: &str, headers: &HeaderMap, extra: &[(&str, &str)], client: IpAddr, body: Option<Body>, wait: Option<Duration>) -> Result<Got, String> {
         let mut list = pass_on(headers, true);
         list.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        // the files service on several nodes: the leader, or a replica for a read (D-R5)
+        let mut pick = self.spread.as_ref().and_then(|s| s.pick(method, pq.split('?').next().unwrap_or(pq), headers, client));
+        if let Some(min) = pick.as_ref().and_then(|p| p.min_seq) {
+            list.push(("x-osada-min-seq".into(), min.to_string()));
+        }
         let head = Head { method: method.as_str().into(), uri: pq.into(), headers: list, client };
         let head = serde_json::to_value(&head).map_err(|e| e.to_string())?;
         let go = async {
-            let home = (self.home)().ok_or_else(|| "home is not known yet".to_string())?;
-            let (mut send, mut recv) = self.link.open_stream(&home, KIND, head).await.map_err(|e| e.0)?;
+            let home = match &pick {
+                Some(p) => p.node.clone(),
+                None => (self.home)().ok_or_else(|| "home is not known yet".to_string())?,
+            };
+            // a file's body, or an upload above a megabyte: bulk traffic (its own way, Round 26's end)
+            let big_up = body.is_some() && headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).is_none_or(|n| n > BULK);
+            let bulk = big_up || (*method == Method::GET && is_file(pq.split('?').next().unwrap_or(pq)));
+            let (mut send, mut recv) = self.link.open_stream_as(&home, KIND, head, bulk).await.map_err(|e| e.0)?;
             if body.is_some() && headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).is_none_or(|n| n > BULK) {
                 let _ = send.set_priority(-1);
             }
@@ -691,6 +704,9 @@ impl Edge {
             let a: Answer = serde_json::from_value(link::read_head(&mut recv).await.map_err(|e| e.0)?).map_err(|e| e.to_string())?;
             let mut headers = HeaderMap::new();
             put(&mut headers, a.headers);
+            if let (Some(s), Some(p)) = (&self.spread, pick.as_mut()) {
+                s.answered(p, &headers);
+            }
             Ok::<Got, String>(Got { status: StatusCode::from_u16(a.status).unwrap_or(StatusCode::BAD_GATEWAY), headers, body: recv, from: None })
         };
         let r = match wait {
@@ -1324,6 +1340,7 @@ pub async fn serve_edge(
     sites: Option<Arc<WebEdge>>,
     certs: Arc<crate::acme::Store>,
     local: Option<Local>,
+    spread: Option<Arc<crate::spread::Spread>>,
 ) -> Result<(), String> {
     // a certificate per name: <data>/certs/*/ and edge-tls/ (D-U26)
     let tls = certs.config();
@@ -1331,7 +1348,7 @@ pub async fn serve_edge(
     let cache = Cache::open(files.join("cache"), gb << 30).map_err(|e| e.to_string())?;
     let _ = CACHE.set(cache.clone());
     let keep = Keep::open(files.join("keep")).map_err(|e| e.to_string())?;
-    let edge = Arc::new(Edge { link, home, local, roles, cache, keep, up: AtomicBool::new(false), links_seen: Mutex::new(None), page2_at: Mutex::new(None), assets: Mutex::new(String::new()), sites: sites.clone() });
+    let edge = Arc::new(Edge { link, home, local, roles, cache, keep, up: AtomicBool::new(false), links_seen: Mutex::new(None), page2_at: Mutex::new(None), assets: Mutex::new(String::new()), sites: sites.clone(), spread });
     tokio::spawn(edge.clone().watch());
     crate::accesslog::init(&data);
     let router = Router::new()
@@ -1402,6 +1419,47 @@ async fn challenge(acme: PathBuf, uri: Uri, h: HeaderMap, m: Method) -> Response
         }
         _ => (StatusCode::BAD_REQUEST, "https only\n").into_response(),
     }
+}
+
+/// A request passed on to another node's files service as an edge relays it (crate::spread: a
+/// replica sends writes to the leader). `client`: the visitor's address.
+pub async fn forward(link: &Link, node: &NodeId, req: Request, client: IpAddr) -> Response {
+    let (parts, body) = req.into_parts();
+    let pq = parts.uri.path_and_query().map_or("/", |p| p.as_str()).to_string();
+    let mut list = pass_on(&parts.headers, false);
+    list.retain(|(k, _)| !k.starts_with("x-osada-"));
+    let head = Head { method: parts.method.as_str().into(), uri: pq.clone(), headers: list, client };
+    let Ok(head) = serde_json::to_value(&head) else { return StatusCode::BAD_GATEWAY.into_response() };
+    let bulk = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).is_none_or(|n| n > BULK) && parts.method != Method::GET
+        || (parts.method == Method::GET && is_file(parts.uri.path()));
+    let (mut send, mut recv) = match link.open_stream_as(node, KIND, head, bulk).await {
+        Ok(x) => x,
+        Err(e) => return offline(&e.0),
+    };
+    tokio::spawn(async move {
+        let mut s = body.into_data_stream();
+        while let Some(chunk) = s.next().await {
+            match chunk {
+                Ok(b) => {
+                    if send.write_all(&b).await.is_err() {
+                        return;
+                    }
+                }
+                Err(_) => {
+                    let _ = send.reset(1u32.into());
+                    return;
+                }
+            }
+        }
+        let _ = send.finish();
+    });
+    let a: Answer = match link::read_head(&mut recv).await.map_err(|e| e.0).and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string())) {
+        Ok(a) => a,
+        Err(e) => return offline(&e),
+    };
+    let mut headers = HeaderMap::new();
+    put(&mut headers, a.headers);
+    pass(Got { status: StatusCode::from_u16(a.status).unwrap_or(StatusCode::BAD_GATEWAY), headers, body: recv, from: Some(node.clone()) })
 }
 
 // ---- at home --------------------------------------------------------------

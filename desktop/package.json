@@ -1,0 +1,9 @@
+{
+  "name": "osada-desktop",
+  "productName": "osada",
+  "version": "0.1.0",
+  "description": "osada in a window of its own, and its office for files on this computer",
+  "main": "main.js",
+  "license": "AGPL-3.0-only",
+  "author": "osada"
+}

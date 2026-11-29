@@ -20,7 +20,7 @@ use crate::osada1::{
     db, edge,
     error::{AppError, Res},
     http_util, md, mounts, pictures, quota,
-    vfs::{local::Local, Backend, ByteStream, FsError, RelPath},
+    vfs::{Backend, ByteStream, FsError, RelPath},
     App,
 };
 
@@ -78,7 +78,8 @@ pub fn store_id(owner: i64, mount: Option<i64>) -> String {
 }
 
 pub fn home_backend(app: &App, username: &str) -> Arc<dyn Backend> {
-    Arc::new(Local::new(app.user_root(username), app.tmp_dir()))
+    // on this node's disk, or in a storage group (Round 26)
+    super::stores::backend(app, &format!("u:{username}"), app.user_root(username))
 }
 
 pub async fn owner_backend(app: &App, owner_name: &str, mount: Option<i64>) -> Res<Arc<dyn Backend>> {
@@ -117,7 +118,7 @@ pub async fn resolve(app: &App, user: &User, loc: &str, sub: &str) -> Res<Target
         let dir = app.cfg.data.join("groups").join(gid);
         std::fs::create_dir_all(&dir).map_err(|e| AppError::new(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         return Ok(Target {
-            backend: Arc::new(Local::new(dir, app.tmp_dir())),
+            backend: super::stores::backend(app, &format!("g:{gid}"), dir),
             path: sub,
             root: RelPath::root(),
             write: true,
@@ -170,7 +171,7 @@ pub async fn resolve(app: &App, user: &User, loc: &str, sub: &str) -> Res<Target
                 return Err(AppError::not_found());
             }
             return Ok(Target {
-                backend: Arc::new(Local::new(dir, app.tmp_dir())),
+                backend: super::stores::backend(app, &format!("g:{gid}"), dir),
                 path: root.join(&sub),
                 root_name: root.name().unwrap_or("shared").to_string(),
                 root,
@@ -321,7 +322,10 @@ async fn raw_get(
     let (loc, sub) = loc_sub(&p);
     let t = resolve(&app, &user, &loc, &sub).await?;
     let (e, r) = t.backend.open(&t.path).await?;
-    note(3, "read", &user.username, t.owner, t.mount, &t.path, None, Some(e.size), "web");
+    // an editor reloading what it has open: part of its editing (edits.rs)
+    if !crate::osada1::edits::within(&headers, &user, t.owner, t.mount, &t.path.to_string(), None) {
+        note(3, "read", &user.username, t.owner, t.mount, &t.path, None, Some(e.size), "web");
+    }
     let probe = edge::probe(&app, &headers, &store_id(t.owner, t.mount), &t.path);
     Ok(http_util::serve(e, r, &headers, &t.name(&t.path), q.dl.is_some(), false, probe).await)
 }
@@ -398,7 +402,10 @@ async fn raw_put(
         w.stored();
     }
     app.sizes.touch(&store_id(t.owner, t.mount), &t.path);
-    note(1, if cur.is_ok() { "write" } else { "create" }, &user.username, t.owner, t.mount, &t.path, None, Some(e.size), "web");
+    // an editor's save: counted in its editing, one line when it closes (edits.rs)
+    if !crate::osada1::edits::within(&headers, &user, t.owner, t.mount, &t.path.to_string(), Some(e.size)) {
+        note(1, if cur.is_ok() { "write" } else { "create" }, &user.username, t.owner, t.mount, &t.path, None, Some(e.size), "web");
+    }
     Ok(Json(e.json()))
 }
 
@@ -481,10 +488,12 @@ pub fn note(level: u8, op: &str, user: &str, owner: i64, mount: Option<i64>, pat
         return;
     }
     let p = |x: &RelPath| format!("/{}", x.to_string().trim_start_matches('/'));
+    // the session and address of the request it came with (Round 27)
+    let r = crate::activity::current();
     crate::logstore::record(
         "files",
         level,
-        json!({ "op": op, "user": user, "path": p(path), "to": to.map(p), "bytes": bytes, "how": how, "owner": owner, "mount": mount }),
+        json!({ "op": op, "user": user, "path": p(path), "to": to.map(p), "bytes": bytes, "how": how, "owner": owner, "mount": mount, "sid": r.sid, "client": r.client }),
     );
 }
 

@@ -6,6 +6,11 @@
 //! The pages ask the node that answers for them (home, through an edge or not); that node keeps
 //! every room (rooms are kept by every store node). Typing is seen by those who ask the same node:
 //! carrying it to other nodes over the links comes when people are answered by more than one.
+//!
+//! Files kept with a room (Round 27): in `<data>/chat-files/<sha256>` on the node they were sent
+//! to; every other node that keeps the room fetches them when it folds the message (and when one
+//! is asked for that it lacks), from that node or another that has it. They are served only to
+//! the room's people, and only while a message still carries them.
 
 use std::{
     collections::BTreeMap,
@@ -13,15 +18,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::Engine;
 use serde_json::{Value, json};
+
+use sha2::Digest;
 
 use super::{Actor, Inner, Node};
 use crate::{
-    chat::{self, ChatOp, RoomKind, RoomState},
+    chat::{self, Attachment, ChatOp, RoomKind, RoomState},
     cluster::Command,
     directory::User,
     log::{CollectionId, Entry, Log},
-    placement::Domain,
+    placement::{Domain, NodeId},
 };
 
 /// How long someone counts as typing after the page said so.
@@ -71,8 +79,11 @@ fn item(inner: &Inner, s: &RoomState, e: &Entry, op: &ChatOp) -> Value {
     let (name, display) = who(inner, author);
     let mut v = json!({ "seq": e.seq, "time": e.time, "author": author, "author_name": name, "author_display": display });
     match op {
-        ChatOp::Say { text } => {
+        ChatOp::Say { text, files } => {
             v["kind"] = "say".into();
+            if !files.is_empty() {
+                v["files"] = json!(files.iter().map(|f| json!({ "kind": f.kind, "name": f.name, "size": f.size, "mime": f.mime, "hash": f.hash, "owner": f.owner, "path": f.path, "picture": f.is_picture() })).collect::<Vec<_>>());
+            }
             match s.edited.get(&e.seq) {
                 Some((t, at)) => {
                     v["text"] = t.as_str().into();
@@ -107,9 +118,23 @@ fn text_now(s: &RoomState, log: &Log, seq: u64) -> String {
         return t.clone();
     }
     match log.get(seq).ok().flatten().as_ref().and_then(op_of) {
-        Some(ChatOp::Say { text }) => text,
+        Some(ChatOp::Say { text, files }) if text.trim().is_empty() && !files.is_empty() => {
+            files.iter().map(|f| format!("{}: {}", if f.is_picture() { "picture" } else { "file" }, f.name)).collect::<Vec<_>>().join(", ")
+        }
+        Some(ChatOp::Say { text, .. }) => text,
         _ => String::new(),
     }
+}
+
+/// Whether `h` is a sha256 in hex (lower case).
+fn is_hash(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// A file name as kept: no slashes, no control characters, at most 255 characters.
+fn clean_name(n: &str) -> String {
+    let n: String = n.trim().chars().map(|c| if c == '/' || c == '\\' || c.is_control() { '_' } else { c }).take(255).collect();
+    if n.trim().is_empty() || n == "." || n == ".." { "file".into() } else { n }
 }
 
 impl Node {
@@ -236,8 +261,12 @@ impl Node {
             _ => (s.name.clone(), None),
         };
         let typing: Vec<String> = self.typing_in(id, &user.id).iter().map(|u| who(&inner, u).1).collect();
+        if after.is_none() && before.is_none() {
+            let label = if s.kind == Some(RoomKind::Dm) { format!("@{}", with.clone().unwrap_or_default()) } else { format!("#{}", s.name) };
+            crate::activity::record(3, "chat", "chat_open", &user.name, &label, Value::Null, Some(&id.to_string()));
+        }
         Ok(json!({
-            "id": id.to_string(), "kind": s.kind, "name": name, "with": with, "topic": s.topic, "federated": s.federated,
+            "id": id.to_string(), "kind": s.kind, "name": name, "with": with, "topic": s.topic, "federated": s.federated, "file_max": chat::MAX_FILE,
             "owner": s.is_owner(&user.id), "members": members, "items": items, "changed": changed, "deleted": deleted,
             "more": more, "head": head, "read": s.read.get(&user.id).copied().unwrap_or(0), "unread": s.unread(&user.id),
             "typing": typing, "v": self.chat_version(),
@@ -324,10 +353,179 @@ impl Node {
         if matches!(op, ChatOp::Create { .. }) {
             return Err("a room is made once".into());
         }
-        if let ChatOp::Say { .. } = op {
+        if let ChatOp::Say { files, .. } = &op {
+            // files kept with the room come by chat_send_file only; a shared one is the sender's own
+            if files.iter().any(|f| f.kind != "shared" || f.owner != actor.user.name) {
+                return Err("files are sent with the room's file upload, or shared from your own files".into());
+            }
             self.chat.typing.lock().unwrap_or_else(|e| e.into_inner()).remove(&(id, actor.user.id.clone()));
         }
-        self.chat_write(id, &actor.user.id, &op).await
+        let seq = self.chat_write(id, &actor.user.id, &op).await?;
+        self.chat_noted(actor, id, &op);
+        Ok(seq)
+    }
+
+    /// The room's name for the logs (a DM: who with).
+    fn room_label(&self, id: CollectionId, me: &str) -> String {
+        let inner = self.lock();
+        match inner.rooms.get(&id).map(|f| &f.state) {
+            Some(s) if s.kind == Some(RoomKind::Dm) => format!("@{}", s.members.keys().find(|m| m.as_str() != me).map(|o| who(&inner, o).0).unwrap_or_default()),
+            Some(s) => format!("#{}", s.name),
+            None => id.to_string(),
+        }
+    }
+
+    /// What someone did in a room, in the actions log (never what was said: how much, and files).
+    fn chat_noted(&self, actor: &Actor, id: CollectionId, op: &ChatOp) {
+        let (event, detail) = match op {
+            ChatOp::Say { text, files } => (
+                if files.is_empty() { "chat_message" } else { "chat_file" },
+                json!(format!("{} characters{}", text.chars().count(), files.iter().map(|f| format!(", {} {} ({} bytes)", f.kind, f.name, f.size)).collect::<String>())),
+            ),
+            ChatOp::Edit { .. } => ("chat_edit", Value::Null),
+            ChatOp::Delete { seq } => ("chat_delete", json!(format!("message {seq}"))),
+            ChatOp::Read { .. } => return,
+            other => ("chat_room", json!(other.name())),
+        };
+        let who = crate::activity::Req { sid: Some(actor.sid.clone()).filter(|s| !s.is_empty()), client: Some(actor.addr.clone()).filter(|a| !a.is_empty()), ua: crate::activity::current().ua };
+        crate::activity::record_as(&who, 1, "chat", event, &actor.user.name, &self.room_label(id, &actor.user.id), detail, Some(&id.to_string()));
+    }
+
+    fn chat_dir(&self) -> Option<std::path::PathBuf> {
+        self.data.get().map(|d| d.join("chat-files"))
+    }
+
+    /// A file kept with the rooms, if this node has it.
+    fn chat_blob(&self, hash: &str) -> Option<Vec<u8>> {
+        if !is_hash(hash) {
+            return None;
+        }
+        std::fs::read(self.chat_dir()?.join(&hash[..2]).join(hash)).ok()
+    }
+
+    fn keep_blob(&self, hash: &str, bytes: &[u8]) -> Result<(), String> {
+        let dir = self.chat_dir().ok_or("this node has no data folder")?.join(&hash[..2]);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let to = dir.join(hash);
+        if to.exists() {
+            return Ok(());
+        }
+        let tmp = dir.join(format!(".{hash}.{}", std::process::id()));
+        std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &to).map_err(|e| format!("{}: {e}", to.display()))
+    }
+
+    /// A file sent to room `id` by `actor` (at most chat::MAX_FILE): kept here, then said in a
+    /// message (with `text`, maybe empty).
+    pub async fn chat_send_file(self: &Arc<Self>, actor: &Actor, id: CollectionId, name: &str, mime: &str, bytes: Vec<u8>, text: &str) -> Result<u64, String> {
+        if !self.lock().rooms.get(&id).is_some_and(|f| f.state.is_member(&actor.user.id)) {
+            return Err("you are not in this room".into());
+        }
+        if bytes.len() as u64 > chat::MAX_FILE {
+            return Err(format!("a file kept with the room is at most {} MiB: bigger ones go to your files, shared with the room", chat::MAX_FILE >> 20));
+        }
+        if bytes.is_empty() {
+            return Err("an empty file".into());
+        }
+        let hash = hex::encode(sha2::Sha256::digest(&bytes));
+        let mime: String = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase().chars().filter(|c| !c.is_whitespace() && !c.is_control()).take(100).collect();
+        let f = Attachment { kind: "file".into(), name: clean_name(name), size: bytes.len() as u64, mime, hash: hash.clone(), node: self.me.0.clone(), owner: String::new(), path: String::new() };
+        let me = self.clone();
+        let (h2, b2) = (hash.clone(), bytes);
+        tokio::task::spawn_blocking(move || me.keep_blob(&h2, &b2)).await.map_err(|e| e.to_string())??;
+        let op = ChatOp::Say { text: text.to_string(), files: vec![f] };
+        self.chat.typing.lock().unwrap_or_else(|e| e.into_inner()).remove(&(id, actor.user.id.clone()));
+        let seq = self.chat_write(id, &actor.user.id, &op).await?;
+        self.chat_noted(actor, id, &op);
+        Ok(seq)
+    }
+
+    /// A file a message in room `id` carries, for one of its people: from here, else from the
+    /// node it was sent to or another that keeps the room (then kept here too).
+    pub async fn chat_file(self: &Arc<Self>, user: &User, id: CollectionId, hash: &str) -> Result<(Attachment, Vec<u8>), String> {
+        let (att, members) = {
+            let inner = self.lock();
+            let s = &inner.rooms.get(&id).filter(|f| f.state.exists()).ok_or("no such room")?.state;
+            if !s.is_member(&user.id) {
+                return Err("you are not in this room".into());
+            }
+            let att = s.files.get(hash).map(|x| x.1.clone()).ok_or("no such file in this room")?;
+            let members = inner.cluster.state().collections.get(&id).map(|c| c.term.members.clone()).unwrap_or_default();
+            (att, members)
+        };
+        if let Some(b) = self.chat_blob(hash) {
+            return Ok((att, b));
+        }
+        let b = self.fetch_blob(&att, &members).await?;
+        Ok((att, b))
+    }
+
+    /// A file from the node it was sent to, else from the others in `members`; kept here.
+    async fn fetch_blob(self: &Arc<Self>, att: &Attachment, members: &[NodeId]) -> Result<Vec<u8>, String> {
+        let origin = NodeId(att.node.clone());
+        let mut from: Vec<NodeId> = vec![origin.clone()];
+        from.extend(members.iter().filter(|m| **m != origin && **m != self.me).cloned());
+        let mut why = Vec::new();
+        for n in from.into_iter().filter(|n| *n != self.me) {
+            match self.ask(&n, super::Call::ChatFile { hash: att.hash.clone() }).await {
+                Ok(super::Answer::Web { value }) => {
+                    let Some(b) = value["data"].as_str().and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok()) else { continue };
+                    if hex::encode(sha2::Sha256::digest(&b)) != att.hash {
+                        why.push(format!("{n}: not the file"));
+                        continue;
+                    }
+                    let me = self.clone();
+                    let (h, b2) = (att.hash.clone(), b.clone());
+                    let _ = tokio::task::spawn_blocking(move || me.keep_blob(&h, &b2)).await;
+                    return Ok(b);
+                }
+                Ok(super::Answer::Refused { why: w }) => why.push(format!("{n}: {w}")),
+                Ok(other) => why.push(format!("{n}: {other:?}")),
+                Err(e) => why.push(format!("{n}: {e}")),
+            }
+        }
+        Err(format!("no node that keeps the room has the file now ({})", why.join("; ")))
+    }
+
+    /// Another node asks for a file kept with the rooms.
+    pub(super) fn answer_chat_file(&self, hash: &str) -> super::Answer {
+        match self.chat_blob(hash) {
+            Some(b) => super::Answer::Web { value: json!({ "data": base64::engine::general_purpose::STANDARD.encode(b) }) },
+            None => super::Answer::Refused { why: "not here".into() },
+        }
+    }
+
+    /// Files of the rooms this node keeps that it lacks are fetched as their messages come in
+    /// (and once at the start), so every node that keeps a room keeps its files.
+    pub fn spawn_chat_files(self: &Arc<Self>) {
+        let node = self.clone();
+        tokio::spawn(async move {
+            let mut first = true;
+            loop {
+                tokio::time::sleep(Duration::from_secs(if first { 20 } else { 15 })).await;
+                let want: Vec<(Attachment, Vec<NodeId>)> = {
+                    let mut inner = node.lock();
+                    let members: BTreeMap<CollectionId, Vec<NodeId>> = inner.cluster.state().collections.iter().map(|(id, c)| (*id, c.term.members.clone())).collect();
+                    let mut v = Vec::new();
+                    for (id, f) in inner.rooms.iter_mut() {
+                        let fresh = std::mem::take(&mut f.state.fresh);
+                        let list: Vec<Attachment> = if first { f.state.files.values().map(|x| x.1.clone()).collect() } else { fresh };
+                        let m = members.get(id).cloned().unwrap_or_default();
+                        v.extend(list.into_iter().map(|a| (a, m.clone())));
+                    }
+                    v
+                };
+                first = false;
+                for (a, m) in want {
+                    if a.node == node.me.0 || node.chat_blob(&a.hash).is_some() {
+                        continue;
+                    }
+                    if let Err(e) = node.fetch_blob(&a, &m).await {
+                        eprintln!("{}: chat file {} ({}): {e}", node.me, a.name, &a.hash[..12]);
+                    }
+                }
+            }
+        });
     }
 
     /// `user` has read room `id` up to `seq`: written only when that is further than before.

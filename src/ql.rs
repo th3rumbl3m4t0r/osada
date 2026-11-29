@@ -52,6 +52,10 @@ pub type Schemas = BTreeMap<String, Vec<(String, ColType)>>;
 
 pub const COMMON: [&str; 4] = ["_time", "_node", "_ingested", "_raw"];
 
+/// Datasets that are a table of how things are now, not lines in time (the directory's users):
+/// the time range does not apply, and `dataset = *` leaves them out.
+pub const TIMELESS: [&str; 1] = ["users"];
+
 // ---- reading ------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
@@ -850,7 +854,7 @@ impl Compiler<'_> {
             stages.remove(0);
         }
         if names == ["*"] {
-            names = self.schemas.keys().cloned().collect();
+            names = self.schemas.keys().filter(|k| !TIMELESS.contains(&k.as_str())).cloned().collect();
         }
         for n in &names {
             if !self.schemas.contains_key(n) {
@@ -878,7 +882,7 @@ impl Compiler<'_> {
         let mut parts = Vec::new();
         for n in &names {
             let have: Vec<String> = self.schemas[n].iter().map(|(c, _)| c.clone()).collect();
-            let mut conds = vec![format!("\"_time\" >= {} AND \"_time\" < {}", self.range.from, self.range.to)];
+            let mut conds = if TIMELESS.contains(&n.as_str()) { vec!["1".to_string()] } else { vec![format!("\"_time\" >= {} AND \"_time\" < {}", self.range.from, self.range.to)] };
             if let Some((after, upto)) = self.range.ingested {
                 conds.push(format!("\"_ingested\" > {after} AND \"_ingested\" <= {upto}"));
             }

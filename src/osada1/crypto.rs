@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 /// Seals secrets at rest (SFTP passwords and keys). The key lives in
 /// `<data>/secret.key`, 32 random bytes, mode 0600.
-pub struct Key(XChaCha20Poly1305);
+pub struct Key(XChaCha20Poly1305, [u8; 32]);
 
 impl Key {
     pub fn load_or_create(path: &Path) -> anyhow::Result<Self> {
@@ -26,7 +26,14 @@ impl Key {
             Err(e) => return Err(e.into()),
         };
         anyhow::ensure!(bytes.len() == 32, "{} must hold 32 bytes", path.display());
-        Ok(Key(XChaCha20Poly1305::new_from_slice(&bytes)?))
+        let raw: [u8; 32] = bytes.as_slice().try_into()?;
+        Ok(Key(XChaCha20Poly1305::new_from_slice(&bytes)?, raw))
+    }
+
+    /// A key of its own for `what` (a storage group's pieces, Round 26), made from this one: every
+    /// node with this server's secret.key makes the same.
+    pub fn derive(&self, what: &str) -> [u8; 32] {
+        derive_raw(&self.1, what)
     }
 
     pub fn seal(&self, plain: &[u8]) -> String {
@@ -45,6 +52,21 @@ impl Key {
         }
         self.0.decrypt(XNonce::from_slice(&raw[..24]), &raw[24..]).ok()
     }
+}
+
+/// [`Key::derive`] from secret.key's bytes (`osada pieces-open`, without a running server).
+pub fn derive_raw(raw: &[u8; 32], what: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"osada derive v1\0");
+    h.update(what.as_bytes());
+    h.update(b"\0");
+    h.update(raw);
+    h.finalize().into()
+}
+
+/// The name a storage group's key is derived for.
+pub fn pieces_key_name(group: &str) -> String {
+    format!("pieces of storage group {group}")
 }
 
 pub fn random_token(bytes: usize) -> String {

@@ -1,6 +1,6 @@
 [package]
 name = "osada"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 authors = ["th3rumbl3m4t0r"]
@@ -35,8 +35,9 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 rsa = "0.9"
 flate2 = "1"
 # 0.2's
-rusqlite = { version = "0.41", features = ["bundled", "functions"] }
+rusqlite = { version = "0.41", features = ["bundled", "functions", "session", "backup"] }
 sha2 = "0.10"
+reed-solomon-erasure = "6"
 hex = "0.4"
 ring = "0.17"
 qrcodegen = "1"

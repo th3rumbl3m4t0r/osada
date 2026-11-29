@@ -25,7 +25,18 @@ pub struct Line {
 const DATASETS: &[(&str, &[(&str, ColType)])] = &[
     (
         "auth",
-        &[("event", ColType::Text), ("user", ColType::Text), ("name", ColType::Text), ("actor", ColType::Text), ("actor_name", ColType::Text), ("sid", ColType::Text), ("addr", ColType::Text), ("why", ColType::Text)],
+        &[
+            ("event", ColType::Text),
+            ("user", ColType::Text),
+            ("name", ColType::Text),
+            ("actor", ColType::Text),
+            ("actor_name", ColType::Text),
+            ("sid", ColType::Text),
+            ("addr", ColType::Text),
+            ("why", ColType::Text),
+            ("ended", ColType::Text),
+            ("factors", ColType::Text),
+        ],
     ),
     ("admin", &[("event", ColType::Text), ("actor", ColType::Text), ("actor_name", ColType::Text), ("sid", ColType::Text), ("addr", ColType::Text), ("target", ColType::Text)]),
     (
@@ -44,18 +55,88 @@ const DATASETS: &[(&str, &[(&str, ColType)])] = &[
             ("ua", ColType::Text),
             ("referer", ColType::Text),
             ("user", ColType::Text),
+            ("sid", ColType::Text),
         ],
     ),
     (
         "files",
-        &[("op", ColType::Text), ("user", ColType::Text), ("path", ColType::Text), ("to", ColType::Text), ("bytes", ColType::Int), ("how", ColType::Text), ("client", ColType::Text)],
+        &[
+            ("op", ColType::Text),
+            ("user", ColType::Text),
+            ("path", ColType::Text),
+            ("to", ColType::Text),
+            ("bytes", ColType::Int),
+            ("how", ColType::Text),
+            ("client", ColType::Text),
+            ("sid", ColType::Text),
+            ("saves", ColType::Int),
+            ("secs", ColType::Int),
+        ],
+    ),
+    // what people do besides files, signing in and administration (activity.rs)
+    (
+        "actions",
+        &[
+            ("event", ColType::Text),
+            ("app", ColType::Text),
+            ("user", ColType::Text),
+            ("sid", ColType::Text),
+            ("client", ColType::Text),
+            ("target", ColType::Text),
+            ("detail", ColType::Text),
+            ("ref", ColType::Text),
+            ("ua", ColType::Text),
+        ],
+    ),
+    // the directory's users as they are now (no time range: made again before a query asks)
+    (
+        "users",
+        &[
+            ("name", ColType::Text),
+            ("display", ColType::Text),
+            ("ou", ColType::Text),
+            ("state", ColType::Text),
+            ("admin", ColType::Int),
+            ("roles", ColType::Text),
+            ("member_of", ColType::Text),
+            ("access_to", ColType::Text),
+            ("outside", ColType::Text),
+            ("mailbox", ColType::Text),
+            ("factors", ColType::Text),
+            ("password_set", ColType::Time),
+            ("password_days", ColType::Int),
+            ("totp_set", ColType::Time),
+            ("fido2_keys", ColType::Int),
+            ("fido2_set", ColType::Time),
+            ("unchanged_days", ColType::Int),
+            ("last_sign_in", ColType::Time),
+            ("secrets_here", ColType::Int),
+            ("id", ColType::Text),
+        ],
     ),
     ("alerts", &[("rule", ColType::Text), ("severity", ColType::Text), ("key", ColType::Text), ("count", ColType::Int), ("note", ColType::Text), ("detail", ColType::Text)]),
     ("bans", &[("action", ColType::Text), ("addr", ColType::Text), ("rule", ColType::Text), ("until", ColType::Time), ("times", ColType::Int), ("by", ColType::Text)]),
 ];
 
 /// Indexes besides `_time`'s.
-const INDEXES: &[(&str, &str)] = &[("http", "client"), ("http", "status"), ("auth", "addr"), ("auth", "user"), ("files", "user"), ("bans", "addr")];
+const INDEXES: &[(&str, &str)] = &[
+    ("http", "client"),
+    ("http", "status"),
+    ("http", "sid"),
+    ("auth", "addr"),
+    ("auth", "user"),
+    ("auth", "sid"),
+    ("admin", "sid"),
+    ("files", "user"),
+    ("files", "sid"),
+    ("actions", "sid"),
+    ("actions", "ref"),
+    ("actions", "user"),
+    ("bans", "addr"),
+];
+
+/// Lines the chain of one session shows of each kind, at most.
+const CHAIN_ROWS: usize = 3000;
 
 /// Every dataset with all its columns, the common ones first.
 pub fn schemas() -> &'static Schemas {
@@ -176,6 +257,9 @@ impl Store {
                 it.filter_map(Result::ok).collect()
             };
             let mut inserts: BTreeMap<&str, rusqlite::Statement<'_>> = BTreeMap::new();
+            // a line of a session without its user's name: the name its sign-in gave (when that
+            // came already; the chain finds it by the session anyway)
+            let mut names: BTreeMap<String, Option<String>> = BTreeMap::new();
             for l in lines {
                 let last = at.get(&l.log).copied().unwrap_or(0);
                 if l.seq <= last {
@@ -190,9 +274,8 @@ impl Store {
                     let key: &str = schemas().get_key_value(&l.log).map(|(k, _)| k.as_str()).unwrap_or("");
                     inserts.insert(key, st);
                 }
-                let st = inserts.get_mut(l.log.as_str()).expect("prepared");
                 let raw = l.event.to_string();
-                let vals: Vec<rusqlite::types::Value> = cols
+                let mut vals: Vec<rusqlite::types::Value> = cols
                     .iter()
                     .map(|(c, t)| match c.as_str() {
                         "_time" => rusqlite::types::Value::Integer(l.time as i64),
@@ -202,6 +285,22 @@ impl Store {
                         other => col_value(l.event.get(other), *t),
                     })
                     .collect();
+                if matches!(l.log.as_str(), "http" | "actions" | "files") {
+                    let ui = cols.iter().position(|(c, _)| c == "user");
+                    let sid = l.event.get("sid").and_then(Value::as_str).filter(|s| !s.is_empty());
+                    if let (Some(ui), Some(sid)) = (ui, sid) {
+                        if matches!(vals[ui], rusqlite::types::Value::Null) {
+                            let name = names
+                                .entry(sid.to_string())
+                                .or_insert_with(|| tx.query_row("SELECT name FROM ds_auth WHERE sid = ?1 AND event = 'sign_in' LIMIT 1", [sid], |r| r.get::<_, Option<String>>(0)).ok().flatten())
+                                .clone();
+                            if let Some(n) = name {
+                                vals[ui] = rusqlite::types::Value::Text(n);
+                            }
+                        }
+                    }
+                }
+                let st = inserts.get_mut(l.log.as_str()).expect("prepared");
                 st.execute(rusqlite::params_from_iter(vals.iter())).map_err(|e| e.to_string())?;
             }
             drop(inserts);
@@ -335,6 +434,149 @@ impl Store {
         Ok((c.columns.clone(), ql::run(&r, &c, std::time::Duration::from_secs(30))?))
     }
 
+    /// The users dataset made again from `rows` (each a JSON object of its columns).
+    pub fn replace_users(&self, rows: &[Value]) -> Result<(), String> {
+        let cols = schemas().get("users").ok_or("no users dataset")?;
+        let now = now_ms() as i64;
+        let mut w = self.w.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = w.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM ds_users", []).map_err(|e| e.to_string())?;
+        {
+            let names: Vec<String> = cols.iter().map(|(c, _)| format!("\"{c}\"")).collect();
+            let marks: Vec<String> = (1..=cols.len()).map(|i| format!("?{i}")).collect();
+            let mut st = tx.prepare(&format!("INSERT INTO ds_users ({}) VALUES ({})", names.join(", "), marks.join(", "))).map_err(|e| e.to_string())?;
+            for r in rows {
+                let raw = r.to_string();
+                let vals: Vec<rusqlite::types::Value> = cols
+                    .iter()
+                    .map(|(c, t)| match c.as_str() {
+                        "_time" | "_ingested" => rusqlite::types::Value::Integer(now),
+                        "_node" => rusqlite::types::Value::Text(String::new()),
+                        "_raw" => rusqlite::types::Value::Text(raw.clone()),
+                        other => col_value(r.get(other), *t),
+                    })
+                    .collect();
+                st.execute(rusqlite::params_from_iter(vals.iter())).map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// When each user last signed in (ms), from the auth lines kept.
+    pub fn last_sign_ins(&self) -> BTreeMap<String, i64> {
+        let r = self.r.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut st) = r.prepare("SELECT user, max(\"_time\") FROM ds_auth WHERE event = 'sign_in' AND user IS NOT NULL GROUP BY user") else { return BTreeMap::new() };
+        st.query_map([], |x| Ok((x.get::<_, String>(0)?, x.get::<_, i64>(1)?))).map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default()
+    }
+
+    /// Whether the users dataset was made within `ms`.
+    pub fn users_fresh(&self, ms: i64) -> bool {
+        let r = self.r.lock().unwrap_or_else(|e| e.into_inner());
+        let at: Option<i64> = r.query_row("SELECT max(\"_ingested\") FROM ds_users", [], |x| x.get(0)).ok().flatten();
+        at.is_some_and(|t| now_ms() as i64 - t < ms)
+    }
+
+    /// Everything one session did (admin → query → chain), as lines of each dataset: its sign-in
+    /// and end (auth), administration, files, actions, requests (the latest up to CHAIN_ROWS of
+    /// each), every address it came from with counts, the other programs it signed in to (OIDC
+    /// grants) with what their tokens did, and the user's other sign-ins around then.
+    pub fn chain(&self, sid: &str) -> Result<Value, String> {
+        if sid.is_empty() || sid.len() > 64 || !sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err("a session id is letters and digits".into());
+        }
+        let r = self.r.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<Vec<Value>, String> {
+            let mut st = r.prepare(sql).map_err(|e| e.to_string())?;
+            let names: Vec<String> = st.column_names().into_iter().map(|c| c.to_string()).collect();
+            let it = st
+                .query_map(params, |x| {
+                    let mut m = serde_json::Map::new();
+                    for (i, n) in names.iter().enumerate() {
+                        let v = match x.get_ref(i)? {
+                            rusqlite::types::ValueRef::Null => Value::Null,
+                            rusqlite::types::ValueRef::Integer(n) => Value::from(n),
+                            rusqlite::types::ValueRef::Real(f) => Value::from(f),
+                            rusqlite::types::ValueRef::Text(t) | rusqlite::types::ValueRef::Blob(t) => Value::from(String::from_utf8_lossy(t).into_owned()),
+                        };
+                        m.insert(n.clone(), v);
+                    }
+                    Ok(Value::Object(m))
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(it.filter_map(Result::ok).collect())
+        };
+        let n = CHAIN_ROWS as i64;
+        let auth = rows(
+            "SELECT \"_time\", \"_node\", event, user, name, actor_name, sid, addr, why, ended, factors, \"_raw\" FROM ds_auth WHERE sid = ?1 OR ended = ?1 ORDER BY \"_time\" LIMIT ?2",
+            &[&sid, &n],
+        )?;
+        let admin = rows("SELECT \"_time\", \"_node\", event, actor_name, addr, target, \"_raw\" FROM ds_admin WHERE sid = ?1 ORDER BY \"_time\" DESC LIMIT ?2", &[&sid, &n])?;
+        let files = rows("SELECT \"_time\", \"_node\", op, user, path, \"to\", bytes, how, client, saves, secs FROM ds_files WHERE sid = ?1 ORDER BY \"_time\" DESC LIMIT ?2", &[&sid, &n])?;
+        let actions = rows("SELECT \"_time\", \"_node\", event, app, user, client, target, detail, ref, ua FROM ds_actions WHERE sid = ?1 ORDER BY \"_time\" DESC LIMIT ?2", &[&sid, &n])?;
+        let http = rows(
+            "SELECT \"_time\", \"_node\", front, host, client, method, path, query, status, bytes, ms, ua FROM ds_http WHERE sid = ?1 ORDER BY \"_time\" DESC LIMIT ?2",
+            &[&sid, &n],
+        )?;
+        // every address, with what came from it (all of them, not only the latest lines)
+        let addrs = rows(
+            "SELECT client AS addr, 'http' AS kind, count(*) AS n, min(\"_time\") AS first, max(\"_time\") AS last,
+                    sum(status >= 400) AS failed, count(DISTINCT ua) AS uas, max(ua) AS ua FROM ds_http WHERE sid = ?1 AND client IS NOT NULL GROUP BY client
+             UNION ALL SELECT client, 'files', count(*), min(\"_time\"), max(\"_time\"), 0, 0, NULL FROM ds_files WHERE sid = ?1 AND client IS NOT NULL GROUP BY client
+             UNION ALL SELECT client, 'actions', count(*), min(\"_time\"), max(\"_time\"), 0, 0, NULL FROM ds_actions WHERE sid = ?1 AND client IS NOT NULL GROUP BY client
+             UNION ALL SELECT addr, 'admin', count(*), min(\"_time\"), max(\"_time\"), 0, 0, NULL FROM ds_admin WHERE sid = ?1 AND addr IS NOT NULL AND addr != '' GROUP BY addr
+             UNION ALL SELECT addr, 'auth', count(*), min(\"_time\"), max(\"_time\"), 0, 0, NULL FROM ds_auth WHERE (sid = ?1 OR ended = ?1) AND addr IS NOT NULL AND addr != '' GROUP BY addr",
+            &[&sid],
+        )?;
+        let counts = rows(
+            "SELECT 'http' AS kind, count(*) AS n FROM ds_http WHERE sid = ?1 UNION ALL SELECT 'files', count(*) FROM ds_files WHERE sid = ?1
+             UNION ALL SELECT 'actions', count(*) FROM ds_actions WHERE sid = ?1 UNION ALL SELECT 'admin', count(*) FROM ds_admin WHERE sid = ?1",
+            &[&sid],
+        )?;
+        // other programs this session signed in to (OIDC), and everything their grants did since
+        let grants = rows("SELECT DISTINCT ref FROM ds_actions WHERE sid = ?1 AND app = 'oidc' AND ref IS NOT NULL LIMIT 200", &[&sid])?;
+        let mut tokens = Vec::new();
+        for g in grants.iter().filter_map(|g| g["ref"].as_str()) {
+            tokens.extend(rows(
+                "SELECT \"_time\", \"_node\", event, app, user, sid, client, target, detail, ref, ua FROM ds_actions WHERE ref = ?1 AND (sid IS NULL OR sid != ?2) ORDER BY \"_time\" LIMIT ?3",
+                &[&g, &sid, &n],
+            )?);
+        }
+        // the user's other sign-ins within a week each side
+        let who = auth.iter().find(|x| x["event"] == "sign_in").map(|x| (x["user"].as_str().unwrap_or("").to_string(), x["_time"].as_i64().unwrap_or(0)));
+        let others = match &who {
+            Some((u, t)) if !u.is_empty() => rows(
+                "SELECT \"_time\", \"_node\", sid, addr, factors FROM ds_auth WHERE event = 'sign_in' AND user = ?1 AND sid != ?2 AND \"_time\" BETWEEN ?3 AND ?4 ORDER BY \"_time\" DESC LIMIT 50",
+                &[u, &sid, &(t - 7 * 86_400_000), &(t + 7 * 86_400_000)],
+            )?,
+            _ => Vec::new(),
+        };
+        Ok(json!({
+            "sid": sid, "auth": auth, "admin": admin, "files": files, "actions": actions, "http": http, "addrs": addrs,
+            "counts": counts, "tokens": tokens, "others": others, "limit": CHAIN_ROWS,
+        }))
+    }
+
+    /// What `field` of `dataset` holds in the range, the most common first (the query page's
+    /// suggestions): at most `limit` values starting with `prefix` (any case).
+    pub fn values(&self, dataset: &str, field: &str, prefix: &str, from: i64, to: i64, limit: usize) -> Result<Vec<(String, i64)>, String> {
+        let cols = schemas().get(dataset).ok_or_else(|| format!("no dataset {dataset}"))?;
+        let (_, t) = cols.iter().find(|(c, _)| c == field).ok_or_else(|| format!("{dataset} has no field {field}"))?;
+        if field == "_raw" || *t == ColType::Time {
+            return Ok(Vec::new());
+        }
+        let cond = if ql::TIMELESS.contains(&dataset) { "1".to_string() } else { format!("\"_time\" >= {from} AND \"_time\" < {to}") };
+        // the newest 50 000 lines of the range at most: a hint, not a count of everything
+        let sql = format!(
+            "SELECT v, count(*) AS n FROM (SELECT CAST(\"{field}\" AS TEXT) AS v FROM \"ds_{dataset}\" WHERE {cond} ORDER BY \"_time\" DESC LIMIT 50000)
+             WHERE v IS NOT NULL AND v != '' AND lower(v) LIKE ?1 ESCAPE '\\' GROUP BY v ORDER BY n DESC, v LIMIT ?2"
+        );
+        let like = format!("{}%", prefix.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        let r = self.r.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = r.prepare(&sql).map_err(|e| e.to_string())?;
+        let it = st.query_map(rusqlite::params![like, limit as i64], |x| Ok((x.get::<_, String>(0)?, x.get::<_, i64>(1)?))).map_err(|e| e.to_string())?;
+        Ok(it.filter_map(Result::ok).collect())
+    }
+
     /// Per dataset: rows, the oldest and newest time.
     pub fn sizes(&self) -> Value {
         let r = self.r.lock().unwrap_or_else(|e| e.into_inner());
@@ -431,11 +673,11 @@ pub fn set_levels(http: u8, files: u8) {
     FILES_LEVEL.store(files, Ordering::Relaxed);
 }
 
-/// Whether `log` is written at `level` (http/files; others: no).
+/// Whether `log` is written at `level` (http; files and actions at the files log's; others: no).
 pub fn on(log: &str, level: u8) -> bool {
     let l = match log {
         "http" => HTTP_LEVEL.load(Ordering::Relaxed),
-        "files" => FILES_LEVEL.load(Ordering::Relaxed),
+        "files" | "actions" => FILES_LEVEL.load(Ordering::Relaxed),
         _ => 0,
     };
     SINK.get().is_some() && l > 0 && l >= level
@@ -531,6 +773,63 @@ mod tests {
         assert_eq!(s.sizes()["http"]["rows"], json!(5));
         // pruning keeps what is young
         assert_eq!(s.prune(&BTreeMap::new()), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sessions_chain_and_suggestions() {
+        let dir = std::env::temp_dir().join(format!("osada-chain-{}-{}", std::process::id(), now_ms()));
+        let s = Store::open(&dir).unwrap();
+        let t = now_ms();
+        let sid = "0123456789abcdef0123456789abcdef";
+        s.ingest("home", "home", &[line("auth", 1, t - 9000, json!({ "event": "sign_in", "sid": sid, "user": "u1", "name": "anna", "addr": "192.168.1.20", "factors": ["pwd", "otp"] }))]).unwrap();
+        s.ingest(
+            "edge",
+            "mail-1",
+            &[
+                line("http", 1, t - 8000, json!({ "client": "203.0.113.5", "path": "/api/signin", "status": 200, "sid": sid, "ua": "Firefox" })),
+                line("http", 2, t - 7000, json!({ "client": "198.51.100.7", "path": "/api/ls/home", "status": 200, "sid": sid, "ua": "curl" })),
+                line("http", 3, t - 6000, json!({ "client": "198.51.100.7", "path": "/x", "status": 404 })),
+            ],
+        )
+        .unwrap();
+        s.ingest("home", "home", &[line("files", 1, t - 5000, json!({ "op": "open", "user": "anna", "path": "/a.md", "sid": sid, "client": "198.51.100.7" }))]).unwrap();
+        s.ingest(
+            "home",
+            "home",
+            &[
+                line("actions", 1, t - 4000, json!({ "event": "oidc_signin", "app": "oidc", "sid": sid, "target": "maildot", "ref": "g1" })),
+                line("actions", 2, t - 3000, json!({ "event": "oidc_tokens", "app": "oidc", "target": "maildot", "ref": "g1", "client": "10.0.0.9" })),
+                line("actions", 3, t - 2000, json!({ "event": "chat_message", "app": "chat", "sid": sid, "target": "kitchen" })),
+            ],
+        )
+        .unwrap();
+        // http lines of the session got the user's name from its sign-in
+        let v = s.query("dataset = http | filter sid = \"0123456789abcdef0123456789abcdef\" | stats count() as n by user", t as i64 - 60_000, t as i64 + 1000, 10).unwrap();
+        assert_eq!(v["rows"], json!([["anna", 2]]));
+        let c = s.chain(sid).unwrap();
+        assert_eq!(c["auth"].as_array().unwrap().len(), 1);
+        assert_eq!(c["http"].as_array().unwrap().len(), 2);
+        assert_eq!(c["files"][0]["op"], "open");
+        assert_eq!(c["actions"].as_array().unwrap().len(), 2);
+        // the grant's tokens, redeemed elsewhere, belong to the session too
+        assert_eq!(c["tokens"].as_array().unwrap().len(), 1);
+        assert_eq!(c["tokens"][0]["client"], "10.0.0.9");
+        let addrs: std::collections::BTreeSet<&str> = c["addrs"].as_array().unwrap().iter().filter_map(|a| a["addr"].as_str()).collect();
+        assert_eq!(addrs, ["192.168.1.20", "198.51.100.7", "203.0.113.5"].into_iter().collect());
+        assert!(s.chain("x'; DROP").is_err());
+        // suggestions: the commonest first, by prefix, any case
+        let v = s.values("http", "path", "/API", t as i64 - 60_000, t as i64 + 1000, 10).unwrap();
+        assert_eq!(v.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["/api/ls/home", "/api/signin"]);
+        assert!(s.values("http", "nope", "", 0, 1, 10).is_err());
+        // the users dataset: no time range
+        s.replace_users(&[json!({ "name": "anna", "factors": "password, TOTP", "password_days": 400 })]).unwrap();
+        let v = s.query("dataset = users | filter password_days > 365 | fields name, factors", 0, 1, 10).unwrap();
+        assert_eq!(v["rows"], json!([["anna", "password, TOTP"]]));
+        assert!(s.users_fresh(60_000));
+        // every dataset (*) leaves the users out
+        let v = s.query("dataset = * | stats count() as n by _dataset | sort _dataset", t as i64 - 60_000, t as i64 + 1000, 100).unwrap();
+        assert!(!v["rows"].to_string().contains("users"), "{}", v["rows"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

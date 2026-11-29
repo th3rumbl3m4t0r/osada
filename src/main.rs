@@ -57,6 +57,12 @@ a node:
            what the cluster log says
   rescue   --data <dir> <user> [--admin] [--create]
            as above, for a node of its own
+  pieces-open --manifest <file.json> --key <secret.key> --pieces <dir>[,<dir>...] --out <file>
+           a file of a storage group rebuilt from folders of pieces alone, no node
+           running (disaster recovery): the manifest a node keeps as
+           <pieces>/meta/catalog-<group>.json gives the group's catalog (SQLite:
+           every file's manifest in `entries`); --key: the files service's
+           secret.key (in the nightly backup), for sealed pieces
   version  the version and the licence
   help     this text
 
@@ -127,6 +133,7 @@ fn main() -> ExitCode {
         Some("dial") => dial_cmd(rest),
         Some("web-agent") => web_agent(rest),
         Some("web") => web_cmd(rest),
+        Some("pieces-open") => pieces_open(rest),
         Some(other) => Err(usage(format!("unknown command {other:?}"))),
     };
     match res {
@@ -143,6 +150,27 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `osada pieces-open`: a file of a storage group from folders of pieces (groups::open_offline).
+fn pieces_open(args: &[String]) -> Result<()> {
+    let o = Opts::parse(args, &["--manifest", "--key", "--pieces", "--out"])?;
+    let mpath = o.one("--manifest")?;
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(mpath).map_err(|e| run(format!("{mpath}: {e}")))?).map_err(|e| run(format!("{mpath}: {e}")))?;
+    let m: osada::groups::Manifest = serde_json::from_value(v.get("manifest").cloned().unwrap_or(v)).map_err(|e| run(format!("{mpath}: not a manifest: {e}")))?;
+    let key = match o.maybe("--key")? {
+        Some(k) => {
+            let raw: [u8; 32] = std::fs::read(k).map_err(|e| run(format!("{k}: {e}")))?.as_slice().try_into().map_err(|_| run(format!("{k}: not 32 bytes")))?;
+            Some(osada::osada1::crypto::derive_raw(&raw, &osada::osada1::crypto::pieces_key_name(&m.group)))
+        }
+        None => None,
+    };
+    let dirs: Vec<std::path::PathBuf> = o.one("--pieces")?.split(',').filter(|d| !d.is_empty()).map(Into::into).collect();
+    let out = o.one("--out")?;
+    let b = osada::groups::open_offline(&m, key.as_ref(), &dirs).map_err(run)?;
+    std::fs::write(out, &b).map_err(|e| run(format!("{out}: {e}")))?;
+    println!("{out}: {} bytes of storage group {}, SHA-256 {}", b.len(), m.group, m.sha256);
+    Ok(())
 }
 
 /// osada 0.1's log lines (tracing): to the journal without times of their own.
@@ -502,6 +530,8 @@ async fn join_cluster(args: &[String]) -> Result<()> {
 
 async fn serve(args: &[String]) -> Result<()> {
     let o = Opts::parse(args, &["--data", "--listen", "--peer", "--http", "--relay", "--relay-to", "--relay-http", "--fallback-http", "--fallback-tls"])?;
+    // the files service may run here too (Round 26's end): osada 0.1's log lines
+    logging();
     let dir = PathBuf::from(o.one("--data")?);
     let listen = address(o.one("--listen")?)?;
     let peers = o.all("--peer").into_iter().map(peer).collect::<Result<Vec<_>>>()?;
@@ -515,6 +545,7 @@ async fn serve(args: &[String]) -> Result<()> {
     node.spawn_certs(None);
     node.spawn_ship();
     node.spawn_logs();
+    node.spawn_chat_files();
     // where this node keeps copies of files (D-U41): its files folder once the root agent made it ours
     let me_id = NodeId(tls.node.clone());
     let files_dir_at_start = node.cluster_state().placement.nodes.get(&me_id).and_then(|n| n.files_dir.clone());
@@ -541,7 +572,37 @@ async fn serve(args: &[String]) -> Result<()> {
     // out for its own (from the root agent's local socket)
     let egress_placement: osada::egress::PlacementFn = { let n = node.clone(); Arc::new(move || n.cluster_state().placement) };
     osada::egress::spawn_local(&dir, link.clone(), egress_placement.clone());
+    // the files service on several nodes (Round 26's end, D-R5): every node checks the others and
+    // knows the leader (an edge spreads by it); a node node control adds to it runs a replica
+    let spread = osada::spread::Spread::start(node.clone(), dir.clone());
+    let relayed: Arc<std::sync::OnceLock<axum::Router>> = Arc::new(std::sync::OnceLock::new());
+    {
+        let (sp, sn, sf, sr) = (spread.clone(), node.clone(), files.clone(), relayed.clone());
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                if sp.wanted_here() {
+                    // returns once it runs (no listeners: it lives in its tasks and the router)
+                    osada::dropin::files_replica(sn.clone(), sp.clone(), sf.clone(), sr.clone()).await;
+                    return;
+                }
+            }
+        });
+    }
+    let (fr, fpn) = (node.clone(), node.clone());
     link.take_streams(osada::relay::dispatch(vec![
+        (osada::spread::HEALTH, spread.health_server()),
+        (osada::spread::DB, spread.db_server()),
+        (osada::spread::VFS, spread.vfs_server()),
+        // what edges and the other files nodes send the files service here (once it runs)
+        (osada::relay::KIND, osada::relay::home(
+            relayed.clone(),
+            Arc::new(move |peer: &NodeId| {
+                let p = fr.cluster_state().placement;
+                p.nodes.get(peer).is_some_and(|n| n.has(Role::EdgeHttp)) || p.files_nodes().contains(peer)
+            }),
+            Arc::new(move |host: &str| fpn.proxies().iter().any(|(_, m)| m.host.as_deref() == Some(host))),
+        )),
         (osada::egress::KIND, osada::egress::server(egress_placement, NodeId(tls.node.clone()))),
         (osada::relay::WEB_KIND, runner(&node, &dir, NodeId(tls.node.clone()))),
         (osada::relay::CACHE_KIND, osada::relay::cache_server()),
@@ -550,7 +611,9 @@ async fn serve(args: &[String]) -> Result<()> {
         (osada::livetarget::KIND, osada::livetarget::server({ let f = files.clone(); Arc::new(move || f.clone()) })),
         // a site's copy from the authoritative web node (Round 16), in this node's web/
         (osada::livetarget::WEB_MIRROR, osada::livetarget::web_mirror_server(dir.clone())),
-        // the nightly backup's parts from this node (Round 17), for home
+        // the pieces storage groups keep here (Round 26), in this node's files folder
+        (osada::pieces::KIND, osada::pieces::server({ let f = files.clone(); Arc::new(move || f.clone()) })),
+                // the nightly backup's parts from this node (Round 17), for home
         (osada::nodebackup::KIND, osada::nodebackup::server(dir.clone(), { let n = node.clone(); Arc::new(move || n.cluster_state().placement.home_node()) })),
     ]));
     node.watch_rescue(dir.join("rescue.json"));
@@ -571,8 +634,14 @@ async fn serve(args: &[String]) -> Result<()> {
         // seconds, so a node renamed or a link not yet there does not matter (D-U19)
         let want = o.maybe("--relay-to")?.map(str::to_string);
         let to = want.clone().unwrap_or_else(|| "home (the authority for files)".into());
-        let (hn, hs) = (node.clone(), std::sync::Mutex::new((std::time::Instant::now() - Duration::from_secs(60), None::<NodeId>)));
+        let (hn, hs, hsp) = (node.clone(), std::sync::Mutex::new((std::time::Instant::now() - Duration::from_secs(60), None::<NodeId>)), spread.clone());
         let home: osada::relay::Home = Arc::new(move || {
+            // the files service on several nodes: its leader (D-R5)
+            if want.is_none() {
+                if let Some(l) = hsp.leader_now().filter(|l| l.0 != hn.me().0) {
+                    return Some(l);
+                }
+            }
             let mut s = hs.lock().unwrap_or_else(|e| e.into_inner());
             if s.0.elapsed() > Duration::from_secs(5) || s.1.is_none() {
                 let p = hn.cluster_state().placement;
@@ -653,8 +722,9 @@ async fn serve(args: &[String]) -> Result<()> {
         let opts = osada::web::Options { oidc: Some("https"), ..osada::web::Options::standalone(node.me()) };
         let kn = node.clone();
         let local = osada::relay::Local { router: osada::web::router::<()>(node.clone(), opts), active: Arc::new(move || kn.keeps_any_secrets()) };
+        let (es, files) = (spread.clone(), files.clone());
         tokio::spawn(async move {
-            if let Err(e) = osada::relay::serve_edge(l, home, d, files, bind, plain, roles, Some(pass), Some(sites), store, Some(local)).await {
+            if let Err(e) = osada::relay::serve_edge(l, home, d, files, bind, plain, roles, Some(pass), Some(sites), store, Some(local), Some(es)).await {
                 eprintln!("edge: {e}");
             }
         });

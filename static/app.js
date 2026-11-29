@@ -42,7 +42,7 @@ function modulesOf(n) {
 }
 const LOGS = ['auth', 'admin', 'access', 'http', 'node', 'ops'];
 // how the settings name a log (access: files' reads and changes)
-const LOG_LABEL = { access: 'files', http: 'http requests' };
+const LOG_LABEL = { access: 'files and actions', http: 'http requests' };
 const LEVELS = ['off', 'minimal', 'standard', 'detailed', 'debug'];
 const EVENTS = ['sign_in', 'sign_in_failed', 'sign_out', 'session_ended', 'password_changed', 'user_created', 'user_updated',
   'group_created', 'member_added', 'member_removed', 'role_granted', 'role_revoked', 'node_control_changed', 'settings_changed', 'handover_requested'];
@@ -556,7 +556,8 @@ function chatItem(it, prev) {
     mine || (chat.data && chat.data.owner) ? h('a', { title: 'delete', onclick: () => confirmModal('delete the message', 'Delete this message for everyone?', () => chatAct({ op: 'delete', seq: it.seq }).catch(() => {})) }, 'delete') : null);
   return h('div', { class: 'chat-msg' + (same ? ' cont' : '') + (mine ? ' mine' : ''), 'data-seq': it.seq },
     same ? null : h('div', { class: 'head' }, h('span', { class: 'who' }, it.author_display), ' ', h('span', { class: 't', title: when(it.time) }, chatTime(it.time))),
-    h('div', { class: 'text' }, chatText(it.text), it.edited ? h('span', { class: 'dim edited', title: when(it.edited) }, ' (edited)') : null, acts));
+    h('div', { class: 'text' }, chatText(it.text), it.edited ? h('span', { class: 'dim edited', title: when(it.edited) }, ' (edited)') : null, acts),
+    chatFiles(it));
 }
 
 function chatEdit(it) {
@@ -586,12 +587,20 @@ function chatDrawPane(keep) {
     const ta = h('textarea', { id: 'chat-compose', rows: 2, 'aria-label': 'message' });
     ta.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); chatSend(ta); } });
     ta.addEventListener('input', () => chatTyping(ta));
+    // pictures pasted in (a screenshot), files dropped on the room (Round 27)
+    ta.addEventListener('paste', e => { const f = [...(e.clipboardData ? e.clipboardData.files : [])]; if (f.length) { e.preventDefault(); chatAttach(f); } });
+    pane.addEventListener('dragover', e => { if (e.dataTransfer && [...e.dataTransfer.types].includes('Files')) { e.preventDefault(); pane.classList.add('drop'); } });
+    pane.addEventListener('dragleave', e => { if (e.target === pane || !pane.contains(e.relatedTarget)) pane.classList.remove('drop'); });
+    pane.addEventListener('drop', e => { if (e.dataTransfer && e.dataTransfer.files.length) { e.preventDefault(); pane.classList.remove('drop'); chatAttach(e.dataTransfer.files); } });
+    const pick = h('input', { type: 'file', multiple: true, hidden: true, id: 'chat-pick', onchange: e => { const f = [...e.target.files]; e.target.value = ''; chatAttach(f); } });
     pane.replaceChildren(h('div', { class: 'titlebar', id: 'chat-title' }),
       h('div', { class: 'body' },
         h('div', { id: 'chat-head', class: 'chat-head row' }),
         h('div', { id: 'chat-log', class: 'chat-log' }),
         h('div', { id: 'chat-typing', class: 'chat-typing' }),
-        h('div', { class: 'chat-compose' }, ta, h('button', { type: 'button', class: 'primary', onclick: () => chatSend(ta) }, 'send'))));
+        h('div', { class: 'chat-compose' }, pick,
+          h('button', { type: 'button', class: 'attach', title: `a picture or a file (up to ${chatSize(CHAT_FILE_MAX)} kept with the room; bigger ones go to your files, shared with the room)`, onclick: () => pick.click() }, 'attach'),
+          ta, h('button', { type: 'button', class: 'primary', onclick: () => chatSend(ta) }, 'send'))));
     if (!keep) ta.focus();
   }
   document.getElementById('chat-title').textContent = d.kind === 'dm' ? `@ ${d.name}` : `# ${d.name}`;
@@ -715,6 +724,106 @@ function chatPeople() {
     }) }, 'leave') : null,
     h('button', { type: 'button', onclick: () => m.close() }, 'close'),
   ]);
+}
+
+// ---- Round 27: pictures and files in chat ------------------------------------------------
+// Up to the room's limit (5 MiB) a file is kept with the room: sent to the node, which keeps it
+// and says it in a message. A bigger one goes to the sender's files, Chat/<room>, a folder shared
+// with the room's people (inside osada's files pages; else it cannot be sent).
+
+const CHAT_FILE_MAX = 5 << 20;
+
+function chatSize(n) {
+  return n >= 1 << 30 ? `${(n / (1 << 30)).toFixed(1)} GB` : n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`;
+}
+
+function chatFileUrl(room, hash) {
+  return `/api/chat/rooms/${encodeURIComponent(room)}/files/${hash}`;
+}
+
+// a folder name for the room in the sender's files
+function chatFolder(d) {
+  const n = (d.kind === 'dm' ? `with ${d.with || d.name}` : d.name).replace(/[/\\\u0000-\u001f]/g, '_').trim() || 'room';
+  return `Chat/${n}`;
+}
+
+// a shared file in someone's files: for them, where it is; for the others, through the share
+async function chatOpenShared(f) {
+  const rel = String(f.path || '').replace(/^\/+/, '');
+  if (f.owner === me.user.name) { location.assign('/view/home/' + rel.split('/').map(encodeURIComponent).join('/')); return; }
+  try {
+    const s = await api('GET', '/api/shares');
+    const hit = (s.with_me || []).map(x => ({ x, p: String(x.path || '').replace(/^\/+/, '') }))
+      .filter(({ x, p }) => x.user === f.owner && (rel === p || rel.startsWith(p + '/')))
+      .sort((a, b) => b.p.length - a.p.length)[0];
+    if (hit) {
+      const rest = rel === hit.p ? '' : rel.slice(hit.p.length + 1);
+      location.assign(`/view/${hit.x.loc}/` + rest.split('/').filter(Boolean).map(encodeURIComponent).join('/'));
+      return;
+    }
+  } catch (e) { /* below */ }
+  status(`${f.owner} has not shared ${f.name} with you (yet): ask them`, 'bad');
+}
+
+function chatFiles(it) {
+  if (!it.files || !it.files.length) return null;
+  return h('div', { class: 'chat-files' }, it.files.map(f => {
+    if (f.kind === 'file' && f.picture) {
+      const url = chatFileUrl(chat.open, f.hash);
+      return h('a', { href: url, target: '_blank', rel: 'noopener', class: 'chat-pic', title: `${f.name} (${chatSize(f.size)})` },
+        h('img', { src: url, alt: f.name, loading: 'lazy' }));
+    }
+    if (f.kind === 'file') return h('a', { href: chatFileUrl(chat.open, f.hash), download: f.name, class: 'chat-file' }, h('span', { class: 'n' }, f.name), h('span', { class: 'dim' }, ` ${chatSize(f.size)}`));
+    return h('a', { href: '#', class: 'chat-file shared', title: `in ${f.owner}'s files: ${f.path}`, onclick: e => { e.preventDefault(); chatOpenShared(f); } },
+      h('span', { class: 'n' }, f.name), h('span', { class: 'dim' }, ` ${chatSize(f.size)} · in ${f.owner === me.user.name ? 'your' : f.owner + '\'s'} files`));
+  }));
+}
+
+function chatSending(text) {
+  const t = document.getElementById('chat-typing');
+  if (t) t.textContent = text || '';
+}
+
+// a big file: into the sender's files, the room's folder shared with its people, then said
+async function chatShareBig(file) {
+  const d = chat.data;
+  if (!FILES) throw new Error(`${file.name} is ${chatSize(file.size)}; files over ${chatSize(d.file_max || CHAT_FILE_MAX)} go through your files, which this node does not have`);
+  const folder = chatFolder(d);
+  let name = file.name.replace(/[/\\\u0000-\u001f]/g, '_') || 'file';
+  const put = async n => fetch('/api/raw/home/' + `${folder}/${n}`.split('/').map(encodeURIComponent).join('/') + '?mkdirs=1&mode=new',
+    { method: 'PUT', credentials: 'same-origin', headers: { 'x-shelf': '1', 'content-type': file.type || 'application/octet-stream' }, body: file });
+  let r = await put(name);
+  for (let i = 2; r.status === 409 && i < 50; i++) {
+    const dot = file.name.lastIndexOf('.');
+    name = dot > 0 ? `${file.name.slice(0, dot)} (${i})${file.name.slice(dot)}` : `${file.name} (${i})`;
+    r = await put(name);
+  }
+  if (!r.ok) { let m = r.statusText; try { m = (await r.json()).error || m; } catch (e) { /* */ } throw new Error(`${file.name}: ${m}`); }
+  // the room's people see the folder in "shared" (each once; a share there again changes nothing)
+  for (const p of d.members.filter(p => p.id !== me.user.id)) {
+    try { await api('POST', '/api/shares', { loc: 'home', path: folder, user: p.name }); } catch (e) { status(`${p.name}: ${e.message}`, 'bad'); }
+  }
+  await chatAct({ op: 'say', text: '', files: [{ kind: 'shared', name, size: file.size, mime: file.type || '', owner: me.user.name, path: `/${folder}/${name}` }] });
+}
+
+async function chatAttach(list) {
+  const files = [...(list || [])];
+  if (!files.length || !chat.open || !chat.data) return;
+  const room = chat.open, max = chat.data.file_max || CHAT_FILE_MAX;
+  for (const f of files) {
+    chatSending(`sending ${f.name} (${chatSize(f.size)})…`);
+    try {
+      if (f.size > max) await chatShareBig(f);
+      else {
+        const q = new URLSearchParams({ name: f.name || 'picture' });
+        const r = await fetch(`/api/chat/rooms/${encodeURIComponent(room)}/file?${q}`, {
+          method: 'POST', credentials: 'same-origin', headers: { 'x-shelf': '1', 'content-type': f.type || 'application/octet-stream' }, body: f });
+        if (!r.ok) { let m = r.statusText; try { m = (await r.json()).error || m; } catch (e) { /* */ } throw new Error(`${f.name}: ${m}`); }
+      }
+    } catch (e) { status(e.message, 'bad'); }
+  }
+  chatSending('');
+  if (chat.open === room) { await chatLoadNew(); chatScroll(true); }
 }
 
 // ---- contacts and calendar (Round 15): the person's, from the mail server, with osada's people ----
@@ -1190,6 +1299,7 @@ function adminRoute() {
 
 function drawAdmin() {
   if (nodeMapCy) { try { nodeMapCy.destroy(); } catch (e) { /* gone */ } nodeMapCy = null; }
+  if (chainCy) { try { chainCy.destroy(); } catch (e) { /* gone */ } chainCy = null; }
   const ov = admin.ov;
   const { tab, id } = adminRoute();
   // a tab per module with settings of its own (D-U14): osada 0.1's, for those who run the cluster
@@ -1197,7 +1307,7 @@ function drawAdmin() {
   // web: every administrator; the server shows each the sites of the OUs they manage (D-U28)
   // the setup first (RBAC hides it later), then a tab per module, then the people and the logs (Round 14)
   const tabs = [...(ov.cluster_admin ? ['nodes'] : []), 'idp', ...(ov.cluster_admin ? ['files'] : []), 'mail', 'web', ...(ov.cluster_admin ? ['chat', 'wiki', 'links', 'dns'] : []),
-    'users', ...(ov.logs_read || ov.cluster_admin ? ['logs'] : []), ...(ov.cluster_admin ? ['modules', 'collections'] : []), ...moduleTabs.filter(t => t !== 'files')];
+    'users', ...(ov.logs_read || ov.cluster_admin ? ['logs'] : []), ...(ov.logs_read ? ['query'] : []), ...(ov.cluster_admin ? ['modules', 'collections'] : []), ...moduleTabs.filter(t => t !== 'files')];
   const head = h('div', { class: 'row' },
     h('span', {}, 'connected to ', h('b', {}, nodeLabel(ov.via || ov.me)), ov.via ? [' → ', h('b', {}, nodeLabel(ov.me)), ' (answers)'] : null),
     h('span', { class: 'dim' }, ov.holds_cluster_log ? '· the IdP master of / (holds the cluster log)' : `· the IdP master of / is ${nodeLabel(ov.voter)}; changes go there`),
@@ -1206,12 +1316,13 @@ function drawAdmin() {
     h('button', { type: 'button', onclick: () => reloadAdmin() }, 'reload'));
   admin.barHost = h('div', {});
   const problems = ov.problems.length ? h('p', { class: 'bad' }, 'Node control has problems: ' + ov.problems.join('; ')) : null;
-  const nav = h('div', { class: 'tabs' }, tabs.map(t => h('a', { href: `/admin/${t}`, 'data-go': true, class: (t === tab || (t === 'users' && tab === 'groups') || (t === 'idp' && tab === 'ous')) ? 'on' : null, 'data-tab': t },
+  const nav = h('div', { class: 'tabs' }, tabs.map(t => h('a', { href: `/admin/${t}`, 'data-go': true, class: (t === tab || (t === 'users' && tab === 'groups') || (t === 'idp' && tab === 'ous') || (t === 'query' && tab === 'chain')) ? 'on' : null, 'data-tab': t },
     t === 'idp' ? 'IdP' : t === 'apps' ? 'sign-in for apps' : t)));
   let body;
   if (tab === 'users' && id) body = userCard(id);
   else if (tab === 'groups' && id) body = groupCard(id);
-  else body = ({ nodes: nodesTab, modules: modulesTab, web: webTab, dns: dnsTab, idp: ousTab, ous: ousTab, collections: collectionsTab, users: usersTab, logs: logsTab,
+  else if (tab === 'chain' && id) body = chainPage(decodeURIComponent(id));
+  else body = ({ nodes: nodesTab, modules: modulesTab, web: webTab, dns: dnsTab, idp: ousTab, ous: ousTab, collections: collectionsTab, users: usersTab, logs: logsTab, query: queryTab,
     mail: () => moduleTab('mail', 'mail', mailTab()),
     files: () => moduleTab('files', 'files', ...(FILES && ov.cluster_admin ? [filesTab()] : [])),
     // calendar and contacts are mail's (Stalwart keeps them; the owner, Round 15): no tabs of their own
@@ -1282,6 +1393,9 @@ function filesTab() {
   return h('div', {},
     win('files: storage limits', limits, h('p', { class: 'dim' }, 'How much each account may keep in its home; what it uses now. (Outside networks are on the users tab.)')),
     win('files: where they are (nodes and other storage)', filesWhere()),
+    win('files: storage groups (nodes bound together: a mirror, or striped with parity so that any one may die)', storageGroups()),
+    win('files: where each home and group folder is kept', homesWhere()),
+    win('files: the files service, where it runs and how requests are spread', filesService()),
     win('files: other storage (SFTP, S3)', otherStorage()),
     win('files: backups', backupsBox()));
 }
@@ -2595,14 +2709,26 @@ function nodesTab() {
     extras: [h('button', { type: 'button', onclick: () => certCard(null) }, 'add a certificate')],
   });
   const map = h('div', { id: 'node-map', class: 'node-map' }, h('p', { class: 'dim' }, 'asking the nodes…'));
+  const moving = h('div', { id: 'transfers' }, h('p', { class: 'dim' }, 'asking the nodes…'));
   // what the nodes say; a part that cannot be drawn says why instead of leaving the cells empty
   const drawInfo = v => {
     info = v;
-    for (const [what, f] of [['nodes', () => nodes.refresh(rows())], ['certificates', () => certs.refresh(certRows())], ['map', () => nodeMap(map, info, ov)]]) {
+    for (const [what, f] of [['nodes', () => nodes.refresh(rows())], ['certificates', () => certs.refresh(certRows())], ['map', () => nodeMap(map, info, ov)], ['transfers', () => drawTransfers(moving, info)]]) {
       try { f(); } catch (e) { console.error(e); status(`${what}: ${e.message}`, 'bad'); }
     }
   };
   api('GET', '/api/admin/nodes/info').then(drawInfo).catch(e => status(`the nodes' state: ${e.message}`, 'bad'));
+  // what moves between nodes (Round 26, D-R3): asked again every 5 s while the page is open; the
+  // list and the map's links follow, the rest of the page stays as it is
+  const poll = setInterval(async () => {
+    if (!moving.isConnected) { clearInterval(poll); return; }
+    try {
+      const v = await api('GET', '/api/admin/nodes/info');
+      info = v;
+      drawTransfers(moving, v);
+      markMapTransfers(v);
+    } catch (e) { /* the next time */ }
+  }, 5000);
   const defaults = grid({
     id: 'defaults',
     columns: [
@@ -2622,12 +2748,311 @@ function nodesTab() {
   const again = h('button', { type: 'button', onclick: () => api('GET', '/api/admin/nodes/info').then(drawInfo).catch(e => status(e.message, 'bad')) }, 'again');
   return h('div', {},
     win('nodes (click one for its card: name, roles, rules, addresses, disks)', h('p', { class: 'dim', id: 'you-are-here' }, where), nodes.node),
-    win('map: the nodes and their links (round trip; what each carries, the last minute and the last 10 minutes)', h('div', { class: 'row' }, again,
-      h('span', { class: 'dim' }, 'QUIC links: round trip, measured speed (the first node → the second / back, as the link\'s card says), what it carries now. A line is thicker the more it carries; a node that does not answer is red. Drag nodes about; the wheel zooms.')), map),
+    win('map: the nodes and their links; right-click a node or a link to change what it does', h('div', { class: 'row' }, again,
+      h('span', { class: 'dim' }, 'QUIC links: round trip, measured speed (the first node → the second / back, as the link\'s card says), what it carries now. A line is thicker the more it carries; a node that does not answer is red. Arrows: uplinks, the nodes a node reaches the others through (dashed: failovers). Right-click (or hold) a node for its modules, the default authority, its uplinks and routes; a link for prefer, normal, backup or off; empty space to arrange. Changes go into node control: save it after. Drag nodes about; the wheel zooms.')), map),
+    win('changes in progress: data moving between nodes (backups, storage groups filled or repaired, files moved; the last ten minutes too)', moving),
     win('certificates for the public names (one node runs ACME for each, Let\'s Encrypt; the others get copies)', certs.node,
       h('p', { class: 'dim' }, 'For the names the edges answer: osada\'s own (its pages, sign-in, files) and proxies. A site with a certificate of its own (web) needs none here. The names\' DNS must point at the edges (dns) before the issuer can get it.')),
     win('where secrets are kept', h('p', {}, 'Every node with IdP keeps the secrets (password hashes, second factors): ', h('b', { id: 'secrets-on' }, (d.default_secrets || []).map(nodeLabel).join(', ') || 'none'), '.'),
       h('p', { class: 'dim' }, 'Give a node IdP (its card) and it keeps them, signs people in and signs their tokens, also while the others are away; take IdP off and it erases its copy. An OU may name its own (IdP tab: tier 0 on a few nodes). Which node is the master of each module for each OU: the IdP tab and each module\'s tab.')));
+}
+
+// ---- storage groups (Round 26, D-R4) -------------------------------------------------
+
+function groupKind(g) {
+  return g.data === 1 ? `mirror: ${g.nodes.length} copies` : `parity: ${g.data} + ${g.parity}`;
+}
+// the usable bytes of a group of nodes with these sizes (as crate::groups::usable)
+function groupUsable(sizes, data, parity) {
+  const n = sizes.length, w = data + parity;
+  if (!n || !w || w > n) return 0;
+  const raw = Math.min(sizes.reduce((a, b) => a + b, 0), Math.min(...sizes) * n);
+  return Math.floor(raw / w) * data;
+}
+
+// a group's card: its name, mirror or parity, its nodes; changes go into node control's draft
+function storageGroupCard(name, info, done) {
+  const d = admin.draft;
+  d.storage_groups = d.storage_groups || {};
+  const g = name ? structuredClone(d.storage_groups[name]) : { data: 2, parity: 1, nodes: [] };
+  let free = 'files';
+  for (let i = 2; d.storage_groups[free]; i++) free = `files-${i}`;
+  const nameInp = h('input', { value: name || free, maxlength: 40, pattern: '[a-z0-9\\-]+', disabled: !!name, id: 'group-name' });
+  let mirror = g.data === 1;
+  const chosen = new Set(g.nodes);
+  const dataInp = h('input', { type: 'number', min: 1, max: 31, value: g.data, style: 'width:5em', id: 'group-data' });
+  const parInp = h('input', { type: 'number', min: 1, max: 31, value: g.parity, style: 'width:5em', id: 'group-parity' });
+  const preview = h('p', { class: 'dim', id: 'group-preview' });
+  const sizeOf = id => ((info[id] || {}).pieces || {}).size || 0;
+  const shape = () => {
+    const n = chosen.size;
+    return mirror ? { data: 1, parity: Math.max(n - 1, 0) } : { data: Math.max(1, +dataInp.value || 1), parity: Math.max(1, +parInp.value || 1) };
+  };
+  const draw = () => {
+    numbers.style.display = mirror ? 'none' : '';
+    const s = shape(), ids = [...chosen], sizes = ids.map(sizeOf);
+    const use = groupUsable(sizes, s.data, s.parity);
+    preview.textContent = !ids.length ? 'Pick its nodes.'
+      : s.data + s.parity > ids.length ? `${s.data} + ${s.parity} pieces need ${s.data + s.parity} nodes; ${ids.length} picked.`
+      : `${ids.length} node${ids.length > 1 ? 's' : ''} of ${ids.map(x => fmtBytes(sizeOf(x))).join(', ')}: about ${fmtBytes(use)} usable; any ${s.parity} of them may die${mirror ? ' (every node a whole copy)' : ''}.`;
+  };
+  const numbers = h('span', { class: 'row' }, 'data pieces ', dataInp, ' parity pieces ', parInp);
+  dataInp.oninput = parInp.oninput = draw;
+  const kind = select([['parity', 'parity (striped): more room, any parity count may die'], ['mirror', 'mirror (RAID 1): every node a whole copy']], mirror ? 'mirror' : 'parity', v => { mirror = v === 'mirror'; draw(); }, { id: 'group-kind' });
+  const boxes = h('span', { class: 'row wrap' }, nodeNames().map(id => h('label', { class: 'row' }, check(chosen.has(id), on => {
+    if (on) chosen.add(id); else chosen.delete(id);
+    if (!mirror && !name) { dataInp.value = Math.max(1, chosen.size - 1); parInp.value = 1; }
+    draw();
+  }, { 'data-node': nodeLabel(id) }), `${nodeLabel(id)} (${fmtBytes(sizeOf(id))})`)));
+  const msg = h('div', { class: 'msg' });
+  draw();
+  const box = modal(name ? `storage group ${name}` : 'a new storage group', h('div', { class: 'stack' },
+    h('span', { class: 'lbl' }, 'name (a-z, 0-9, -)'), nameInp,
+    h('span', { class: 'lbl' }, 'kept as'), kind, numbers,
+    h('span', { class: 'lbl' }, 'its nodes (each keeps pieces in its files folder: the node card\'s "keep files here")'), boxes,
+    preview, msg,
+    h('p', { class: 'dim' }, 'A node that keeps no pieces yet gets the blob role. Changes go into node control: save it after. Files go onto a group from "where they are", a home or a group folder at a time.')), [
+    name ? h('button', { type: 'button', class: 'danger', onclick: () => { delete d.storage_groups[name]; if (!Object.keys(d.storage_groups).length) delete d.storage_groups; box.close(); markDirty(); done(); } }, 'remove') : null,
+    h('button', { type: 'button', onclick: () => box.close() }, 'cancel'),
+    h('button', { type: 'button', class: 'primary', id: 'group-keep', onclick: () => {
+      const nm = name || nameInp.value.trim();
+      const s = shape(), ids = nodeNames().filter(x => chosen.has(x));
+      const bad = !/^[a-z0-9-]+$/.test(nm) ? 'the name: a-z, 0-9 and -' : !name && d.storage_groups[nm] ? `there is a group ${nm} already`
+        : ids.length < 2 ? 'at least two nodes' : s.data + s.parity > ids.length ? `${s.data} + ${s.parity} pieces need as many nodes` : '';
+      if (bad) { msg.className = 'msg bad'; msg.textContent = bad; return; }
+      for (const id of ids) {
+        const n = d.nodes[id];
+        if (!(n.roles || []).includes('blob')) n.roles = ROLES.filter(r => r === 'blob' || (n.roles || []).includes(r));
+      }
+      d.storage_groups[nm] = { data: s.data, parity: s.parity, nodes: ids };
+      box.close(); markDirty(); done();
+    } }, 'keep'),
+  ].filter(Boolean), { cls: 'pickmodal' });
+}
+
+// the files service on several nodes (Round 26's end, D-R5): one leads (every write), the others
+// keep its databases and answer reads; an edge spreads the reads by the mode, with health checks
+const FS_DEFAULT = { mode: 'failover', nodes: [], every_ms: 2000, fails: 3, passes: 2 };
+const SPREAD_MODES = [
+  ['failover', 'failover: everything to the leader; another takes over when it dies'],
+  ['round-robin', 'round robin: reads to each healthy node in turn'],
+  ['nearest', 'nearest: reads to the healthy node with the shortest round trip from the edge'],
+  ['least-busy', 'least busy: reads to the healthy node with the fewest requests open'],
+];
+function fsSet() {
+  const d = admin.draft;
+  d.files_service = { ...FS_DEFAULT, ...(d.files_service || {}) };
+  d.files_service.nodes = d.files_service.nodes || [];
+  return d.files_service;
+}
+function fsTidy() {
+  const f = admin.draft.files_service;
+  if (f && JSON.stringify({ ...FS_DEFAULT, ...f, nodes: f.nodes || [] }) === JSON.stringify(FS_DEFAULT)) delete admin.draft.files_service;
+}
+function hasFiles(id) {
+  const n = admin.draft.nodes[id];
+  return !!n && hasModule(new Set(n.roles || []), n.rules || {}, MODULES.find(m => m.tag === 'files'));
+}
+function filesService() {
+  const host = h('div', { class: 'stack', id: 'files-service' }, h('p', { class: 'dim' }, '…'));
+  let live = null, timer = null, started = false;
+  const draw = () => {
+    const d = admin.draft;
+    const f = { ...FS_DEFAULT, ...(d.files_service || {}) };
+    const listed = f.nodes || [];
+    const home = live && live.home;
+    // home runs it unless listed elsewhere; then the listed ones, then those that could
+    const order = [...(home && !listed.includes(home) ? [home] : []), ...listed, ...nodeNames().filter(x => hasFiles(x) && !listed.includes(x) && x !== home)];
+    const runs = id => listed.includes(id) || (id === home);
+    const pref = id => order.filter(runs).indexOf(id);
+    const ln = id => ((live && live.nodes) || []).find(x => x.node === id);
+    const t = grid({
+      id: 'files-service-nodes', rows: order.map(id => ({ id })), empty: 'no node has the files module',
+      columns: [
+        { key: 'node', label: 'node', value: r => nodeLabel(r.id), cell: r => h('b', {}, nodeLabel(r.id), r.id === home ? h('span', { class: 'dim' }, ' home') : '') },
+        { key: 'runs', label: 'runs it', value: r => runs(r.id) ? 'yes' : 'no', cell: r => h('input', { type: 'checkbox', class: 'fs-runs', 'data-node': r.id, checked: runs(r.id), disabled: r.id === home && !listed.includes(home),
+          title: r.id === home ? 'home always runs it (its disk has the homes not in a storage group)' : '',
+          onchange: e => { const x = fsSet(); x.nodes = e.target.checked ? [...x.nodes.filter(y => y !== r.id), r.id] : x.nodes.filter(y => y !== r.id); if (x.nodes.length === 1 && x.nodes[0] === home) x.nodes = []; fsTidy(); markDirty(); draw(); } }) },
+        { key: 'pref', label: 'leader preference', type: 'number', value: r => runs(r.id) ? pref(r.id) + 1 : 99, cell: r => !runs(r.id) ? '' : h('span', {}, `${pref(r.id) + 1} `, pref(r.id) > 0 ? h('button', { type: 'button', class: 'fs-up', onclick: () => {
+          const x = fsSet();
+          const all = order.filter(runs);
+          const i = all.indexOf(r.id);
+          [all[i - 1], all[i]] = [all[i], all[i - 1]];
+          x.nodes = all;
+          markDirty(); draw();
+        } }, 'up') : '') },
+        { key: 'role', label: 'now', value: r => (ln(r.id) || {}).role || '', cell: r => { const x = ln(r.id); return x ? h('span', { class: x.role === 'leader' ? 'ok' : x.up ? null : 'bad' }, x.role || '?', x.term != null ? h('span', { class: 'dim' }, ` · term ${x.term}`) : '') : h('span', { class: 'dim' }, '—'); } },
+        { key: 'health', label: 'health', value: r => (ln(r.id) || {}).up ? 'up' : 'down', cell: r => { const x = ln(r.id); return !x ? '' : h('span', { class: x.up ? 'ok' : 'bad' }, x.up ? `up${x.node !== live.me ? ` · ${x.rtt_ms} ms` : ''}` : 'down'); } },
+        { key: 'lag', label: 'behind the leader', type: 'number', value: r => (ln(r.id) || {}).lag ?? -1, cell: r => { const x = ln(r.id); return !x || x.lag == null ? '' : x.synced === false ? h('span', { class: 'warn' }, 'copying the databases') : x.lag ? `${x.lag} changes` : 'in step'; } },
+        { key: 'served', label: 'requests answered', type: 'number', value: r => (ln(r.id) || {}).served || 0 },
+        { key: 'act', label: '', value: () => '', cell: r => {
+          const x = ln(r.id);
+          if (!live || live.role !== 'leader' || !x || x.role !== 'replica' || !x.up) return '';
+          return h('button', { type: 'button', class: 'fs-lead', onclick: () => confirmModal('make leader', `Move the files service's leader to ${nodeLabel(r.id)}? Writes wait a moment while it catches up; nothing is lost.`, async () => {
+            try { await api('POST', '/api/files/service/handover', { to: r.id }); status(`${nodeLabel(r.id)} leads the files service`, 'ok'); refresh(); } catch (e) { status(e.message, 'bad'); }
+          }) }, 'make leader');
+        } },
+      ],
+    });
+    const num = (key, label, min, max) => h('label', {}, `${label} `, h('input', { type: 'number', min, max, value: f[key], class: `fs-${key}`, style: 'width:6em', onchange: e => {
+      const v = parseInt(e.target.value, 10);
+      fsSet()[key] = Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : FS_DEFAULT[key];
+      fsTidy(); markDirty();
+    } }));
+    host.replaceChildren(
+      h('div', { class: 'row wrap' }, h('label', {}, 'requests: ', select(SPREAD_MODES, f.mode, v => { fsSet().mode = v; fsTidy(); markDirty(); draw(); }, { id: 'spread-mode' }))),
+      h('div', { class: 'row wrap' }, h('span', {}, 'health checks:'), num('every_ms', 'every (ms)', 250, 60000), num('fails', 'down after', 1, 20), h('span', { class: 'dim' }, 'missed,'), num('passes', 'up after', 1, 20), h('span', { class: 'dim' }, 'passed')),
+      t.node,
+      live && live.spread ? null : h('p', { class: 'dim' }, 'Now: home alone, as ever (nothing is copied, nothing checked).'),
+      h('p', { class: 'dim' }, 'With more than one node, one leads (it takes every write) and the others keep its databases and answer reads; an edge sends writes to the leader and spreads reads as chosen above. When the leader dies, the node with the most of the data takes over within seconds, if it reaches most of the cluster\'s nodes (an edge counts as a witness); the old leader follows it when it is back. Homes in a storage group stay usable on any of them; a home on one node\'s disk only while that node is up. Give the nodes links of their own to each other (their addresses), not only through home. Changes of the directory (the cluster log) still wait for its voters.'));
+  };
+  const refresh = () => {
+    if (started && !host.isConnected) return;
+    started = true;
+    api('GET', '/api/files/service').then(v => { live = v; draw(); }).catch(() => draw());
+    clearTimeout(timer);
+    timer = setTimeout(refresh, 5000);
+  };
+  draw();
+  refresh();
+  return host;
+}
+
+// every home and group folder: on this node's disk or in a storage group; moving one
+function homesWhere() {
+  const host = h('div', { class: 'stack', id: 'homes-where' }, h('p', { class: 'dim' }, '…'));
+  let timer = null, started = false;
+  const saved = () => admin.ov.placement.storage_groups || {};
+  const draw = v => {
+    const node = v.node;
+    const where = r => r.store ? `storage group ${r.store} (${(saved()[r.store] || { nodes: [] }).nodes.map(nodeLabel).join(', ')})` : `${nodeLabel(node)}'s disk`;
+    const t = grid({
+      id: 'homes-where', rows: v.owners || [], empty: 'no homes yet',
+      columns: [
+        { key: 'label', label: 'home / group folder', value: r => r.label, cell: r => h('span', {}, h('b', {}, r.label), h('span', { class: 'dim' }, ` ${r.kind}`)) },
+        { key: 'where', label: 'kept on', value: where },
+        { key: 'bytes', label: 'size', type: 'number', value: r => r.bytes || 0, cell: r => r.bytes == null ? '?' : fmtBytes(r.bytes) },
+        { key: 'moving', label: 'moving', value: r => r.moving || '', cell: r => r.moving ? h('span', { class: r.moving.startsWith('failed') ? 'bad' : r.moving.startsWith('done') ? 'ok' : 'warn' }, r.moving) : '' },
+        { key: 'act', label: '', value: () => '', cell: r => {
+          const opts = [...(r.store ? [['local', `${nodeLabel(node)}'s disk`]] : []), ...Object.keys(saved()).filter(x => x !== r.store).map(x => [x, `storage group ${x}`])];
+          if (!opts.length) return '';
+          return select([['', 'move to…'], ...opts], '', to => {
+            if (!to) return;
+            const there = to === 'local' ? `${nodeLabel(node)}'s disk` : `storage group ${to}`;
+            confirmModal('move files', `Move ${r.label} (${r.kind}, ${fmtBytes(r.bytes || 0)}) to ${there}? It stays in use while it is copied; for the last pass (a minute at most) it is read only. Admin → nodes shows how far it is.`, async () => {
+              try { await api('POST', '/api/files/stores/move', { owner: r.owner, to }); status('moving', 'ok'); refresh(); } catch (e) { status(e.message, 'bad'); }
+            });
+          }, { 'data-owner': r.owner });
+        } },
+      ],
+    });
+    const per = Object.entries(v.groups || {}).map(([g, x]) => h('p', { class: 'dim' }, `${g}: `, Object.entries(x.by_node || {}).map(([n, b]) => `${nodeLabel(n)} ${fmtBytes(b)}`).join(' · ') || 'nothing kept in it yet'));
+    host.replaceChildren(t.node, ...per, h('p', { class: 'dim' }, 'A home or group folder is on this node\'s disk, or in a storage group (its pieces on the group\'s nodes, the folders and names in the group\'s catalog here). Symlinked folders in a home (a media folder) are copied too when it moves.'));
+    const busy = (v.owners || []).some(r => r.moving && !/^(done|failed)/.test(r.moving));
+    clearTimeout(timer);
+    timer = setTimeout(refresh, busy ? 2000 : 20000);
+  };
+  const refresh = () => {
+    if (started && !host.isConnected) return;
+    started = true;
+    api('GET', '/api/files/stores').then(draw).catch(e => host.replaceChildren(h('p', { class: 'bad' }, e.message)));
+  };
+  refresh();
+  return host;
+}
+
+function storageGroups() {
+  const host = h('div', { class: 'stack', id: 'storage-groups' });
+  let info = {};
+  const draw = () => {
+    const d = admin.draft;
+    const rows = Object.entries(d.storage_groups || {}).map(([name, g]) => ({ name, g }));
+    const sizes = g => g.nodes.map(id => ((info[id] || {}).pieces || {}).size || 0);
+    const kept = g => g.nodes.reduce((a, id) => a + (((info[id] || {}).pieces || {}).bytes || 0), 0);
+    const t = grid({
+      id: 'groups', rows, empty: 'none yet: two or more nodes, a mirror or parity',
+      columns: [
+        { key: 'name', label: 'group' },
+        { key: 'kind', label: 'kept as', value: r => groupKind(r.g) },
+        { key: 'nodes', label: 'nodes', value: r => r.g.nodes.map(nodeLabel).join(', ') },
+        { key: 'usable', label: 'usable', type: 'number', value: r => groupUsable(sizes(r.g), r.g.data, r.g.parity), cell: r => Object.keys(info).length ? fmtBytes(groupUsable(sizes(r.g), r.g.data, r.g.parity)) : '…' },
+        { key: 'kept', label: 'pieces kept (all nodes)', type: 'number', value: r => kept(r.g), cell: r => Object.keys(info).length ? fmtBytes(kept(r.g)) : '…' },
+        { key: 'dies', label: 'may die', type: 'number', value: r => r.g.parity, cell: r => `any ${r.g.parity} node${r.g.parity > 1 ? 's' : ''}` },
+      ],
+      onRow: r => storageGroupCard(r.name, info, draw),
+      extras: [h('button', { type: 'button', id: 'add-group', onclick: () => storageGroupCard(null, info, draw) }, 'add a storage group')],
+    });
+    // what each node keeps for groups, and its room
+    const per = nodeNames().filter(id => (info[id] || {}).pieces).map(id => {
+      const p = info[id].pieces;
+      return h('span', { class: 'pill' }, `${nodeLabel(id)}: ${fmtBytes(p.bytes)} in ${p.pieces} pieces · ${fmtBytes(p.free)} free of ${fmtBytes(p.size)}`);
+    });
+    host.replaceChildren(t.node, per.length ? h('div', { class: 'row wrap' }, per) : null);
+  };
+  draw();
+  api('GET', '/api/admin/nodes/info').then(v => { info = v; draw(); }).catch(() => {});
+  return host;
+}
+
+// ---- changes in progress (Round 26, D-R3) ----------------------------------------------
+
+// every node's transfers, once each (a node reports its own)
+function allTransfers(info) {
+  const seen = new Map();
+  for (const i of Object.values(info || {})) for (const t of (i && i.transfers) || []) if (!seen.has(t.id)) seen.set(t.id, t);
+  return [...seen.values()].sort((a, b) => (a.finished ? 1 : 0) - (b.finished ? 1 : 0) || b.started - a.started);
+}
+
+function fmtEta(s) {
+  if (!isFinite(s) || s < 0) return '';
+  return s < 90 ? `${Math.round(s)} s` : s < 5400 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`;
+}
+
+function transferState(t) {
+  if (t.error) return `failed: ${t.error}`;
+  if (t.finished) return `done ${new Date(t.finished).toLocaleTimeString()}`;
+  const left = t.total > t.done && t.rate > 0 ? (t.total - t.done) / t.rate : NaN;
+  return [t.rate > 0 ? `${fmtRate(t.rate)}` : 'waiting', isFinite(left) ? `${fmtEta(left)} left` : ''].filter(Boolean).join(', ');
+}
+
+let transfersGrid = null;
+function drawTransfers(host, info) {
+  const rows = allTransfers(info);
+  const pct = t => t.total ? Math.min(100, Math.round(100 * t.done / t.total)) : (t.finished ? 100 : 0);
+  if (!transfersGrid || !host.contains(transfersGrid.node)) {
+    transfersGrid = grid({
+      id: 'transfers', rows, empty: 'nothing is moving between nodes now',
+      columns: [
+        { key: 'what', label: 'what', value: t => t.what, cell: t => h('span', { title: t.note || t.what }, t.what, t.note && !t.finished ? h('div', { class: 'dim', style: 'font-size:smaller' }, t.note) : null) },
+        { key: 'way', label: 'from → to', value: t => `${nodeLabel(t.from)} → ${nodeLabel(t.to)}` },
+        { key: 'progress', label: 'done', type: 'number', value: pct, cell: t => h('span', { class: 'row', style: 'gap:6px' },
+          h('progress', { max: 100, value: pct(t), style: 'width:9em' }), `${pct(t)} %`) },
+        { key: 'bytes', label: 'how much', type: 'number', value: t => t.total || t.done, cell: t => `${fmtBytes(t.done)} of ${t.total ? fmtBytes(t.total) : '?'}${t.moved !== t.done ? ` (${fmtBytes(t.moved)} moved)` : ''}` },
+        { key: 'state', label: 'state', value: transferState, cell: t => h('span', { class: t.error ? 'bad' : t.finished ? 'ok' : null }, transferState(t)) },
+      ],
+    });
+    host.replaceChildren(transfersGrid.node);
+  } else transfersGrid.refresh(rows);
+}
+
+// the map: a link that carries a transfer now is drawn in the warning colour, with what it moves
+function markMapTransfers(info) {
+  const g = nodeMapCy;
+  if (!g) return;
+  const by = {};
+  for (const t of allTransfers(info)) {
+    if (t.finished || !t.from || !t.to || t.from === t.to) continue;
+    const id = [t.from, t.to].sort().join('~');
+    (by[id] = by[id] || []).push(`⇄ ${t.total ? Math.round(100 * t.done / t.total) + ' % ' : ''}${fmtRate(t.rate)}`);
+  }
+  g.edges().forEach(e => {
+    if (e.data('kind') === 'uplink') return;
+    const base = e.data('base') !== undefined ? e.data('base') : e.data('label');
+    e.data('base', base);
+    const m = by[e.id()];
+    e.data('moving', m ? 1 : 0);
+    e.data('label', m ? [base, ...m].filter(Boolean).join('\n') : base);
+  });
 }
 
 // ---- what a node exposes (D-U35) ----------------------------------------------------
@@ -2751,16 +3176,224 @@ function fmtMbit(x) {
 }
 
 let nodeMapCy = null;
-async function nodeMap(box, info, ov) {
+
+// ---- the painter (Round 26, D-R2): menus on the map ----------------------------------------
+
+// a menu at x, y (the window's): items { label, on (true/false: a tick), sub (items), act, disabled,
+// danger, title } or '-'; a sub-menu opens beside its item (hover or click)
+let ctxOpen = null;
+function closeCtx() {
+  if (!ctxOpen) return;
+  ctxOpen.remove();
+  ctxOpen = null;
+  document.removeEventListener('pointerdown', ctxAway, true);
+  document.removeEventListener('keydown', ctxKey, true);
+}
+function ctxAway(e) { if (ctxOpen && !ctxOpen.contains(e.target)) closeCtx(); }
+function ctxKey(e) { if (e.key === 'Escape') closeCtx(); }
+function ctxMenu(x, y, items) {
+  closeCtx();
+  const root = h('div', { class: 'ctxmenus' });
+  document.body.append(root);
+  ctxOpen = root;
+  const list = (items, left, top, depth) => {
+    root.querySelectorAll('.ctxmenu').forEach(o => { if (+o.dataset.depth >= depth) o.remove(); });
+    const m = h('div', { class: 'ctxmenu', role: 'menu', 'data-depth': depth });
+    for (const it of items.filter(Boolean)) {
+      if (it === '-') { m.append(h('div', { class: 'sep' })); continue; }
+      const row = h('div', { class: 'item' + (it.disabled ? ' disabled' : '') + (it.danger ? ' danger' : ''), role: 'menuitem', 'data-label': it.label },
+        h('span', { class: 'tick' }, it.on ? '✓' : ''), h('span', { class: 'lbl' }, it.label), h('span', { class: 'more' }, it.sub ? '▸' : ''));
+      if (it.title) row.title = it.title;
+      const openSub = () => {
+        m.querySelectorAll('.item.open').forEach(o => o.classList.remove('open'));
+        row.classList.add('open');
+        const r = row.getBoundingClientRect();
+        list(it.sub, r.right - 2, r.top - 3, depth + 1);
+      };
+      row.addEventListener('pointerenter', () => {
+        if (it.sub && !it.disabled) { openSub(); return; }
+        m.querySelectorAll('.item.open').forEach(o => o.classList.remove('open'));
+        root.querySelectorAll('.ctxmenu').forEach(o => { if (+o.dataset.depth > depth) o.remove(); });
+      });
+      row.addEventListener('click', e => {
+        e.stopPropagation();
+        if (it.disabled) return;
+        if (it.sub) { openSub(); return; }
+        closeCtx();
+        if (it.act) it.act();
+      });
+      m.append(row);
+    }
+    root.append(m);
+    const r = m.getBoundingClientRect();
+    m.style.left = `${Math.max(4, Math.min(left, innerWidth - r.width - 4))}px`;
+    m.style.top = `${Math.max(4, Math.min(top, innerHeight - r.height - 4))}px`;
+  };
+  list(items, x, y, 0);
+  setTimeout(() => {
+    document.addEventListener('pointerdown', ctxAway, true);
+    document.addEventListener('keydown', ctxKey, true);
+  });
+}
+
+const sameLink = (r, a, b) => (r.a === a && r.b === b) || (r.a === b && r.b === a);
+function linkUse(a, b) {
+  return ((admin.draft.link_rules || []).find(r => sameLink(r, a, b)) || {}).use || 'normal';
+}
+// node control keeps no empty lists or false flags: the draft without them compares equal (dirty())
+function tidyNode(n) {
+  if (n.uplinks && !n.uplinks.length) delete n.uplinks;
+  if (n.bulk_uplinks && !n.bulk_uplinks.length) delete n.bulk_uplinks;
+  if (!n.no_default_route) delete n.no_default_route;
+}
+
+// what a node does, from its menu: modules, the default authority of domains, its routes, roles and rules
+function nodeMenu(id, info, redraw) {
+  const d = admin.draft, n = d.nodes[id];
+  n.rules = n.rules || {};
+  const change = f => () => { f(); tidyNode(n); markDirty(); redraw(); };
+  const roles = () => new Set(n.roles || []);
+  const secrets = () => {
+    const on = hasModule(new Set(n.roles), n.rules, MODULES.find(m => m.tag === 'idp'));
+    d.default_secrets = on ? [...new Set([...(d.default_secrets || []), id])].sort() : (d.default_secrets || []).filter(x => x !== id);
+  };
+  const mods = MODULES.map(m => ({ label: m.label, on: hasModule(roles(), n.rules, m), act: change(() => {
+    const r = roles();
+    setModule(r, n.rules, m, !hasModule(r, n.rules, m));
+    n.roles = ROLES.filter(x => r.has(x));
+    secrets();
+  }) }));
+  const roleItems = ROLES.filter(r => r !== 'voter').map(r => ({ label: r, on: (n.roles || []).includes(r), act: change(() => {
+    const s = roles();
+    if (s.has(r)) s.delete(r); else s.add(r);
+    n.roles = ROLES.filter(x => s.has(x));
+    secrets();
+  }) }));
+  const ruleItems = RULE_DOMAINS.map(dom => ({ label: `${dom}: ${n.rules[dom] || 'may'}`, sub: ['always', 'may', 'never'].map(v => ({ label: v, on: (n.rules[dom] || 'may') === v,
+    act: change(() => { if (v === 'may') delete n.rules[dom]; else n.rules[dom] = v; }) })) }));
+  const authItems = DOMAINS.map(dom => ({ label: dom, on: d.defaults[dom] === id, title: d.defaults[dom] && d.defaults[dom] !== id ? `now ${nodeLabel(d.defaults[dom])}` : null,
+    act: change(() => { if (d.defaults[dom] === id) delete d.defaults[dom]; else d.defaults[dom] = id; }) }));
+  const ups = n.uplinks || [];
+  const upItems = nodeNames().filter(x => x !== id).map(x => {
+    const i = ups.indexOf(x);
+    return { label: `${nodeLabel(x)}${i === 0 ? ' (first)' : i > 0 ? ` (failover ${i})` : ''}`, on: i >= 0, sub: [
+      { label: 'first: carries its traffic', on: i === 0, act: change(() => { n.uplinks = [x, ...ups.filter(y => y !== x)]; }) },
+      { label: 'failover: when those before it are down', on: i > 0, act: change(() => { n.uplinks = [...ups.filter(y => y !== x), x]; }) },
+      i > 0 ? { label: 'one up', act: change(() => { const u = ups.slice(); [u[i - 1], u[i]] = [u[i], u[i - 1]]; n.uplinks = u; }) } : null,
+      i >= 0 ? { label: 'not an uplink', act: change(() => { n.uplinks = ups.filter(y => y !== x); }) } : null,
+    ] };
+  });
+  // bulk traffic (piece stores, backups, copies, big files; Round 26's end): its own uplinks, else as the rest
+  const bups = n.bulk_uplinks || [];
+  const bulkItems = [
+    { label: 'as the rest (its uplinks)', on: !bups.length, act: change(() => { delete n.bulk_uplinks; }) },
+    '-',
+    ...nodeNames().filter(x => x !== id).map(x => {
+      const i = bups.indexOf(x);
+      return { label: `${nodeLabel(x)}${i === 0 ? ' (first)' : i > 0 ? ` (failover ${i})` : ''}`, on: i >= 0, sub: [
+        { label: 'first: carries its bulk traffic', on: i === 0, act: change(() => { n.bulk_uplinks = [x, ...bups.filter(y => y !== x)]; }) },
+        { label: 'failover: when those before it are down', on: i > 0, act: change(() => { n.bulk_uplinks = [...bups.filter(y => y !== x), x]; }) },
+        i >= 0 ? { label: 'not a bulk uplink', act: change(() => { n.bulk_uplinks = bups.filter(y => y !== x); }) } : null,
+      ] };
+    }),
+  ];
+  return [
+    { label: nodeLabel(id), disabled: true },
+    '-',
+    { label: 'modules', sub: mods },
+    { label: 'default authority for', sub: authItems },
+    { label: 'uplinks: what it reaches the others through', sub: upItems },
+    { label: `bulk traffic through: ${bups.length ? bups.map(nodeLabel).join(', ') : 'as the rest'}`, sub: bulkItems,
+      title: 'Bulk traffic: storage group pieces, backups, copies of sites and of files at the edges, big downloads and uploads. Its own uplinks, e.g. over a line that is not metered.' },
+    { label: 'no default route: only through its uplinks', on: !!n.no_default_route, title: 'A branch office: it dials nobody but its uplinks; the others reach it through them.',
+      act: change(() => { n.no_default_route = !n.no_default_route; }) },
+    hasFiles(id) ? (() => {
+      // the files service on several nodes (D-R5): runs here, and where in the leader preference
+      const fl = (d.files_service || {}).nodes || [];
+      const fi = fl.indexOf(id);
+      return { label: `files service: ${fi >= 0 ? `runs here, leader preference ${fi + 1}` : 'not here (home: always)'}`, title: 'Where the files service runs besides home, and which leads first (admin → files)', sub: [
+        { label: 'runs the files service', on: fi >= 0, act: change(() => { const x = fsSet(); x.nodes = fi >= 0 ? x.nodes.filter(y => y !== id) : [...x.nodes, id]; fsTidy(); }) },
+        fi >= 0 ? { label: 'first in the leader preference', on: fi === 0, act: change(() => { const x = fsSet(); x.nodes = [id, ...x.nodes.filter(y => y !== id)]; }) } : null,
+        fi > 0 ? { label: 'one up', act: change(() => { const x = fsSet(); const u = x.nodes.slice(); [u[fi - 1], u[fi]] = [u[fi], u[fi - 1]]; x.nodes = u; }) } : null,
+      ] };
+    })() : null,
+    { label: 'storage groups', sub: [
+      ...Object.entries(d.storage_groups || {}).map(([gn, g]) => ({ label: `${gn} (${groupKind(g)})`, on: g.nodes.includes(id), act: change(() => {
+        g.nodes = g.nodes.includes(id) ? g.nodes.filter(x => x !== id) : nodeNames().filter(x => x === id || g.nodes.includes(x));
+        if (g.data === 1) g.parity = Math.max(g.nodes.length - 1, 1);
+        if (!(n.roles || []).includes('blob') && g.nodes.includes(id)) n.roles = ROLES.filter(r => r === 'blob' || (n.roles || []).includes(r));
+      }) })),
+      { label: 'a new group with it…', act: () => { storageGroupCard(null, info, redraw); } },
+    ] },
+    { label: 'advanced', sub: [{ label: 'roles', sub: roleItems }, { label: 'rules per domain', sub: ruleItems }] },
+    '-',
+    { label: 'its card…', act: () => nodeCard(id, info[id]) },
+  ];
+}
+
+// a link's use, and which end goes through the other
+function linkMenu(a, b, redraw) {
+  const d = admin.draft;
+  const cur = linkUse(a, b);
+  const rule = () => (d.link_rules || []).find(r => sameLink(r, a, b));
+  const curBulk = (rule() || {}).bulk || null;
+  // the rule kept: its use, and its use for bulk when that differs
+  const put = (use, bulk) => {
+    d.link_rules = (d.link_rules || []).filter(r => !sameLink(r, a, b));
+    if (use !== 'normal' || (bulk && bulk !== use)) d.link_rules.push(bulk && bulk !== use ? { a, b, use, bulk } : { a, b, use });
+    if (!d.link_rules.length) delete d.link_rules;
+    markDirty(); redraw();
+  };
+  const set = v => () => put(v, curBulk);
+  const setBulk = v => () => put(cur, v);
+  const isUp = (x, y) => (d.nodes[x].uplinks || []).includes(y);
+  const toggleUp = (x, y) => () => {
+    const n = d.nodes[x];
+    n.uplinks = isUp(x, y) ? n.uplinks.filter(z => z !== y) : [...(n.uplinks || []), y];
+    tidyNode(n); markDirty(); redraw();
+  };
+  return [
+    { label: `${nodeLabel(a)} ↔ ${nodeLabel(b)}`, disabled: true },
+    '-',
+    { label: 'prefer: taken before other ways', on: cur === 'prefer', act: set('prefer') },
+    { label: 'normal', on: cur === 'normal', act: set('normal') },
+    { label: 'backup: only when there is no other way', on: cur === 'backup', act: set('backup') },
+    { label: 'off: never used, not dialed', on: cur === 'off', danger: true, act: set('off') },
+    { label: `for bulk traffic: ${curBulk || 'as the rest'}`, title: 'Storage group pieces, backups, copies, big files: e.g. a metered line normal for the rest, off for bulk.', sub: [
+      { label: 'as the rest', on: !curBulk, act: setBulk(null) },
+      { label: 'prefer', on: curBulk === 'prefer', act: setBulk('prefer') },
+      { label: 'normal', on: curBulk === 'normal', act: setBulk('normal') },
+      { label: 'backup: only when there is no other way', on: curBulk === 'backup', act: setBulk('backup') },
+      { label: 'off: no bulk traffic over it', on: curBulk === 'off', danger: true, act: setBulk('off') },
+    ] },
+    '-',
+    { label: `${nodeLabel(b)} is an uplink of ${nodeLabel(a)}`, on: isUp(a, b), act: toggleUp(a, b) },
+    { label: `${nodeLabel(a)} is an uplink of ${nodeLabel(b)}`, on: isUp(b, a), act: toggleUp(b, a) },
+  ];
+}
+
+// where the nodes are on the map, kept in the browser (the painter redraws and keeps them)
+const MAP_POS = 'osada-node-map-pos';
+function mapPositions() {
+  try { return JSON.parse(localStorage.getItem(MAP_POS) || '{}'); } catch (e) { return {}; }
+}
+function keepMapPositions(g) {
+  const pos = mapPositions();
+  g.nodes().forEach(x => { pos[x.id()] = { x: Math.round(x.position('x')), y: Math.round(x.position('y')) }; });
+  try { localStorage.setItem(MAP_POS, JSON.stringify(pos)); } catch (e) { /* full */ }
+}
+
+async function nodeMap(box, info, ov, layoutAgain) {
   let cy;
   try { cy = await cytoscapeReady(); } catch (e) { box.replaceChildren(h('p', { class: 'bad' }, e.message)); return; }
   // one map at a time; none drawn into a page that is gone
   if (nodeMapCy) { try { nodeMapCy.destroy(); } catch (e) { /* gone */ } nodeMapCy = null; }
   if (!box.isConnected) return;
+  const d = admin.draft;
   const links = nodeLinks(info);
   const css = getComputedStyle(document.documentElement);
-  const c = (v, d) => (css.getPropertyValue(v) || '').trim() || d;
-  const fg = c('--fg', '#ddd'), dim = c('--fg-dim', '#888'), accent = c('--accent', '#6c6'), bad = c('--danger', '#d55'), panel = c('--panel', '#222');
+  const c = (v, dflt) => (css.getPropertyValue(v) || '').trim() || dflt;
+  const fg = c('--fg', '#ddd'), dim = c('--fg-dim', '#888'), accent = c('--accent', '#6c6'), bad = c('--danger', '#d55'), panel = c('--panel', '#222'), warn = c('--warn', '#da4');
   // a node's label in lines of at most MAP_COLS characters (its modules wrapped, never one long
   // line over the box's edges), the box sized to it (Round 19)
   const MAP_COLS = 24;
@@ -2775,12 +3408,13 @@ async function nodeMap(box, info, ov) {
     return out.map(cut);
   };
   const nodes = nodeNames().map(id => {
-    const i = info[id] || {};
+    const i = info[id] || {}, n = d.nodes[id] || { roles: [], rules: {} };
     const up = i.links && i.links.tx_peak_mbit ? `uplink ≈ ${fmtMbit(i.links.tx_peak_mbit)} Mbit/s` : '';
-    const mods = modulesOf(admin.draft.nodes[id] || { roles: [], rules: {} }).map(m => m.label);
-    const lines = [cut(`${nodeLabel(id)}${ov.voter === id ? ' (IdP /)' : ''}`), cut(i.error ? 'no answer' : i.host || ''), ...wrapList(mods, ', '), up ? cut(up) : null].filter(x => x !== null && x !== '');
+    const mods = modulesOf(n).map(m => m.label);
+    const lines = [cut(`${nodeLabel(id)}${ov.voter === id ? ' (IdP /)' : ''}`), cut(i.error ? 'no answer' : i.host || ''), ...wrapList(mods, ', '), up ? cut(up) : null,
+      n.no_default_route ? 'no default route' : null].filter(x => x !== null && x !== '');
     const cols = Math.max(...lines.map(l => l.length), 10);
-    return { data: { id, label: lines.join('\n'), mods: mods.join(', ') || 'none', down: i.error ? 1 : 0, here: id === (ov.via || ov.me) ? 1 : 0,
+    return { data: { id, label: lines.join('\n'), mods: mods.join(', ') || 'none', down: i.error ? 1 : 0, here: id === (ov.via || ov.me) ? 1 : 0, isolated: n.no_default_route ? 1 : 0,
       bw: Math.round(cols * 6.8 + 26), bh: Math.round(lines.length * 14 + 18) } };
   });
   const known = new Set(nodeNames());
@@ -2796,32 +3430,64 @@ async function nodeMap(box, info, ov) {
     const best = (m, x) => Math.max(m ? (m.best || m.mbit_in || 0) : 0, x && x['1m'] ? x['1m'] * 8 / 1e6 : 0);
     const speeds = [best(l.speed.ab, l.ab), best(l.speed.ba, l.ba)].map(x => x > 0 ? fmtMbit(x) : '?');
     const speedLabel = speeds.every(x => x === '?') ? '' : `≈ ${speeds[0]} / ${speeds[1]} Mbit/s`;
-    return { data: { id: `${l.a}~${l.b}`, source: l.a, target: l.b, w: Math.max(1.5, Math.min(12, 1.5 + Math.log10(1 + one * 8 / 1000) * 2.5)),
-      label: [rtt === null ? '' : rtt.toFixed(1) + ' ms', speedLabel, `↔ ${fmtRate(one)}`].filter(Boolean).join('\n'),
+    const use = linkUse(l.a, l.b);
+    return { data: { id: `${l.a}~${l.b}`, source: l.a, target: l.b, use, w: Math.max(1.5, Math.min(12, 1.5 + Math.log10(1 + one * 8 / 1000) * 2.5)),
+      label: [rtt === null ? '' : rtt.toFixed(1) + ' ms', speedLabel, `↔ ${fmtRate(one)}`, use === 'normal' ? '' : use].filter(Boolean).join('\n'),
       title: [rtt === null ? null : `round trip ${rtt.toFixed(2)} ms (QUIC)`, 'speed (measured):', sp(l.a, l.b, l.speed.ab), sp(l.b, l.a, l.speed.ba),
-        'now:', line(l.a, l.b, l.ab), line(l.b, l.a, l.ba)].filter(Boolean).join('\n') } };
+        'now:', line(l.a, l.b, l.ab), line(l.b, l.a, l.ba), use === 'normal' ? null : `node control: ${use}`].filter(Boolean).join('\n') } };
   });
+  // links node control has a rule for that are not up: drawn faint, so they can be changed too
+  const have = new Set(edges.map(e => e.data.id));
+  for (const r of d.link_rules || []) {
+    const [a, b] = [r.a, r.b].sort();
+    if (!known.has(a) || !known.has(b) || have.has(`${a}~${b}`)) continue;
+    have.add(`${a}~${b}`);
+    edges.push({ data: { id: `${a}~${b}`, source: a, target: b, use: r.use, planned: 1, w: 1.5, label: `${r.use} (not up)`, title: `node control: ${r.use}; no direct link now` } });
+  }
+  // uplinks: an arrow from a node to each node it goes through (the first solid, failovers dashed)
+  for (const id of nodeNames()) {
+    (d.nodes[id].uplinks || []).forEach((u, i) => {
+      if (!known.has(u)) return;
+      edges.push({ data: { id: `up:${id}>${u}`, source: id, target: u, kind: 'uplink', rank: i, w: 2, label: i === 0 ? 'uplink' : `failover ${i}`,
+        title: `${nodeLabel(id)} reaches the others through ${nodeLabel(u)}${i ? ` when the ${i === 1 ? 'first is' : i + ' before are'} down` : ' first'}` } });
+    });
+  }
   const area = h('div', { class: 'node-map-area' });
-  const tip = h('pre', { class: 'node-map-tip dim' }, 'Click a link for what it carries each way.');
+  area.addEventListener('contextmenu', e => e.preventDefault());
+  const tip = h('pre', { class: 'node-map-tip dim' }, 'Click a link for what it carries each way; right-click a node or a link to change what it does (save node control after).');
   box.replaceChildren(area, tip);
+  const pos = mapPositions();
+  const placed = !layoutAgain && nodes.every(x => pos[x.data.id]);
   const g = nodeMapCy = cy({
     container: area,
     elements: [...nodes, ...edges],
     // room for the boxes and the links' labels between them
-    layout: nodes.length > 2 ? { name: 'circle', padding: 30, avoidOverlap: true, nodeDimensionsIncludeLabels: true, spacingFactor: 1.35 }
+    layout: placed ? { name: 'preset', positions: x => pos[x.id()], fit: true, padding: 30 }
+      : layoutAgain === 'layers' ? { name: 'breadthfirst', directed: true, padding: 30, spacingFactor: 1.4, avoidOverlap: true, nodeDimensionsIncludeLabels: true,
+        roots: nodeNames().filter(id => !(d.nodes[id].uplinks || []).length) }
+      : nodes.length > 2 ? { name: 'circle', padding: 30, avoidOverlap: true, nodeDimensionsIncludeLabels: true, spacingFactor: 1.35 }
       : { name: 'grid', padding: 30, avoidOverlap: true, avoidOverlapPadding: 120, nodeDimensionsIncludeLabels: true },
     // Round 24: a mouse wheel's notch zooms noticeably (0.3 was slow with many nodes)
     wheelSensitivity: 1.5,
     style: [
       { selector: 'node', style: { shape: 'round-rectangle', width: 'data(bw)', height: 'data(bh)', 'background-color': panel, 'border-width': 2, 'border-color': accent,
         label: 'data(label)', 'text-wrap': 'wrap', 'text-max-width': 240, 'text-valign': 'center', 'text-halign': 'center', color: fg, 'font-size': 11, 'font-family': 'monospace' } },
+      { selector: 'node[isolated = 1]', style: { 'border-style': 'dashed' } },
       { selector: 'node[down = 1]', style: { 'border-color': bad, color: bad } },
       { selector: 'node[here = 1]', style: { 'border-width': 4 } },
       { selector: 'edge', style: { width: 'data(w)', 'line-color': dim, 'curve-style': 'bezier', label: 'data(label)', 'text-wrap': 'wrap', 'font-size': 10,
         color: fg, 'text-background-color': panel, 'text-background-opacity': 0.85, 'text-background-padding': 2, 'font-family': 'monospace' } },
+      { selector: 'edge[use = "prefer"]', style: { 'line-color': accent } },
+      { selector: 'edge[use = "backup"]', style: { 'line-style': 'dashed' } },
+      { selector: 'edge[use = "off"]', style: { 'line-style': 'dotted', 'line-color': bad } },
+      { selector: 'edge[planned = 1]', style: { opacity: 0.6 } },
+      { selector: 'edge[moving = 1]', style: { 'line-color': warn, width: 6 } },
+      { selector: 'edge[kind = "uplink"]', style: { 'line-color': accent, 'target-arrow-color': accent, 'target-arrow-shape': 'triangle', 'arrow-scale': 1.2, 'font-size': 9, 'control-point-step-size': 60 } },
+      { selector: 'edge[kind = "uplink"][rank > 0]', style: { 'line-style': 'dashed', 'line-color': warn, 'target-arrow-color': warn } },
       { selector: 'edge:selected', style: { 'line-color': accent } },
     ],
   });
+  window.__nodeMap = g;
   g.on('tap', 'edge', e => { tip.textContent = e.target.data('title'); });
   // the link clicked (selected): its numbers readable at any zoom (Round 24)
   const readable = () => {
@@ -2830,8 +3496,34 @@ async function nodeMap(box, info, ov) {
   };
   g.on('select unselect', 'edge', readable);
   g.on('zoom', () => { if (g.edges(':selected').length) readable(); });
-  g.on('tap', 'node', e => { const i = info[e.target.id()] || {}; tip.textContent = `${nodeLabel(e.target.id())}: ${i.error ? 'no answer: ' + i.error : `${i.host || ''}, osada ${i.version || '?'}, load ${i.load && i.load.length ? i.load[0].toFixed(2) : '?'} / ${i.cpus || '?'} CPUs`}\nmodules: ${e.target.data('mods')}`; });
-  if (!edges.length) tip.textContent = 'No link has been counted yet: the nodes sample their links every 10 s.';
+  // a node: what it is, and the paths it takes to the others (Round 26)
+  g.on('tap', 'node', e => {
+    const id = e.target.id(), i = info[id] || {};
+    const r = i.routes || {};
+    const paths = (r.paths || []).filter(p => p.hops.length > 1).map(p => `  → ${nodeLabel(p.to)} through ${p.hops.slice(0, -1).map(nodeLabel).join(', ')}${r.routed && r.routed[p.to] != null ? ` (${r.routed[p.to].toFixed(1)} ms)` : ''}`);
+    tip.textContent = `${nodeLabel(id)}: ${i.error ? 'no answer: ' + i.error : `${i.host || ''}, osada ${i.version || '?'}, load ${i.load && i.load.length ? i.load[0].toFixed(2) : '?'} / ${i.cpus || '?'} CPUs`}\nmodules: ${e.target.data('mods')}`
+      + (paths.length ? `\nthrough other nodes:\n${paths.join('\n')}` : '') + (r.forwarded ? `\npassed on for others: ${r.forwarded} packets` : '');
+  });
+  const redraw = again => { keepMapPositions(g); nodeMap(box, info, ov, again); };
+  const at = e => { const o = e.originalEvent || {}; return [o.clientX || 0, o.clientY || 0]; };
+  const onNode = e => ctxMenu(...at(e), nodeMenu(e.target.id(), info, redraw));
+  const onEdge = e => ctxMenu(...at(e), linkMenu(e.target.data('source'), e.target.data('target'), redraw));
+  g.on('cxttap', 'node', onNode);
+  g.on('taphold', 'node', onNode);
+  g.on('cxttap', 'edge', onEdge);
+  g.on('taphold', 'edge', onEdge);
+  g.on('cxttap', e => {
+    if (e.target !== g) return;
+    ctxMenu(...at(e), [
+      { label: 'arrange in a circle', act: () => { localStorage.removeItem(MAP_POS); redraw('circle'); localStorage.removeItem(MAP_POS); } },
+      { label: 'arrange by uplinks (the public ones on top)', act: () => { localStorage.removeItem(MAP_POS); redraw('layers'); } },
+      { label: 'fit to the window', act: () => g.fit(undefined, 30) },
+    ]);
+  });
+  g.on('dragfree', 'node', () => keepMapPositions(g));
+  markMapTransfers(info);
+  if (layoutAgain) g.one('layoutstop', () => keepMapPositions(g));
+  if (!edges.length) tip.textContent = 'No link has been counted yet: the nodes sample their links every 10 s. Right-click a node to change what it does.';
 }
 
 // a certificate of node control (D-U26): its host names, the node that runs ACME for it, the copies
@@ -3310,6 +4002,9 @@ function usersTab() {
       { key: 'access_to', label: 'access to', cell: u => u.access_to.map(a => a.via === 'directly' ? a.module : `${a.module} (${a.via})`).join(', ') },
       { key: 'outside', label: 'from outside', cell: u => u.outside ? h('span', {}, u.outside) : h('span', { class: 'warn' }, 'anywhere') },
       { key: 'roles', label: 'roles (direct)', cell: u => u.roles.join(', ') },
+      { key: 'factors', label: 'factors', cell: u => u.factors === null || u.factors === undefined ? h('span', { class: 'dim', title: 'this node does not keep the secrets of the user\'s OU' }, 'not kept here')
+        : !u.factors.length ? h('span', { class: 'bad' }, 'none') : factorsText(u.factors) },
+      { key: 'unchanged', label: 'unchanged for', type: 'date', cell: u => factorAges(u.factors) },
       USER_COLS[3], { key: 'id', label: 'id', hidden: true }],
     fetch: remote('users'),
     sort: 'name',
@@ -3363,6 +4058,22 @@ function usersTab() {
     h('div', { class: 'cols' },
       win('add a user', uform, umsg, h('p', { class: 'dim' }, '"user_created" goes to the admin log and "password_changed" to the auth log, both with your session.')),
       win('add a group', gform, gmsg, h('p', { class: 'dim' }, 'A group stands for a function ("EMEA helpdesk"): grant it roles, and everyone in it has them.'))));
+}
+
+/// A user's factors in short: password, TOTP, FIDO2 ×2.
+function factorsText(f) {
+  const keys = f.filter(x => x.name.startsWith('FIDO2')).length;
+  return [...f.filter(x => !x.name.startsWith('FIDO2')).map(x => x.name), ...(keys ? [`FIDO2${keys > 1 ? ' ×' + keys : ''}`] : [])].join(', ');
+}
+
+/// How long each factor is unchanged: "password 4 months · TOTP 2 weeks" (the oldest first).
+function factorAges(f) {
+  if (!f || !f.length) return '';
+  const known = f.filter(x => x.set).sort((a, b) => a.set - b.set);
+  const text = known.map(x => `${x.name.replace(/^FIDO2 key ?/, 'key ')} ${age(x.set)}`).join(' · ');
+  const old = known.length && Date.now() - known[0].set > 365 * 86400e3;
+  return h('span', { class: old ? 'warn' : null, title: known.map(x => `${x.name}: set ${new Date(x.set).toLocaleString()}`).join('\n') + (known.length < f.length ? '\n(some set before this was kept)' : '') },
+    text || h('span', { class: 'dim' }, 'set before this was kept'));
 }
 
 /// A mass update of users: the picked ones, or every one the table's filter
@@ -3508,7 +4219,7 @@ function userCard(id) {
       id: 'card-sessions',
       columns: [
         { key: 'node', label: 'node', cell: r => nodeLabel(r.node) },
-        { key: 'sid', label: 'session', cell: s => h('a', { href: `/admin/logs?kind=auth&session=${s.sid}`, 'data-go': true }, short(s.sid)) },
+        { key: 'sid', label: 'session', cell: s => h('a', { href: admin.ov.logs_root ? `/admin/chain/${s.sid}` : `/admin/query?kind=auth&session=${s.sid}`, 'data-go': true, title: 'its chain: everything it did' }, short(s.sid)) },
         { key: 'started', label: 'started', type: 'date' }, { key: 'expires', label: 'ends', type: 'date' }, { key: 'addr', label: 'from' },
         { key: 'act', label: '', value: () => '', cell: s => s.node === admin.ov.me && mine.has('account-lock') ? h('button', { type: 'button', class: 'danger', onclick: async () => {
           try { await api('POST', '/api/admin/users/end-session', { user: u.id, sid: s.sid }); status('session ended', 'ok'); await reloadAdmin(300); }
@@ -3611,7 +4322,45 @@ function groupCard(id) {
 
 function logsTab() {
   const ov = admin.ov;
-  return h('div', {}, ov.logs_root ? logQuery() : null, ov.logs_root ? rulesWindows() : null, ov.cluster_admin ? logSettings() : null, ov.logs_read ? logView() : null);
+  return h('div', {},
+    ov.logs_read ? h('div', { class: 'row golink' }, h('a', { href: '/admin/query', 'data-go': true, class: 'button primary', id: 'go-query' }, 'go to query'),
+      h('span', { class: 'dim' }, 'queries over the logs, every node\'s own logs, the chain of a sign-in (everything it did, and from where)')) : null,
+    ov.cluster_admin ? logSettings() : null,
+    ov.logs_root ? datasetsBox() : null,
+    ov.logs_root ? rulesWindows() : null);
+}
+
+/// The query tab (Round 27): the only place queries run.
+function queryTab() {
+  const ov = admin.ov;
+  return h('div', {}, ov.logs_root ? logQuery() : null, ov.logs_read ? logView() : null,
+    !ov.logs_root && !ov.logs_read ? h('p', { class: 'dim' }, 'Reading the logs takes logs-read.') : null);
+}
+
+/// Opens the query tab with `q` over `range`, run at once.
+function goQuery(q, range) {
+  qlSaved({ q, range: range || '30d' });
+  go('/admin/query?run=1');
+}
+
+/// What the logs are made of: each dataset, how much it holds, its fields.
+function datasetsBox() {
+  const box = h('div', {}, h('p', { class: 'dim' }, 'loading…'));
+  api('GET', '/api/admin/logs/info').then(info => {
+    const sizes = info.sizes || {};
+    const rows = Object.entries(info.datasets).map(([n, cs]) => ({ name: n, rows: (sizes[n] || {}).rows || 0, oldest: (sizes[n] || {}).oldest || null, newest: (sizes[n] || {}).newest || null,
+      fields: cs.filter(c => !c.name.startsWith('_')).map(c => `${c.name} (${c.type})`).join(', ') }));
+    box.replaceChildren(
+      h('p', {}, `Kept at ${info.authority || '—'} (the directory's authority). Each line has _time, _node (where it happened), _ingested (when it came) and _raw (all of it).`),
+      grid({ id: 'datasets', rows, sort: 'name', empty: 'no datasets',
+        onRow: r => goQuery(r.name === 'users' ? 'dataset = users | sort name' : `dataset = ${r.name} | limit 100`, '24h'),
+        columns: [{ key: 'name', label: 'dataset', cell: r => h('b', {}, r.name) }, { key: 'rows', label: 'lines', type: 'number' },
+          { key: 'oldest', label: 'oldest', type: 'date', cell: r => r.name === 'users' ? h('span', { class: 'dim' }, 'as it is now') : r.oldest ? new Date(r.oldest).toLocaleString() : '' },
+          { key: 'newest', label: 'newest', type: 'date', cell: r => r.name === 'users' ? '' : r.newest ? new Date(r.newest).toLocaleString() : '' },
+          { key: 'fields', label: 'fields', cell: r => h('span', { class: 'cut', title: r.fields }, r.fields) }] }).node,
+      h('p', { class: 'dim' }, 'Click one to look at it in query.'));
+  }).catch(e => box.replaceChildren(h('p', { class: 'bad' }, e.message)));
+  return win('datasets', box);
 }
 
 // ---- D-U32, D-U33: rules over the logs, bans ----------------------------------------------
@@ -3725,17 +4474,12 @@ function rulesWindows() {
       v.may_change ? h('div', { class: 'row' }, h('button', { type: 'button', onclick: async () => {
         try { await api('PUT', '/api/admin/never-ban', { list: never.value.split('\n').map(s => s.trim()).filter(Boolean) }); nmsg.className = 'msg ok'; nmsg.textContent = 'saved'; } catch (e) { nmsg.className = 'msg bad'; nmsg.textContent = e.message; }
       } }, 'save'), nmsg) : null);
-    // the latest alerts
-    try {
-      const r = await api('POST', '/api/admin/logs/ql', { q: 'dataset = alerts | fields _time, rule, severity, key, note, detail | limit 50', from: now - 30 * 86400e3, to: now + 1000, limit: 50 });
-      const rows = r.rows.map(x => Object.fromEntries(r.columns.map((c, i) => [c, x[i]])));
-      alertsBox.replaceChildren(grid({ id: 'alerts', rows, sort: '_time', dir: 'desc', empty: 'no alerts in 30 days',
-        columns: [{ key: '_time', label: 'when', cell: a => new Date(a._time).toLocaleString() }, { key: 'rule', label: 'rule' }, { key: 'severity', label: 'severity' },
-          { key: 'key', label: 'key' }, { key: 'note', label: 'note', value: a => a.note || '' }, { key: 'detail', label: 'what', cell: a => h('span', { class: 'cut', title: a.detail }, a.detail) }] }).node);
-    } catch (e) { alertsBox.replaceChildren(h('p', { class: 'bad' }, e.message)); }
+    // the alerts are a dataset: looked at in query (Round 27: queries run there only)
+    alertsBox.replaceChildren(h('div', { class: 'row' }, h('button', { type: 'button', onclick: () => goQuery('dataset = alerts | fields _time, rule, severity, key, note, detail | sort _time desc', '30d') }, 'the alerts of 30 days in query'),
+      h('span', { class: 'dim' }, `${Object.values(st).reduce((n, x) => n + (x.fired || 0), 0)} alerts fired since the rules began`)));
   };
   load();
-  return h('div', {}, win('rules over the logs (alerts, fail2ban)', rulesBox), win('bans', bansBox), win('alerts (30 days)', alertsBox));
+  return h('div', {}, win('rules over the logs (alerts, fail2ban)', rulesBox), win('bans', bansBox), win('alerts', alertsBox));
 }
 
 // ---- D-U31: the cluster's logs, queried with sift's pipes -----------------------------
@@ -3751,6 +4495,403 @@ const QL_EXAMPLES = [
   ['file changes', 'dataset = files | filter op != "read" | fields _time, user, op, path, to, how'],
   ['administrative changes', 'dataset = admin | fields _time, actor_name, event, addr'],
 ];
+
+// ---- Round 27: what the query box offers while typing ------------------------------------
+// A list under the caret of what may come next: stages after "|", datasets after "dataset =",
+// fields, operators after a field, values after an operator (what the logs hold), aggregations,
+// asc/desc. Nothing is chosen until the user chooses: arrow down to the first, enter (or tab) to
+// take it, a click; enter with nothing chosen does what it always does.
+
+const QL_STAGES = ['filter', 'search', 'fields', 'alter', 'stats', 'timechart', 'top', 'dedup', 'sort', 'limit'];
+const QL_OPS = [['=', 'equals'], ['!=', 'differs'], ['contains', 'has the text'], ['not contains', 'lacks the text'], ['startswith', 'begins with'], ['endswith', 'ends with'],
+  ['>', ''], ['>=', ''], ['<', ''], ['<=', ''], ['~=', 'matches a regex'], ['!~=', 'does not match'], ['in', 'one of (…)'], ['not in', 'none of (…)'],
+  ['insubnet', 'in a subnet, "10.0.0.0/8"'], ['not insubnet', 'outside a subnet']];
+const QL_AGGS = ['count()', 'dc(', 'sum(', 'avg(', 'min(', 'max(', 'median(', 'p90(', 'p95(', 'p99(', 'percentile(', 'values(', 'first(', 'last(', 'earliest()', 'latest()', 'stdev(', 'range('];
+const QL_WORDS = ['and', 'or', 'not'];
+
+// the text before the caret read as sift's pipes: the stages, the words of the last one
+function qlTokens(s) {
+  const out = [];
+  const re = /\s+|"(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?|!~=|~=|!=|<=|>=|==|[=<>~(),|*+\-/]|[A-Za-z_][A-Za-z0-9_.]*|\d+(?:\.\d+)?[smhdw]?|./g;
+  let m;
+  while ((m = re.exec(s))) if (!/^\s+$/.test(m[0])) out.push({ t: m[0], at: m.index, end: m.index + m[0].length });
+  return out;
+}
+
+function qlContext(text, info) {
+  const toks = qlTokens(text);
+  // the word being typed: the last token when it touches the caret and is a word or an open string
+  let partial = '', from = text.length;
+  const last = toks[toks.length - 1];
+  if (last && last.end === text.length && /^[A-Za-z_"'][\w.]*/.test(last.t) && !/^["'].*["']$/.test(last.t.length > 1 ? last.t : '')) {
+    partial = last.t; from = last.at; toks.pop();
+  }
+  // the stages: split at | outside strings (the tokens did that)
+  const stages = [[]];
+  for (const t of toks) { if (t.t === '|') stages.push([]); else stages[stages.length - 1].push(t); }
+  const cur = stages[stages.length - 1];
+  const first = stages[0];
+  const all = Object.keys(info.datasets || {});
+  let ds = [];
+  if (first.length && first[0].t.toLowerCase() === 'dataset') ds = first.slice(1).map(t => t.t).filter(t => all.includes(t));
+  const dsList = ds.length ? ds : all.filter(d => d !== 'users');
+  const fields = [...new Set(dsList.flatMap(d => (info.datasets[d] || []).map(c => c.name)))];
+  const word = s => (s || '').toLowerCase();
+  const ctx = { partial, from, fields, ds: dsList };
+  if (!cur.length) {
+    ctx.kind = 'stage';
+    ctx.items = (stages.length === 1 ? ['dataset', ...QL_STAGES] : QL_STAGES).map(v => ({ v, hint: v === 'dataset' ? 'where to look' : '' }));
+    return ctx;
+  }
+  const head = word(cur[0].t);
+  const rest = cur.slice(1).map(t => t.t);
+  const lastT = rest[rest.length - 1];
+  if (head === 'dataset') {
+    if (!rest.length) { ctx.kind = 'op'; ctx.items = [{ v: '=', hint: 'one dataset' }, { v: 'in', hint: 'several: in (a, b)' }]; return ctx; }
+    if (['=', 'in', '(', ','].includes(lastT)) { ctx.kind = 'dataset'; ctx.items = ['*', ...all].map(v => ({ v, hint: v === '*' ? 'every dataset' : (info.sizes && info.sizes[v] ? `${info.sizes[v].rows} lines` : '') })); return ctx; }
+    ctx.kind = 'next'; ctx.items = [{ v: '|', hint: 'then…' }]; return ctx;
+  }
+  if (head === 'filter' || head === 'where') {
+    // field op value (and|or|not …)
+    let state = 'field', field = null;
+    for (const t of rest) {
+      const w = word(t);
+      if (state === 'field') { if (w === 'not' || t === '(') continue; field = t; state = 'op'; }
+      else if (state === 'op') { if (w === 'not') continue; state = 'value'; ctx.op = w; if (w === 'in' || w === 'insubnet') state = w === 'in' ? 'list' : 'value'; }
+      else if (state === 'list') { if (t === ')') state = 'after'; }
+      else if (state === 'value') state = 'after';
+      else if (state === 'after') { if (w === 'and' || w === 'or') state = 'field'; else if (t === ')') state = 'after'; }
+    }
+    ctx.field = field;
+    if (state === 'field') { ctx.kind = 'field'; ctx.items = [...fields.map(v => ({ v, hint: qlType(info, ctx.ds, v) })), { v: 'not', hint: '' }]; return ctx; }
+    if (state === 'op') { ctx.kind = 'op'; ctx.items = QL_OPS.map(([v, hint]) => ({ v, hint })); return ctx; }
+    if (state === 'value' || state === 'list') { ctx.kind = 'value'; ctx.items = []; return ctx; }
+    ctx.kind = 'next'; ctx.items = [{ v: 'and', hint: '' }, { v: 'or', hint: '' }, { v: '|', hint: 'then…' }]; return ctx;
+  }
+  if (['fields', 'dedup', 'top', 'sort'].includes(head)) {
+    if (head === 'sort' && rest.length && ![','].includes(lastT) && !['asc', 'desc'].includes(word(lastT))) {
+      ctx.kind = 'op'; ctx.items = [{ v: 'desc', hint: 'largest first' }, { v: 'asc', hint: 'smallest first' }, { v: ',', hint: 'and then by' }, { v: '|', hint: '' }]; return ctx;
+    }
+    ctx.kind = 'field'; ctx.items = fields.map(v => ({ v, hint: qlType(info, ctx.ds, v) }));
+    if (head === 'top' && rest.length && !/^\d+$/.test(lastT) && lastT !== 'by' && lastT !== ',') { ctx.kind = 'op'; ctx.items = [{ v: 'by', hint: 'for each' }, { v: '|', hint: '' }]; }
+    return ctx;
+  }
+  if (head === 'stats' || head === 'timechart') {
+    const by = rest.map(word).lastIndexOf('by');
+    if (by >= 0) { ctx.kind = 'field'; ctx.items = fields.map(v => ({ v, hint: qlType(info, ctx.ds, v) })); return ctx; }
+    if (!rest.length || lastT === ',' || (head === 'timechart' && /^span/.test(lastT))) { ctx.kind = 'agg'; ctx.items = QL_AGGS.map(v => ({ v, hint: '' })); return ctx; }
+    if (lastT === '(') { ctx.kind = 'field'; ctx.items = fields.map(v => ({ v, hint: qlType(info, ctx.ds, v) })); return ctx; }
+    if (word(lastT) === 'as') { ctx.kind = 'none'; ctx.items = []; return ctx; }
+    ctx.kind = 'op'; ctx.items = [{ v: 'as', hint: 'name it' }, { v: ',', hint: 'another' }, { v: 'by', hint: 'for each' }, { v: '|', hint: '' }]; return ctx;
+  }
+  if (head === 'alter') { ctx.kind = rest.length && rest.includes('=') ? 'field' : 'none'; ctx.items = ctx.kind === 'field' ? fields.map(v => ({ v, hint: '' })) : []; return ctx; }
+  if (!QL_STAGES.includes(head) && head !== 'dataset' && cur.length === 1 && partial === '') {
+    ctx.kind = 'none'; ctx.items = []; return ctx;
+  }
+  ctx.kind = 'none'; ctx.items = [];
+  return ctx;
+}
+
+function qlType(info, ds, field) {
+  for (const d of ds) { const c = (info.datasets[d] || []).find(x => x.name === field); if (c) return c.type; }
+  return '';
+}
+
+// the list under the caret of a textarea (a mirror finds where the caret is)
+function qlCaret(ta) {
+  const m = h('div', {});
+  const cs = getComputedStyle(ta);
+  for (const p of ['fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'letterSpacing', 'paddingTop', 'paddingLeft', 'paddingRight', 'borderTopWidth', 'borderLeftWidth', 'boxSizing', 'width', 'whiteSpace', 'wordWrap', 'tabSize'])
+    m.style[p] = cs[p];
+  Object.assign(m.style, { position: 'absolute', visibility: 'hidden', whiteSpace: 'pre-wrap', wordWrap: 'break-word', top: '0', left: '0', overflow: 'hidden' });
+  m.textContent = ta.value.slice(0, ta.selectionStart);
+  const mark = h('span', {}, '​');
+  m.append(mark);
+  document.body.append(m);
+  const x = mark.offsetLeft, y = mark.offsetTop + mark.offsetHeight;
+  m.remove();
+  return { x: x - ta.scrollLeft, y: y - ta.scrollTop };
+}
+
+/// The suggestions of a query box. `info`: the datasets (logs/info); `range()`: [from, to].
+function qlSuggest(ta, getInfo, range) {
+  const wrap = h('div', { class: 'ql-wrap' });
+  ta.replaceWith(wrap);
+  wrap.append(ta);
+  const dd = h('div', { class: 'ql-dd', hidden: true, role: 'listbox' });
+  wrap.append(dd);
+  let items = [], sel = -1, ctx = null, timer = 0, seq = 0;
+  const cache = new Map();
+  const close = () => { dd.hidden = true; items = []; sel = -1; };
+  const draw = () => {
+    if (!items.length) { close(); return; }
+    dd.replaceChildren(...items.map((it, i) => h('div', { class: 'opt' + (i === sel ? ' sel' : ''), role: 'option', 'aria-selected': i === sel ? 'true' : 'false',
+      onmousedown: e => { e.preventDefault(); take(i); } }, h('span', { class: 'v' }, it.label || it.v), it.hint ? h('span', { class: 'dim' }, ' ' + it.hint) : null)));
+    dd.hidden = false;
+    const c = qlCaret(ta);
+    dd.style.left = `${Math.max(0, Math.min(c.x, ta.clientWidth - 220))}px`;
+    dd.style.top = `${ta.offsetTop + c.y + 2}px`;
+    const o = dd.children[sel];
+    if (o) o.scrollIntoView({ block: 'nearest' });
+  };
+  const take = i => {
+    const it = items[i];
+    if (!it || !ctx) return;
+    const pos = ta.selectionStart;
+    const before = ta.value.slice(0, ctx.from), after = ta.value.slice(pos);
+    let v = it.insert !== undefined ? it.insert : it.v;
+    const pad = /[(]$/.test(v) || it.kind === 'agg-open' ? '' : ' ';
+    const lead = before && !/\s$/.test(before) && !/[(,]$/.test(before) ? ' ' : '';
+    ta.value = before + lead + v + pad + after.replace(/^\s+/, after && pad ? '' : '');
+    const at = (before + lead + v + pad).length;
+    ta.setSelectionRange(at, at);
+    ta.focus();
+    close();
+    // what may come after it
+    setTimeout(update, 0);
+  };
+  const update = async () => {
+    const info = getInfo();
+    if (!info || document.activeElement !== ta || ta.selectionStart !== ta.selectionEnd) { close(); return; }
+    ctx = qlContext(ta.value.slice(0, ta.selectionStart), info);
+    const p = ctx.partial.replace(/^["']/, '').toLowerCase();
+    let list = ctx.items || [];
+    if (ctx.kind === 'value' && ctx.field && ctx.ds.length === 1) {
+      const key = `${ctx.ds[0]}\u0000${ctx.field}\u0000${p}`;
+      const my = ++seq;
+      if (!cache.has(key)) {
+        clearTimeout(timer);
+        await new Promise(r => { timer = setTimeout(r, 180); });
+        if (my !== seq) return;
+        const [from, to] = range();
+        try { cache.set(key, (await api('POST', '/api/admin/logs/values', { dataset: ctx.ds[0], field: ctx.field, prefix: p, from: Math.floor(from), to: Math.ceil(to) })).values); }
+        catch (e) { cache.set(key, []); }
+        if (my !== seq) return;
+      }
+      const num = ['int', 'real'].includes(qlType(info, ctx.ds, ctx.field));
+      list = cache.get(key).map(x => ({ v: x.value, insert: num && /^-?\d+(\.\d+)?$/.test(x.value) ? x.value : JSON.stringify(x.value), hint: `${x.n}×`, label: x.value }));
+      if (ctx.op === 'in') list = list.map(x => ({ ...x, insert: x.insert }));
+      items = list.slice(0, 30); sel = -1; draw();
+      return;
+    }
+    if (p) list = list.filter(x => x.v.toLowerCase().startsWith(p) && x.v.toLowerCase() !== p);
+    items = list.slice(0, 40);
+    sel = -1;
+    draw();
+  };
+  ta.addEventListener('input', update);
+  ta.addEventListener('click', update);
+  ta.addEventListener('focus', update);
+  ta.addEventListener('blur', () => setTimeout(close, 120));
+  ta.addEventListener('keydown', e => {
+    if (dd.hidden || !items.length) {
+      if (e.key === ' ' && e.ctrlKey) { e.preventDefault(); update(); }
+      return;
+    }
+    if (e.key === 'ArrowDown') { e.preventDefault(); sel = Math.min(items.length - 1, sel + 1); draw(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); sel = Math.max(-1, sel - 1); draw(); }
+    else if (e.key === 'Escape') { e.preventDefault(); close(); }
+    else if ((e.key === 'Enter' || e.key === 'Tab') && sel >= 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey) { e.preventDefault(); take(sel); }
+    else if (e.key === 'Enter' && sel < 0) close();
+  });
+  ta.addEventListener('keyup', e => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) update(); });
+  return { close, update };
+}
+
+// ---- Round 27: the chain of a sign-in --------------------------------------------------------
+// One session as a graph (as sift's process chains): the sign-in, every address its cookie came
+// from (the first one, others, the cluster's own nodes), the other programs it signed in to
+// (OIDC) with the addresses their tokens were used from. A click on one: what it is (left) and
+// what it did (below, a tab per kind of line).
+
+let chainCy = null;
+const CHAIN = { data: null, sel: null, tab: 'requests' };
+
+const factorsOf = f => { try { return JSON.parse(f).join(', '); } catch (e) { return f || ''; } };
+const isPrivate = a => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|169\.254\.|::1$|f[cd][0-9a-f]{2}:|fe80:)/i.test(a || '');
+
+function chainNodeOf(a) {
+  const n = (CHAIN.data.node_addrs || []).find(x => x.addr === a);
+  return n ? n.node : null;
+}
+
+function chainModel(d) {
+  const signIn = d.auth.find(x => x.event === 'sign_in');
+  const ended = d.auth.find(x => x.event === 'sign_out' || x.event === 'session_ended');
+  const first = signIn ? signIn.addr : null;
+  const addrs = new Map();
+  for (const a of d.addrs) {
+    if (!a.addr) continue;
+    const x = addrs.get(a.addr) || { addr: a.addr, n: 0, kinds: {}, first: a.first, last: a.last, failed: 0, ua: null };
+    x.n += a.n; x.kinds[a.kind] = (x.kinds[a.kind] || 0) + a.n; x.first = Math.min(x.first, a.first); x.last = Math.max(x.last, a.last);
+    x.failed += a.failed || 0; x.ua = x.ua || a.ua;
+    addrs.set(a.addr, x);
+  }
+  const grants = new Map();
+  for (const a of d.actions.filter(x => x.app === 'oidc' && x.ref)) {
+    const g = grants.get(a.ref) || { ref: a.ref, client: a.target, signins: 0, tokens: [] };
+    g.signins++;
+    grants.set(a.ref, g);
+  }
+  for (const t of d.tokens) {
+    const g = grants.get(t.ref) || { ref: t.ref, client: t.target, signins: 0, tokens: [] };
+    g.tokens.push(t);
+    grants.set(t.ref, g);
+  }
+  return { signIn, ended, first, addrs: [...addrs.values()].sort((a, b) => a.first - b.first), grants: [...grants.values()] };
+}
+
+function chainPage(sid) {
+  const box = h('div', { class: 'chain' });
+  const left = h('div', { class: 'chain-left' }, h('p', { class: 'dim' }, 'loading…'));
+  const graph = h('div', { class: 'chain-graph', id: 'chain-graph' });
+  const lower = h('div', { class: 'chain-lower' });
+  const note = h('span', { class: 'dim' });
+  box.append(
+    h('div', { class: 'row' }, h('a', { href: '/admin/query', 'data-go': true }, '← query'), h('b', {}, 'chain of session '), h('code', {}, sid), note,
+      h('span', { class: 'spacer' }),
+      h('button', { type: 'button', onclick: () => chainCy && chainCy.fit(undefined, 30) }, 'fit'),
+      h('button', { type: 'button', onclick: () => { qlSaved({ q: `dataset in (auth, admin, files, actions, http) | filter sid = "${sid}" | sort _time asc`, range: '365d' }); go('/admin/query?run=1'); } }, 'all its lines in query')),
+    h('div', { class: 'chain-top' }, left, graph), lower);
+  (async () => {
+    let d;
+    try { [d] = await Promise.all([api('POST', '/api/admin/logs/chain', { sid }), cytoscapeReady()]); } catch (e) { left.replaceChildren(h('p', { class: 'bad' }, e.message)); return; }
+    CHAIN.data = d; CHAIN.sel = 'session'; CHAIN.model = chainModel(d);
+    const m = CHAIN.model;
+    const total = Object.fromEntries(d.counts.map(c => [c.kind, c.n]));
+    note.textContent = ` · ${total.http || 0} requests, ${total.files || 0} file lines, ${total.actions || 0} actions, ${total.admin || 0} administrative changes · kept at ${d.authority}`;
+    if (!m.signIn && !d.http.length && !d.files.length && !d.actions.length) {
+      left.replaceChildren(h('p', { class: 'dim' }, 'Nothing about this session in the logs (sessions started before this version have other ids in the requests).'));
+    }
+    chainDraw(graph);
+    chainSelect('session');
+  })();
+  return box;
+}
+
+function chainDraw(container) {
+  const d = CHAIN.data, m = CHAIN.model;
+  if (chainCy) { try { chainCy.destroy(); } catch (e) { /* gone */ } }
+  const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+  const acc = css('--accent') || '#3c3', fg = css('--fg') || '#ddd', dim = css('--fg-dim') || '#888', pan = css('--panel-2') || '#222', bord = css('--border') || '#555', bg = css('--bg') || '#111';
+  const els = [];
+  const label = lines => ({ label: lines.join('\n'), w: Math.max(...lines.map(l => l.length)) * 6.6 + 18, h: lines.length * 14 + 12 });
+  const t = ms => ms ? new Date(ms).toLocaleString() : '?';
+  const s = m.signIn;
+  els.push({ data: { id: 'session', ...label([s ? `sign-in: ${s.name || s.user}` : 'session (no sign-in kept)', s ? `${t(s._time)} · ${factorsOf(s.factors)}` : '', m.ended ? `ended ${t(m.ended._time)} (${m.ended.event})` : 'not ended in the logs']) }, classes: 'root' });
+  for (const a of m.addrs) {
+    const node = chainNodeOf(a.addr);
+    const cls = a.addr === m.first ? 'first' : node ? 'node' : isPrivate(a.addr) ? 'private' : 'other';
+    const kinds = Object.entries(a.kinds).map(([k, n]) => `${n} ${k}`).join(', ');
+    els.push({ data: { id: 'a:' + a.addr, ...label([`${a.addr}${node ? ` (node ${node})` : ''}`, kinds, `${t(a.first)} – ${t(a.last)}`]) }, classes: cls + (m.ended && a.last > m.ended._time ? ' after' : '') });
+    els.push({ data: { id: 'e:' + a.addr, source: 'session', target: 'a:' + a.addr } });
+  }
+  for (const g of m.grants) {
+    els.push({ data: { id: 'g:' + g.ref, ...label([`${g.client} (sign-in for apps)`, `${g.tokens.length} uses of its tokens`]) }, classes: 'grant' });
+    els.push({ data: { id: 'eg:' + g.ref, source: 'session', target: 'g:' + g.ref } });
+    const by = new Map();
+    for (const tk of g.tokens) if (tk.client) by.set(tk.client, (by.get(tk.client) || 0) + 1);
+    for (const [addr, n] of by) {
+      const id = `ga:${g.ref}:${addr}`;
+      els.push({ data: { id, ...label([addr, `${n} token uses`]) }, classes: isPrivate(addr) || chainNodeOf(addr) ? 'private' : 'other' });
+      els.push({ data: { id: 'e' + id, source: 'g:' + g.ref, target: id } });
+    }
+  }
+  chainCy = window.cytoscape({
+    container, elements: els, minZoom: 0.1, maxZoom: 3, boxSelectionEnabled: false,
+    style: [
+      { selector: 'node', style: { shape: 'rectangle', 'background-color': pan, 'border-width': 1, 'border-color': bord, label: 'data(label)', color: fg, 'font-size': 11,
+        'font-family': 'ui-monospace, monospace', 'text-wrap': 'wrap', 'text-valign': 'center', 'text-halign': 'center', width: 'data(w)', height: 'data(h)' } },
+      { selector: 'node.root', style: { 'border-color': acc, 'border-width': 2 } },
+      { selector: 'node.first', style: { 'border-color': acc } },
+      { selector: 'node.other', style: { 'border-color': '#d9a400', 'border-width': 2 } },
+      { selector: 'node.after', style: { 'border-color': '#d04040', 'border-width': 3, color: '#ff8080' } },
+      { selector: 'node.node, node.private', style: { 'border-style': 'dashed' } },
+      { selector: 'node.grant', style: { shape: 'round-rectangle', 'border-color': acc, 'border-style': 'double', 'border-width': 3 } },
+      { selector: 'node:selected', style: { 'background-color': acc, color: bg } },
+      { selector: 'edge', style: { width: 1, 'line-color': dim, 'target-arrow-color': dim, 'target-arrow-shape': 'triangle', 'curve-style': 'bezier' } },
+    ],
+    layout: { name: 'breadthfirst', directed: true, roots: ['session'], spacingFactor: 1.15, padding: 20, nodeDimensionsIncludeLabels: true },
+  });
+  chainCy.on('tap', 'node', ev => chainSelect(ev.target.id()));
+}
+
+const CHAIN_TABS = {
+  requests: { src: 'http', cols: ['_time', 'client', 'method', 'host', 'path', 'query', 'status', 'bytes', 'ms', 'ua', '_node', 'front'], addr: 'client' },
+  files: { src: 'files', cols: ['_time', 'op', 'path', 'to', 'bytes', 'saves', 'secs', 'how', 'client', '_node'], addr: 'client' },
+  actions: { src: 'actions', cols: ['_time', 'app', 'event', 'target', 'detail', 'client', '_node'], addr: 'client' },
+  admin: { src: 'admin', cols: ['_time', 'event', 'target', 'addr', '_node'], addr: 'addr' },
+  'sign-in': { src: 'auth', cols: ['_time', 'event', 'name', 'addr', 'factors', 'why', '_node'], addr: 'addr' },
+  tokens: { src: 'tokens', cols: ['_time', 'event', 'target', 'client', 'detail', '_node'], addr: 'client' },
+};
+
+function chainRows(tab) {
+  const d = CHAIN.data, sel = CHAIN.sel || 'session', def = CHAIN_TABS[tab];
+  let rows = d[def.src] || [];
+  if (sel.startsWith('a:')) rows = rows.filter(r => r[def.addr] === sel.slice(2));
+  else if (sel.startsWith('g:')) rows = tab === 'tokens' ? rows.filter(r => r.ref === sel.slice(2)) : tab === 'actions' ? rows.filter(r => r.ref === sel.slice(2)) : [];
+  else if (sel.startsWith('ga:')) { const [, ref, ...a] = sel.split(':'); rows = tab === 'tokens' ? rows.filter(r => r.ref === ref && r.client === a.join(':')) : []; }
+  return rows;
+}
+
+function chainSelect(id) {
+  CHAIN.sel = id;
+  if (chainCy) { chainCy.nodes().unselect(); const n = chainCy.getElementById(id); if (n.length) n.select(); }
+  const d = CHAIN.data, m = CHAIN.model;
+  const left = document.querySelector('.chain-left');
+  const lower = document.querySelector('.chain-lower');
+  if (!left || !lower) return;
+  const kv = (...pairs) => h('dl', { class: 'kv' }, pairs.filter(p => p[1] !== null && p[1] !== undefined && p[1] !== '').flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, v)]));
+  const t = ms => ms ? new Date(ms).toLocaleString() : '';
+  if (id === 'session') {
+    const s = m.signIn;
+    const others = m.addrs.filter(a => a.addr !== m.first && !chainNodeOf(a.addr));
+    left.replaceChildren(
+      h('h4', {}, 'the sign-in'),
+      s ? kv(['who', `${s.name || ''} (${s.user || ''})`], ['when', t(s._time)], ['from', s.addr], ['factors', factorsOf(s.factors)], ['at node', s._node],
+        ['ended', m.ended ? `${t(m.ended._time)}: ${m.ended.event}${m.ended.actor_name && m.ended.actor_name !== s.name ? ' by ' + m.ended.actor_name : ''}` : 'not in the logs (still on, or ran out)'])
+        : h('p', { class: 'dim' }, 'Its sign-in is not in the logs (older than they keep, or before session ids came from the token).'),
+      h('h4', {}, 'addresses'),
+      h('div', {}, m.addrs.length ? m.addrs.map(a => h('div', {}, h('a', { href: '#', onclick: e => { e.preventDefault(); chainSelect('a:' + a.addr); } }, a.addr), ' ',
+        h('span', { class: a.addr === m.first ? 'ok' : chainNodeOf(a.addr) || isPrivate(a.addr) ? 'dim' : 'warn' }, a.addr === m.first ? 'signed in from here' : chainNodeOf(a.addr) ? `node ${chainNodeOf(a.addr)}` : isPrivate(a.addr) ? 'private network' : 'another address'),
+        m.ended && a.last > m.ended._time ? h('span', { class: 'bad' }, ' · used after the session ended') : null)) : h('span', { class: 'dim' }, 'none')),
+      others.length ? h('p', { class: 'warn' }, `${others.length} address${others.length > 1 ? 'es' : ''} other than the sign-in's used this session's cookie.`) : null,
+      m.grants.length ? [h('h4', {}, 'signed in to other programs'), ...m.grants.map(g => h('div', {}, h('a', { href: '#', onclick: e => { e.preventDefault(); chainSelect('g:' + g.ref); } }, g.client), h('span', { class: 'dim' }, ` · ${g.tokens.length} token uses`)))] : null,
+      d.others.length ? [h('h4', {}, 'the same person\'s other sign-ins (a week each side)'), ...d.others.map(o => h('div', {}, h('a', { href: `/admin/chain/${o.sid}`, 'data-go': true }, t(o._time)), h('span', { class: 'dim' }, ` from ${o.addr || '?'}`)))] : null);
+  } else if (id.startsWith('a:') || id.startsWith('ga:')) {
+    const addr = id.startsWith('a:') ? id.slice(2) : id.split(':').slice(2).join(':');
+    const a = m.addrs.find(x => x.addr === addr);
+    left.replaceChildren(h('h4', {}, addr),
+      kv(['what it is', addr === m.first ? 'where the sign-in came from' : chainNodeOf(addr) ? `a node of the cluster (${chainNodeOf(addr)})` : isPrivate(addr) ? 'a private network' : 'a public address other than the sign-in\'s'],
+        ['first', a ? t(a.first) : ''], ['last', a ? t(a.last) : ''], ['lines', a ? Object.entries(a.kinds).map(([k, n]) => `${n} ${k}`).join(', ') : ''],
+        ['failed requests', a && a.failed ? String(a.failed) : ''], ['browser', a && a.ua ? a.ua : '']),
+      h('div', { class: 'row' },
+        h('a', { class: 'button', href: `https://stat.ripe.net/app/launchpad/${encodeURIComponent(addr)}`, target: '_blank', rel: 'noopener noreferrer', title: 'opens RIPEstat in your browser' }, 'who is it (RIPEstat)'),
+        h('button', { type: 'button', onclick: () => { qlSaved({ q: `dataset in (http, files, actions, auth) | filter client = "${addr}" or addr = "${addr}" | sort _time desc`, range: '30d' }); go('/admin/query?run=1'); } }, 'everything from it')));
+  } else if (id.startsWith('g:')) {
+    const g = m.grants.find(x => 'g:' + x.ref === id);
+    left.replaceChildren(h('h4', {}, `${g.client}: a sign-in for another program`),
+      kv(['grant', h('code', {}, g.ref)], ['its tokens used', `${g.tokens.length} times`], ['from', [...new Set(g.tokens.map(x => x.client).filter(Boolean))].join(', ')]),
+      h('p', { class: 'dim' }, 'The program got tokens with this sign-in; whoever has them uses them from where they are (its server, usually), as long as they last, even after the session ended.'));
+  }
+  // the lower pane: a tab per kind of line, for what is chosen
+  const tabs = Object.keys(CHAIN_TABS).filter(k => k !== 'tokens' || m.grants.length);
+  if (!tabs.includes(CHAIN.tab) || !chainRows(CHAIN.tab).length) CHAIN.tab = tabs.find(k => chainRows(k).length) || 'requests';
+  const rows = chainRows(CHAIN.tab);
+  const def = CHAIN_TABS[CHAIN.tab];
+  const ended = m.ended ? m.ended._time : null;
+  const g = grid({
+    id: 'chain:' + CHAIN.tab, rows, sort: '_time', dir: 'desc', pageSize: 100, empty: 'nothing of this kind here',
+    rowClass: r => ended && r._time > ended && CHAIN.tab !== 'sign-in' ? 'failed' : '',
+    columns: def.cols.map(c => ({ key: c, label: c === '_time' ? 'when' : c === '_node' ? 'node' : c, type: c === '_time' ? 'date' : undefined,
+      value: r => r[c] == null ? '' : r[c], cell: r => c === '_time' ? h('span', { title: new Date(r._time).toISOString() }, new Date(r._time).toLocaleString()) : r[c] == null ? '' : String(r[c]) })),
+  });
+  lower.replaceChildren(
+    h('div', { class: 'tabs' }, tabs.map(k => h('a', { class: k === CHAIN.tab ? 'on' : null, onclick: () => { CHAIN.tab = k; chainSelect(CHAIN.sel); } }, `${k} ${chainRows(k).length}`))),
+    g.node,
+    rows.length >= d.limit ? h('p', { class: 'dim' }, `the latest ${d.limit} of this kind; the rest with "all its lines in query"`) : null,
+    ended ? h('p', { class: 'dim' }, 'Red rows came after the session ended: its cookie used again (a copy of it, or a page left open).') : null);
+}
 
 function qlTime(v) {
   return typeof v === 'number' && v > 1e11 ? new Date(v).toLocaleString() : v;
@@ -3797,6 +4938,7 @@ function logQuery() {
   const msg = h('div', { class: 'msg' });
   const out = h('div', { id: 'ql-out' });
   const help = h('div', { class: 'dim' }, 'loading the datasets…');
+  let qlInfo = null;
   const span = () => {
     if (range === 'custom') {
       const f = Date.parse(custom.from.value), t = custom.to.value ? Date.parse(custom.to.value) : Date.now();
@@ -3816,10 +4958,13 @@ function logQuery() {
       const cols = r.columns, rows = r.rows.map(x => Object.fromEntries(cols.map((c, i) => [c, x[i]])));
       msg.className = 'msg ok';
       msg.textContent = `${r.rows.length} ${r.kind === 'events' ? 'lines' : 'rows'} in ${r.ms} ms (kept at ${r.authority})`;
+      // a line of a session: its chain (everything the session did) a click away (Round 27)
+      const sidOf = x => x.sid || (() => { try { return x._raw ? JSON.parse(x._raw).sid || null : null; } catch (e) { return null; } })();
+      const chained = rows.some(x => sidOf(x));
       const g = grid({
         id: 'ql:' + (q.match(/^\s*dataset\s*(?:=|in)\s*\(?\s*([a-z_*, ]+)/i) || [, '*'])[1].replace(/\s/g, ''),
         rows, sort: null, pageSize: 100, empty: 'nothing in this range',
-        columns: cols.map(c => ({
+        columns: [...(chained ? [{ key: '_chain', label: '', value: () => '', cell: x => sidOf(x) ? h('a', { href: `/admin/chain/${encodeURIComponent(sidOf(x))}`, 'data-go': true, class: 'chainlink', title: 'everything this session did, and from where' }, 'chain') : '' }] : []), ...cols.map(c => ({
           key: c, label: c,
           value: x => x[c] == null ? '' : typeof x[c] === 'object' ? JSON.stringify(x[c]) : x[c],
           cell: x => {
@@ -3835,7 +4980,7 @@ function logQuery() {
             }
             return span;
           },
-        })),
+        }))],
       });
       out.replaceChildren(r.kind === 'timechart' ? (qlBars(cols, r.rows) || '') : '', g.node);
     } catch (e) {
@@ -3851,6 +4996,7 @@ function logQuery() {
     if (v !== '') { ta.value = QL_EXAMPLES[Number(v)][1]; run(); }
   });
   api('GET', '/api/admin/logs/info').then(info => {
+    qlInfo = info;
     const sizes = info.sizes || {};
     help.replaceChildren(
       h('p', {}, `The cluster's logs are kept at ${info.authority || '—'} (the directory's authority). Each line has _time, _node (where it happened), _ingested (when it came) and _raw (all of it, for search); a dataset adds its own fields:`),
@@ -3870,10 +5016,15 @@ function logQuery() {
         'functions: lower upper len trim concat coalesce if round abs floor ceil tostring tonumber toint',
         '           replace(x, re, with) extract(x, re) json(_raw, "key") hour day weekday time(_time) ago(1h) bin(_time, 5m)',
         '_time also compares with "2026-11-17T06:00:00Z"; strings "…" or \'…\', a backslash keeps the next character',
+        'users: the directory as it is now (no time range): name, ou, roles, factors, password_days, unchanged_days, last_sign_in …',
+        'while typing: what may come next shows under the caret; arrow down and enter (or tab) takes one, escape hides it, ctrl+space shows it again',
       ].join('\n')));
   }).catch(e => help.replaceChildren(h('span', { class: 'bad' }, e.message)));
+  const sugg = h('div', {}, ta);
+  qlSuggest(ta, () => qlInfo, span);
+  if (new URLSearchParams(location.search).get('run')) setTimeout(run, 0);
   return win('query the cluster\'s logs',
-    ta,
+    sugg,
     h('div', { class: 'row' }, h('button', { class: 'primary', type: 'button', onclick: run }, 'run'), h('span', { class: 'dim' }, 'ctrl+enter'), pick, customRow, examples, msg),
     out,
     h('details', {}, h('summary', {}, 'how to ask (sift\'s pipes)'), help));
@@ -3895,7 +5046,7 @@ function logSettings() {
   return win('log settings (the same on every node)',
     h('div', { class: 'row' },
       LOGS.filter(k => s.logs[k]).map(k => h('span', { class: 'row' }, h('span', { class: 'lbl', title: k }, LOG_LABEL[k] || k),
-        select(LEVELS.map(l => [l, l, l === 'off' && (k === 'auth' || k === 'admin')]), s.logs[k].verbosity, v => { s.logs[k].verbosity = v; }),
+        select(LEVELS.map(l => [l, l, l === 'off' && (k === 'auth' || k === 'admin')]), s.logs[k].verbosity, v => { s.logs[k].verbosity = v; if (k === 'access') { const c = document.getElementById('every-action'); if (c) c.checked = v === 'detailed'; } }, { 'data-log': k }),
         h('input', { type: 'number', min: 1, value: s.logs[k].retention_days, onchange: e => { s.logs[k].retention_days = Number(e.target.value); showCaution(); } }), 'd')),
       h('span', { class: 'row' }, h('span', { class: 'lbl' }, 'sessions'),
         h('input', { type: 'number', min: 1, value: s.session_days, onchange: e => { s.session_days = Number(e.target.value); showCaution(); } }), 'd'),
@@ -3904,6 +5055,10 @@ function logSettings() {
         catch (err) { msg.className = 'msg bad'; msg.textContent = err.message; }
       } }, 'save'), msg),
     caution,
+    h('label', { class: 'row', title: 'the files and actions log at "detailed": files opened, read and downloaded, chat rooms opened, besides every change' },
+      check(s.logs.access && s.logs.access.verbosity === 'detailed', v => { if (s.logs.access) s.logs.access.verbosity = v ? 'detailed' : 'standard'; const sel = document.querySelector('select[data-log="access"]'); if (sel) sel.value = s.logs.access.verbosity; }, { id: 'every-action' }),
+      'log every user action: also what is opened and read (files, chat rooms), not only what changes'),
+    h('p', { class: 'dim' }, 'Always logged: sign-ins and every administrative change (auth, admin); with the files and actions log on, every change of files, an editor\'s opening and closing of a file (not each save), shares and links, chat messages and files, sign-ins to other programs (OIDC) and mail sent. Every line carries the session and the address it came from.'),
     shipSettings(s));
 }
 
@@ -3976,9 +5131,10 @@ function logGrid(id, source, filter, extras) {
     sort: source.rows ? 'time' : null, dir: 'desc',
     rowClass: r => r.event === 'sign_in_failed' ? 'failed' : '',
     onRow: r => {
-      const narrow = (col, v) => { m.close(); if (source.cursor) g.setFilter([[{ col, op: '=', vals: [v] }]]); else go(`/admin/logs?kind=auth&${col}=${encodeURIComponent(v)}`); };
+      const narrow = (col, v) => { m.close(); if (source.cursor) g.setFilter([[{ col, op: '=', vals: [v] }]]); else go(`/admin/query?kind=auth&${col}=${encodeURIComponent(v)}`); };
       const m = modal(`${r.event} · ${when(r.time)} · ${r.node} #${r.seq}`,
         h('table', { class: 'grid' }, Object.entries(r.raw).map(([k, v]) => h('tr', {}, h('th', {}, k), h('td', {}, typeof v === 'object' ? JSON.stringify(v) : String(v))))), [
+          r.session && admin.ov.logs_root ? h('button', { type: 'button', onclick: () => { m.close(); go(`/admin/chain/${encodeURIComponent(r.session)}`); } }, 'its chain') : null,
           r.session ? h('button', { type: 'button', onclick: () => narrow('session', r.session) }, 'everything of this session') : null,
           r.user ? h('button', { type: 'button', onclick: () => narrow('user', r.user) }, 'everything about this user') : null,
           h('button', { type: 'button', class: 'primary', onclick: () => m.close() }, 'close'),

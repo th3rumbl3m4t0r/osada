@@ -40,18 +40,29 @@ use rustls::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{pki::NodeTls, placement::NodeId};
+use crate::{
+    overlay::{Router, VirtSocket},
+    pki::NodeTls,
+    placement::NodeId,
+};
 
 pub const ALPN: &[u8] = b"shelf-node/1";
 const MAX_FRAME: usize = 16 << 20;
 // a link that is gone is known within IDLE (a peer that stopped says so at once: close_and_wait)
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(15);
+/// A routed link (crate::overlay) lives through a path being replaced (a gateway gone: the others
+/// learn within 5 to 15 s).
+const ROUTED_IDLE: Duration = Duration::from_secs(40);
 /// How long an invitation's handshake may take ([`Link::invite`]).
 const CONNECT: Duration = Duration::from_secs(10);
 /// Closing codes.
 const REFUSED: u32 = 1;
 const DUPLICATE: u32 = 2;
+/// Stream kinds that are bulk traffic (crate::overlay's classes, Round 26's end): pieces of storage
+/// groups, live backups, copies of sites, the nightly backup's parts, edge copies, files of a node's
+/// disk for another node's files service.
+pub const BULK_KINDS: &[&str] = &["piece", "live-backup", "web-mirror", "node-backup", "cache", "vfs", "files-db"];
 
 #[derive(Debug)]
 pub struct LinkError(pub String);
@@ -89,6 +100,10 @@ enum Frame {
     Call { body: serde_json::Value },
     Reply { body: serde_json::Value },
     Stream { kind: String, head: serde_json::Value },
+    /// Packets for the routed endpoint on a stream of the link (crate::overlay).
+    Tunnel,
+    /// A node's live links (crate::overlay).
+    Lsa { lsa: crate::overlay::Lsa },
 }
 
 /// What a node does with a stream of a kind another opens ([`Link::open_stream`]): the other node,
@@ -158,6 +173,16 @@ pub struct Link {
     /// join has none from the CA yet; it is trusted for nothing but answering the invitation).
     invite_client: quinn::ClientConfig,
     links: Mutex<BTreeMap<NodeId, Live>>,
+    /// Links through other nodes (Round 26, crate::overlay), on the routed endpoint.
+    routed: Mutex<BTreeMap<NodeId, Live>>,
+    /// The same for bulk traffic, where its path differs from the rest's (Round 26's end).
+    routed_bulk: Mutex<BTreeMap<NodeId, Live>>,
+    /// Bulk links being dialed.
+    bulk_dialing: Mutex<std::collections::BTreeSet<NodeId>>,
+    /// Itself, for what it starts on its own (a bulk link dialed when first needed).
+    weak: std::sync::Weak<Link>,
+    overlay: Endpoint,
+    pub router: Arc<Router>,
     pings: AtomicU64,
     joins: Mutex<Option<JoinHandler>>,
     calls: Mutex<Option<CallHandler>>,
@@ -187,6 +212,7 @@ impl Link {
             .with_single_cert(vec![tls.cert.clone(), tls.ca.clone()], tls.key.clone_key())
             .map_err(err)?;
         server.alpn_protocols = vec![ALPN.to_vec()];
+        let routed_server = server.clone();
 
         // any node of the cluster: which one, its hello says and its certificate must name (D-U19)
         let mut client = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -197,6 +223,7 @@ impl Link {
             .with_client_auth_cert(vec![tls.cert.clone()], tls.key.clone_key())
             .map_err(err)?;
         client.alpn_protocols = vec![ALPN.to_vec()];
+        let routed_client = client.clone();
 
         let mut invite = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -223,9 +250,33 @@ impl Link {
 
         let mut endpoint = Endpoint::server(server, addr).map_err(err)?;
         endpoint.set_default_client_config(client);
-        Ok(Arc::new(Link {
+
+        // the routed endpoint (Round 26): the same certificates, packets through other nodes; no
+        // path MTU discovery (its packets ride in the links' datagrams), longer idle (a path replaced)
+        let router = Router::new(NodeId(tls.node.clone()));
+        let mut rt = quinn::TransportConfig::default();
+        rt.keep_alive_interval(Some(KEEP_ALIVE));
+        rt.max_idle_timeout(Some(ROUTED_IDLE.try_into().map_err(err)?));
+        rt.initial_mtu(1200);
+        rt.mtu_discovery_config(None);
+        rt.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        let rt = Arc::new(rt);
+        let mut rserver = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(routed_server).map_err(err)?));
+        rserver.transport_config(rt.clone());
+        let mut rclient = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(routed_client).map_err(err)?));
+        rclient.transport_config(rt);
+        let socket: Arc<dyn quinn::AsyncUdpSocket> = Arc::new(VirtSocket::new(router.clone()));
+        let mut overlay = Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), Some(rserver), socket, Arc::new(quinn::TokioRuntime)).map_err(err)?;
+        overlay.set_default_client_config(rclient);
+        Ok(Arc::new_cyclic(|weak| Link {
+            weak: weak.clone(),
             me: NodeId(tls.node.clone()),
             endpoint,
+            routed: Mutex::new(BTreeMap::new()),
+            routed_bulk: Mutex::new(BTreeMap::new()),
+            bulk_dialing: Mutex::new(Default::default()),
+            overlay,
+            router,
             ca_pem: pem_of(&tls.ca),
             invite_client,
             links: Mutex::new(BTreeMap::new()),
@@ -290,7 +341,14 @@ impl Link {
     /// Opens a stream of `kind` to `peer` with `head`: the caller writes the bytes after it, reads the
     /// answer's head ([`read_head`]) and the bytes after that.
     pub async fn open_stream(&self, peer: &NodeId, kind: &str, head: serde_json::Value) -> Result<(SendStream, RecvStream), LinkError> {
-        let conn = self.connection(peer).ok_or_else(|| LinkError(format!("no link to {peer}")))?;
+        self.open_stream_as(peer, kind, head, BULK_KINDS.contains(&kind)).await
+    }
+
+    /// The same, saying whether it is bulk traffic (crate::overlay's classes): a stream of a kind
+    /// not bulk in itself may be (an http request for a big file).
+    pub async fn open_stream_as(&self, peer: &NodeId, kind: &str, head: serde_json::Value, bulk: bool) -> Result<(SendStream, RecvStream), LinkError> {
+        let conn = if bulk { self.connection_bulk(peer) } else { self.connection(peer) };
+        let conn = conn.ok_or_else(|| LinkError(format!("no link to {peer}")))?;
         let (mut send, recv) = conn.open_bi().await.map_err(err)?;
         write_frame(&mut send, &Frame::Stream { kind: kind.into(), head }).await?;
         Ok((send, recv))
@@ -340,20 +398,24 @@ impl Link {
 
     /// Takes connections until the endpoint closes.
     pub fn spawn_accept(self: &Arc<Self>) {
-        let link = self.clone();
-        tokio::spawn(async move {
-            while let Some(incoming) = link.endpoint.accept().await {
-                let link = link.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = link.clone().accepted(incoming).await {
-                        eprintln!("{}: refused a link: {e}", link.me);
-                    }
-                });
-            }
-        });
+        for routed in [false, true] {
+            let link = self.clone();
+            tokio::spawn(async move {
+                let ep = if routed { link.overlay.clone() } else { link.endpoint.clone() };
+                while let Some(incoming) = ep.accept().await {
+                    let link = link.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = link.clone().accepted(incoming, routed).await {
+                            eprintln!("{}: refused a {}link: {e}", link.me, if routed { "routed " } else { "" });
+                        }
+                    });
+                }
+            });
+        }
+        self.router.spawn_announce();
     }
 
-    async fn accepted(self: Arc<Self>, incoming: quinn::Incoming) -> Result<(), LinkError> {
+    async fn accepted(self: Arc<Self>, incoming: quinn::Incoming, routed: bool) -> Result<(), LinkError> {
         let conn = incoming.await.map_err(err)?;
         let refuse = |why: String| {
             conn.close(REFUSED.into(), why.as_bytes());
@@ -374,6 +436,7 @@ impl Link {
                 }
                 node
             }
+            (None, Frame::Join { .. }) if routed => return Err(refuse("no joins through other nodes".into())),
             (None, Frame::Join { node, token, public_key }) => {
                 let handler = self.joins.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let handler = handler.ok_or_else(|| refuse("this node takes no joins".into()))?;
@@ -390,18 +453,37 @@ impl Link {
         write_frame(&mut send, &Frame::Hello { node: self.me.0.clone(), version: crate::VERSION.into() }).await?;
         send.finish().map_err(err)?;
         let peer = NodeId(node);
-        if self.register(peer.clone(), conn.clone(), peer.clone()) {
-            self.serve(peer, conn).await;
+        if self.register(peer.clone(), conn.clone(), peer.clone(), routed) {
+            self.serve(peer, conn, routed).await;
         }
         Ok(())
     }
 
     /// Dials `peer` at `addr`, unless a link to it is up already.
     pub async fn dial(self: &Arc<Self>, peer: &NodeId, addr: SocketAddr) -> Result<(), LinkError> {
-        if self.connection(peer).is_some() {
+        if self.direct(peer).is_some() {
             return Ok(());
         }
         self.dial_at(Some(peer), addr).await.map(|_| ())
+    }
+
+    /// Reaches `peer` through other nodes (Round 26, crate::overlay), unless a routed link to it is
+    /// up already or there is no path.
+    pub async fn dial_routed(self: &Arc<Self>, peer: &NodeId) -> Result<(), LinkError> {
+        self.dial_routed_class(peer, crate::overlay::REST).await
+    }
+
+    /// The same for a class of traffic (bulk: a connection of its own, its packets on bulk's path).
+    pub async fn dial_routed_class(self: &Arc<Self>, peer: &NodeId, class: u8) -> Result<(), LinkError> {
+        if live(self.routed_map(class), peer).is_some() {
+            return Ok(());
+        }
+        if self.router.next_hop_class(peer, class).is_none() {
+            return Err(LinkError(format!("no path to {peer}")));
+        }
+        let connecting = self.overlay.connect(crate::overlay::addr_of_class(crate::overlay::hash(peer), class), &peer.0).map_err(err)?;
+        let conn = tokio::time::timeout(CONNECT, connecting).await.map_err(|_| LinkError("no answer through the path".into()))?.map_err(err)?;
+        self.hello(conn, Some(peer), true).await.map(|_| ())
     }
 
     /// Dials whichever node of the cluster is at `addr` (D-U19: ids are
@@ -413,6 +495,11 @@ impl Link {
     async fn dial_at(self: &Arc<Self>, expect: Option<&NodeId>, addr: SocketAddr) -> Result<NodeId, LinkError> {
         let sni = expect.map_or("shelf-node", |p| p.0.as_str());
         let conn = self.endpoint.connect(addr, sni).map_err(err)?.await.map_err(err)?;
+        self.hello(conn, expect, false).await
+    }
+
+    /// The dialer's side of the hellos on a new connection; the link kept when all is well.
+    async fn hello(self: &Arc<Self>, conn: Connection, expect: Option<&NodeId>, routed: bool) -> Result<NodeId, LinkError> {
         let refuse = |why: String| {
             conn.close(REFUSED.into(), why.as_bytes());
             LinkError(why)
@@ -436,10 +523,10 @@ impl Link {
             return Err(refuse("a link to myself".into()));
         }
         let peer = NodeId(node);
-        if self.register(peer.clone(), conn.clone(), self.me.clone()) {
+        if self.register(peer.clone(), conn.clone(), self.me.clone(), routed) {
             let link = self.clone();
             let peer = peer.clone();
-            tokio::spawn(async move { link.serve(peer, conn).await });
+            tokio::spawn(async move { link.serve(peer, conn, routed).await });
         }
         Ok(peer)
     }
@@ -479,8 +566,18 @@ impl Link {
     /// is to stay. Both ends decide alike: the connection dialed by the node
     /// whose name sorts first stays; between two dialed by the same node, the
     /// newer.
-    fn register(&self, peer: NodeId, conn: Connection, dialer: NodeId) -> bool {
-        let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+    /// The routed links of a class of traffic.
+    fn routed_map(&self, class: u8) -> &Mutex<BTreeMap<NodeId, Live>> {
+        if class == crate::overlay::BULK { &self.routed_bulk } else { &self.routed }
+    }
+
+    /// Where a connection is kept: direct, or routed by its class (its virtual port).
+    fn map_of(&self, conn: &Connection, routed: bool) -> &Mutex<BTreeMap<NodeId, Live>> {
+        if routed { self.routed_map(crate::overlay::class_of(&conn.remote_address())) } else { &self.links }
+    }
+
+    fn register(&self, peer: NodeId, conn: Connection, dialer: NodeId, routed: bool) -> bool {
+        let mut links = self.map_of(&conn, routed).lock().unwrap_or_else(|e| e.into_inner());
         let first = (&self.me).min(&peer).clone();
         if let Some(old) = links.get(&peer) {
             if old.conn.close_reason().is_none() {
@@ -491,13 +588,102 @@ impl Link {
                 old.conn.close(DUPLICATE.into(), b"duplicate link");
             }
         }
-        links.insert(peer, Live { conn, dialer });
+        links.insert(peer.clone(), Live { conn: conn.clone(), dialer });
+        drop(links);
+        if !routed {
+            self.router.neighbor_up(&peer, conn);
+        }
         true
     }
 
+    /// The link to `peer`: the direct one, unless the cheapest path goes through others (a link
+    /// set to backup or off, Round 26) and a routed one is up; else whichever is up.
     fn connection(&self, peer: &NodeId) -> Option<Connection> {
+        let (d, r) = (live(&self.links, peer), live(&self.routed, peer));
+        match (d, r) {
+            (Some(d), Some(r)) => Some(if self.router.next_hop(peer).is_some_and(|h| h != *peer) { r } else { d }),
+            (d, r) => d.or(r),
+        }
+    }
+
+    /// The link for bulk traffic to `peer`: as the rest while bulk's path is the same; else the
+    /// direct link when bulk's next hop is `peer` itself, else a bulk routed link (dialed now when
+    /// there is none; until it is up, the rest's).
+    fn connection_bulk(&self, peer: &NodeId) -> Option<Connection> {
+        if !self.router.bulk_differs(peer) {
+            return self.connection(peer);
+        }
+        let hop = self.router.next_hop_class(peer, crate::overlay::BULK);
+        if hop.as_ref() == Some(peer) {
+            if let Some(d) = live(&self.links, peer) {
+                return Some(d);
+            }
+        }
+        if let Some(b) = live(&self.routed_bulk, peer) {
+            return Some(b);
+        }
+        let me = self.weak.upgrade();
+        if let (true, Some(link)) = (hop.is_some(), me) {
+            if !link.bulk_dialing.lock().unwrap_or_else(|e| e.into_inner()).insert(peer.clone()) {
+                return self.connection(peer);
+            }
+            let p = peer.clone();
+            tokio::spawn(async move {
+                if let Err(e) = link.dial_routed_class(&p, crate::overlay::BULK).await {
+                    eprintln!("{}: a bulk link to {p}: {e}", link.me);
+                }
+                link.bulk_dialing.lock().unwrap_or_else(|e| e.into_inner()).remove(&p);
+            });
+        }
+        self.connection(peer)
+    }
+
+    fn direct(&self, peer: &NodeId) -> Option<Connection> {
+        live(&self.links, peer)
+    }
+
+    /// The nodes there is a direct link to.
+    pub fn direct_peers(&self) -> Vec<NodeId> {
         let links = self.links.lock().unwrap_or_else(|e| e.into_inner());
-        links.get(peer).filter(|l| l.conn.close_reason().is_none()).map(|l| l.conn.clone())
+        links.iter().filter(|(_, l)| l.conn.close_reason().is_none()).map(|(p, _)| p.clone()).collect()
+    }
+
+    /// The nodes there is a routed link to (Round 26), with its round trip.
+    pub fn routed_peers(&self) -> Vec<(NodeId, Duration)> {
+        let links = self.routed.lock().unwrap_or_else(|e| e.into_inner());
+        links.iter().filter(|(_, l)| l.conn.close_reason().is_none()).map(|(p, l)| (p.clone(), l.conn.rtt())).collect()
+    }
+
+    /// The nodes there is a bulk routed link to, with its round trip.
+    pub fn routed_bulk_peers(&self) -> Vec<(NodeId, Duration)> {
+        let links = self.routed_bulk.lock().unwrap_or_else(|e| e.into_inner());
+        links.iter().filter(|(_, l)| l.conn.close_reason().is_none()).map(|(p, l)| (p.clone(), l.conn.rtt())).collect()
+    }
+
+    /// Closes the direct link to `peer` (node control set it off), or the routed ones (a direct
+    /// link carries it now).
+    pub fn drop_link(&self, peer: &NodeId, routed: bool) {
+        if routed {
+            if let Some(c) = live(&self.routed_bulk, peer) {
+                c.close(DUPLICATE.into(), b"not wanted");
+            }
+        }
+        if let Some(c) = live(if routed { &self.routed } else { &self.links }, peer) {
+            c.close(DUPLICATE.into(), b"not wanted");
+        }
+    }
+
+    /// A bulk routed link no longer needed (bulk's path is the rest's again) is closed.
+    pub fn drop_unneeded_bulk(&self) {
+        let peers: Vec<NodeId> = self.routed_bulk_peers().into_iter().map(|(p, _)| p).collect();
+        for p in peers {
+            let direct_ok = self.router.next_hop_class(&p, crate::overlay::BULK).as_ref() == Some(&p) && live(&self.links, &p).is_some();
+            if !self.router.bulk_differs(&p) || direct_ok {
+                if let Some(c) = live(&self.routed_bulk, &p) {
+                    c.close(DUPLICATE.into(), b"not wanted");
+                }
+            }
+        }
     }
 
     /// Each live link as QUIC counts it (D-U34): the bytes sent and received on its connection, and
@@ -516,19 +702,26 @@ impl Link {
 
     /// Where a peer's link comes from, as this node sees it (behind NAT: its router's address).
     pub fn remote_of(&self, peer: &NodeId) -> Option<std::net::SocketAddr> {
-        self.connection(peer).map(|c| c.remote_address())
+        self.direct(peer).map(|c| c.remote_address())
     }
 
-    /// The nodes there is a live link to.
+    /// The nodes there is a live link to, direct or routed.
     pub fn peers(&self) -> Vec<NodeId> {
-        let links = self.links.lock().unwrap_or_else(|e| e.into_inner());
-        links.iter().filter(|(_, l)| l.conn.close_reason().is_none()).map(|(p, _)| p.clone()).collect()
+        let mut v = self.direct_peers();
+        v.extend(self.routed_peers().into_iter().map(|(p, _)| p));
+        v.sort();
+        v.dedup();
+        v
     }
 
     /// Answers what the other side opens on `conn`, until it closes.
-    async fn serve(self: Arc<Self>, peer: NodeId, conn: Connection) {
+    async fn serve(self: Arc<Self>, peer: NodeId, conn: Connection, routed: bool) {
         loop {
             tokio::select! {
+                dg = conn.read_datagram(), if !routed => {
+                    let Ok(b) = dg else { break };
+                    self.router.packet_in(&peer, b);
+                }
                 bi = conn.accept_bi() => {
                     let Ok((send, recv)) = bi else { break };
                     let (link, peer) = (self.clone(), peer.clone());
@@ -546,9 +739,13 @@ impl Link {
                 }
             }
         }
-        let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+        let mut links = self.map_of(&conn, routed).lock().unwrap_or_else(|e| e.into_inner());
         if links.get(&peer).is_some_and(|l| l.conn.stable_id() == conn.stable_id()) {
             links.remove(&peer);
+        }
+        drop(links);
+        if !routed {
+            self.router.neighbor_down(&peer, conn.stable_id());
         }
     }
 
@@ -562,6 +759,15 @@ impl Link {
                         let _ = send.reset(REFUSED.into());
                     }
                 }
+                return;
+            }
+            Ok(Frame::Tunnel) => {
+                let _keep = send;
+                self.router.clone().serve_tunnel(peer.clone(), recv).await;
+                return;
+            }
+            Ok(Frame::Lsa { lsa }) => {
+                self.router.lsa_in(peer, lsa);
                 return;
             }
             Ok(Frame::Ping { n }) => Frame::Pong { n },
@@ -595,6 +801,7 @@ impl Link {
 
     /// Closes every link and stops listening.
     pub fn close(&self) {
+        self.overlay.close(0u32.into(), b"node stopping");
         self.endpoint.close(0u32.into(), b"node stopping");
     }
 
@@ -963,6 +1170,11 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCa {
 
 /// The certificate the other side presented, which rustls has checked
 /// against the cluster CA.
+fn live(m: &Mutex<BTreeMap<NodeId, Live>>, peer: &NodeId) -> Option<Connection> {
+    let links = m.lock().unwrap_or_else(|e| e.into_inner());
+    links.get(peer).filter(|l| l.conn.close_reason().is_none()).map(|l| l.conn.clone())
+}
+
 fn peer_cert(conn: &Connection) -> Option<CertificateDer<'static>> {
     let certs = conn.peer_identity()?.downcast::<Vec<CertificateDer<'static>>>().ok()?;
     certs.into_iter().next()
@@ -1022,6 +1234,131 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("timed out waiting for {what}");
+    }
+
+    async fn until_long(what: &str, f: impl Fn() -> bool) {
+        for _ in 0..600 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    /// Round 26: a branch node reaches a node it has no link to through its gateway; the
+    /// connection is end to end (the hellos and certificates of the two), streams and calls work.
+    #[tokio::test]
+    async fn a_node_reached_through_another() {
+        let ca = Ca::new().unwrap();
+        let (a, b, c) = (node(&ca, "branch"), node(&ca, "gateway"), node(&ca, "public"));
+        a.dial(&n("gateway"), b.local_addr().unwrap()).await.unwrap();
+        b.dial(&n("public"), c.local_addr().unwrap()).await.unwrap();
+        until_long("a path from branch to public", || a.router.next_hop(&n("public")) == Some(n("gateway"))).await;
+        until_long("a path back", || c.router.next_hop(&n("branch")) == Some(n("gateway"))).await;
+        a.dial_routed(&n("public")).await.unwrap();
+        assert!(a.direct_peers() == [n("gateway")], "{:?}", a.direct_peers());
+        until("public to see the routed link", || c.peers().contains(&n("branch"))).await;
+        a.ping(&n("public")).await.unwrap();
+        c.ping(&n("branch")).await.unwrap();
+        c.take_calls(Arc::new(|from: &NodeId, body: serde_json::Value| serde_json::json!({ "from": from.0, "got": body })));
+        let r = a.call(&n("public"), serde_json::json!("hi")).await.unwrap();
+        assert_eq!(r, serde_json::json!({ "from": "branch", "got": "hi" }));
+        // a megabyte on a stream, both ways
+        c.take_streams(Arc::new(|_from, _kind, _head, mut send: SendStream, mut recv: RecvStream| Box::pin(async move {
+            let got = recv.read_to_end(4 << 20).await.unwrap();
+            write_head(&mut send, serde_json::json!({ "len": got.len() })).await.unwrap();
+            send.write_all(&got).await.unwrap();
+            send.finish().unwrap();
+        })));
+        let (mut send, mut recv) = a.open_stream(&n("public"), "echo", serde_json::json!({})).await.unwrap();
+        let big: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+        send.write_all(&big).await.unwrap();
+        send.finish().unwrap();
+        assert_eq!(read_head(&mut recv).await.unwrap(), serde_json::json!({ "len": 1_000_000 }));
+        assert_eq!(recv.read_to_end(4 << 20).await.unwrap(), big);
+        assert!(b.router.counts().0 > 100, "the gateway passed packets on: {:?}", b.router.counts());
+    }
+
+    /// Round 26's end: the rest through gw1, bulk through gw2 (node control's bulk uplinks); a bulk
+    /// stream goes on a link of its own whose packets gw2 carries, a call on the other through gw1.
+    #[tokio::test]
+    async fn bulk_takes_its_own_way() {
+        let ca = Ca::new().unwrap();
+        let (a, g1, g2, c) = (node(&ca, "branch"), node(&ca, "gw1"), node(&ca, "gw2"), node(&ca, "public"));
+        for g in [&g1, &g2] {
+            a.dial(g.me(), g.local_addr().unwrap()).await.unwrap();
+            g.dial(&n("public"), c.local_addr().unwrap()).await.unwrap();
+        }
+        let mut p = crate::overlay::Policy::default();
+        p.set(&n("branch"), &n("gw2"), Some(100.0));
+        p.set_bulk(&n("branch"), &n("gw1"), Some(100.0));
+        p.set_bulk(&n("branch"), &n("gw2"), Some(1.0));
+        for x in [&a, &g1, &g2, &c] {
+            x.router.set_policy(p.clone());
+        }
+        until_long("the rest through gw1", || a.router.next_hop(&n("public")) == Some(n("gw1"))).await;
+        until_long("bulk through gw2", || a.router.next_hop_class(&n("public"), crate::overlay::BULK) == Some(n("gw2"))).await;
+        until_long("and back", || c.router.next_hop_class(&n("branch"), crate::overlay::BULK) == Some(n("gw2"))).await;
+        assert!(a.router.bulk_differs(&n("public")));
+        a.dial_routed(&n("public")).await.unwrap();
+        c.take_streams(Arc::new(|_from, _kind, _head, mut send: SendStream, mut recv: RecvStream| Box::pin(async move {
+            let got = recv.read_to_end(8 << 20).await.unwrap();
+            write_head(&mut send, serde_json::json!({ "len": got.len() })).await.unwrap();
+            send.finish().unwrap();
+        })));
+        // the first bulk stream dials bulk's own link
+        let _ = a.open_stream(&n("public"), "piece", serde_json::json!({})).await;
+        until("a bulk link", || a.routed_bulk_peers().len() == 1).await;
+        let (f1, f2) = (g1.router.counts().0, g2.router.counts().0);
+        let big: Vec<u8> = (0..2_000_000u32).map(|i| (i % 251) as u8).collect();
+        let (mut send, mut recv) = a.open_stream(&n("public"), "piece", serde_json::json!({})).await.unwrap();
+        send.write_all(&big).await.unwrap();
+        send.finish().unwrap();
+        assert_eq!(read_head(&mut recv).await.unwrap(), serde_json::json!({ "len": 2_000_000 }));
+        let (d1, d2) = (g1.router.counts().0 - f1, g2.router.counts().0 - f2);
+        assert!(d2 > 1000 && d1 < 200, "bulk's packets through gw2 ({d2}), not gw1 ({d1})");
+        // the rest still through gw1
+        let f1 = g1.router.counts().0;
+        for _ in 0..20 {
+            a.ping(&n("public")).await.unwrap();
+        }
+        assert!(g1.router.counts().0 - f1 >= 20, "pings through gw1");
+    }
+
+    /// Round 26: two gateways; node control says which one first; when it goes, the other carries
+    /// the same connection on.
+    #[tokio::test]
+    async fn a_gateway_fails_over() {
+        let ca = Ca::new().unwrap();
+        let (a, g1, g2, c) = (node(&ca, "branch"), node(&ca, "gw1"), node(&ca, "gw2"), node(&ca, "public"));
+        for g in [&g1, &g2] {
+            a.dial(g.me(), g.local_addr().unwrap()).await.unwrap();
+            g.dial(&n("public"), c.local_addr().unwrap()).await.unwrap();
+        }
+        // gw2 is the failover (an uplink second: ×100) on every node, as node control gives it
+        let mut p = crate::overlay::Policy::default();
+        p.set(&n("branch"), &n("gw2"), Some(100.0));
+        for x in [&a, &g1, &g2, &c] {
+            x.router.set_policy(p.clone());
+        }
+        until_long("branch to go through gw1", || a.router.next_hop(&n("public")) == Some(n("gw1"))).await;
+        until_long("public to come back through gw1", || c.router.next_hop(&n("branch")) == Some(n("gw1"))).await;
+        a.dial_routed(&n("public")).await.unwrap();
+        a.ping(&n("public")).await.unwrap();
+        // gw1 goes away
+        g1.close_and_wait().await;
+        until_long("branch to go through gw2", || a.router.next_hop(&n("public")) == Some(n("gw2"))).await;
+        until_long("public to come back through gw2", || c.router.next_hop(&n("branch")) == Some(n("gw2"))).await;
+        let mut ok = false;
+        for _ in 0..40 {
+            if tokio::time::timeout(Duration::from_secs(2), a.ping(&n("public"))).await.is_ok_and(|r| r.is_ok()) {
+                ok = true;
+                break;
+            }
+        }
+        assert!(ok, "the routed link carried on through gw2");
+        assert_eq!(a.routed_peers().len(), 1, "the same routed link, not a new one");
     }
 
     /// home dials edge; edge, which dialed nobody, reaches home over the

@@ -252,6 +252,7 @@ class SheetGrid extends CsvGrid {
   xlsx() { this.commit(true); return XlsxOut.write(this.book, this.calc); }
   /* someone else saved: their file, with the cells changed here on top */
   async rebase(bytes) {
+    if (this.edit) this.commit(true);   // a cell being typed in goes in first
     const book = await this.book.constructor.open(bytes), lost = [];
     for (const sh of this.book.sheets) {
       if (!sh.changed.size) continue;

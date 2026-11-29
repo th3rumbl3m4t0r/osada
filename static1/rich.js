@@ -379,6 +379,9 @@ class DocEditor {
       document.execCommand('styleWithCSS', false, false);
     } catch (e) { /* old browser */ }
     this.page.addEventListener('input', () => this.touch());
+    this.composing = false;   // an input method composing: the page is not to be changed under it
+    this.page.addEventListener('compositionstart', () => { this.composing = true; });
+    this.page.addEventListener('compositionend', () => { this.composing = false; });
     this.page.addEventListener('keydown', e => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'k') { e.preventDefault(); this.link(); }
     });
@@ -397,6 +400,7 @@ class DocEditor {
   destroy() { document.removeEventListener('selectionchange', this.onSel); }
 
   touch() {
+    this.rev = (this.rev || 0) + 1;   // a change: what was being saved meanwhile is not all of it
     if (this.dirty) return;
     this.dirty = true;
     if (this.opts.onChange) this.opts.onChange(true);
@@ -414,6 +418,68 @@ class DocEditor {
 
   /* the file, in the format it was opened with */
   text() { return this.opts.format.write(this.page, { font: this.font, size: this.size }); }
+
+  /* ---- saving by itself (edit.js) ---- */
+  get busy() { return this.composing; }
+  /* the page's blocks: its top-level nodes (whitespace between them aside), with a key each that
+     is the same for the same content (the model, Rich.flat, of that block) */
+  blocks(root) {
+    const items = Array.from((root || this.page).childNodes).filter(n => n.nodeType === 1 || (n.nodeType === 3 && /\S/.test(n.nodeValue)));
+    return { items, keys: items.map(n => { const w = document.createElement('div'); w.appendChild(n.cloneNode(true)); return hash53(JSON.stringify(flat(w))); }) };
+  }
+  snapshot() { return { keys: this.blocks().keys }; }
+  file() { return this.text(); }
+  /* someone else saved (theirs: their file read, {html}): their blocks, with the blocks changed
+     here on top (where both changed one, this one). base: {keys} as the two last agreed, keysT
+     or read (that base read back from the file) for comparing with theirs. The blocks kept stay
+     the same nodes, so the cursor stays where it is. Gives the new base. */
+  rebase(theirs, base) {
+    const tpl = document.createElement('template');
+    tpl.innerHTML = theirs.html || '<p><br></p>';
+    const T = this.blocks(tpl.content), M = this.blocks();
+    let keysT = base.keysT;
+    if (!keysT && base.read) { const t2 = document.createElement('template'); t2.innerHTML = base.read.html || ''; keysT = this.blocks(t2.content).keys; }
+    const r = merge3({ keys: base.keys, keysT }, M, T);
+    // where the cursor is, in case its block goes
+    const sel = getSelection(), rng = sel.rangeCount ? sel.getRangeAt(0) : null;
+    let car = null;
+    if (rng && this.page.contains(rng.startContainer) && rng.startContainer !== this.page) {
+      let n = rng.startContainer;
+      while (n && n.parentNode !== this.page) n = n.parentNode;
+      const i = M.items.indexOf(n);
+      if (i >= 0) { const pre = document.createRange(); pre.setStart(n, 0); pre.setEnd(rng.startContainer, rng.startOffset); car = { n, i, off: pre.toString().length }; }
+    }
+    const keep = new Set(r.out), top = this.wrap.scrollTop;
+    for (const n of M.items) if (!keep.has(n)) n.remove();
+    let prev = null;
+    for (const n of r.out) {
+      const next = prev ? prev.nextSibling : this.page.firstChild;
+      if (n !== next) this.page.insertBefore(n, next);
+      prev = n;
+    }
+    if (!this.page.firstChild) this.page.innerHTML = '<p><br></p>';
+    if (car && !car.n.isConnected && r.out.length) this.place(r.out[Math.min(r.at[car.i], r.out.length - 1)], car.off);
+    this.wrap.scrollTop = top;
+    if (r.ours) this.touch(); else this.markSaved();
+    // the new base: theirs, in the page's own form where the page has it
+    const now = this.blocks().keys, same = now.length === r.out.length;
+    return { keys: T.keys.map((k, j) => (same && r.tOut[j] !== undefined ? now[r.tOut[j]] : k)), keysT: T.keys };
+  }
+  /* the cursor into node n, off characters in */
+  place(n, off) {
+    const rg = document.createRange();
+    if (n.nodeType === 3) rg.setStart(n, Math.min(off, n.nodeValue.length));
+    else {
+      const w = document.createTreeWalker(n, NodeFilter.SHOW_TEXT);
+      let t, last = null, left = off;
+      while ((t = w.nextNode())) { last = t; if (left <= t.nodeValue.length) break; left -= t.nodeValue.length; }
+      if (t) rg.setStart(t, left); else if (last) rg.setStart(last, last.nodeValue.length); else rg.setStart(n, 0);
+    }
+    rg.collapse(true);
+    const s = getSelection();
+    s.removeAllRanges();
+    s.addRange(rg);
+  }
 
   /* execCommand only knows sizes 1-7; mark with 7, then set the real size */
   fontSize(pt) {

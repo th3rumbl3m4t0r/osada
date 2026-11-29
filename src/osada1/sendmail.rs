@@ -93,6 +93,7 @@ impl Jmap {
 
 /// Sends `l` from `user`'s mailbox; an error says why not (in words for the page).
 pub async fn send_as(app: &App, user: &User, display: &str, l: &Letter) -> Result<(), String> {
+    crate::activity::record(1, "mail", "mail_sent", &user.username, &l.to, json!(format!("subject {:?}", l.subject.chars().take(120).collect::<String>())), None);
     base(app).ok_or("there is no mail server to send through")?;
     let from = from_address(app, user).ok_or("you have no mailbox to send it from")?;
     let j = Jmap::open(app, user, "openid email").await?;

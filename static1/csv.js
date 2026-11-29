@@ -71,8 +71,55 @@ class CsvGrid {
     return (this.bom ? '\uFEFF' : '') + CSV.stringify(rows, this.delim, this.eol);
   }
 
-  markSaved() { this.saved = this.undos.length; this.delimChanged = false; this.changed(); }
-  get dirty() { return this.undos.length !== this.saved || this.delimChanged; }
+  markSaved() { this.saved = this.undos.length; this.delimChanged = false; this.pending = false; this.changed(); }
+  get dirty() { return this.undos.length !== this.saved || this.delimChanged || !!this.pending; }
+
+  /* ---- saving by itself (edit.js) ---- */
+  get busy() { return !!this.edit; }   // a cell being typed in: nothing changes under it
+  flush() { if (this.edit) this.commit(true); }
+  snapshot() { return this.rows.map(r => r.slice()); }
+  /* stored as it was at undo depth `depth` (typing may have gone on meanwhile) */
+  storedAt(depth) { this.saved = depth; this.delimChanged = false; this.pending = false; this.changed(); }
+  /* someone else saved (text: their file): their rows, with the rows changed here on top; a row
+     both changed goes by cell (where both changed the same cell, the one here). base: the rows
+     as the two last agreed. Gives the new base, their rows. Undo starts again. */
+  rebase(text, base) {
+    if (this.edit) this.commit(true);
+    if (text.startsWith('\uFEFF')) text = text.slice(1);
+    const theirs = CSV.parse(text, this.delim);
+    const key = r => { let n = r.length; while (n && !r[n - 1]) n--; return JSON.stringify(r.slice(0, n)); };
+    const trim = rows => { let n = rows.length; while (n && !rows[n - 1].some(Boolean)) n--; return rows.slice(0, n); };
+    const B = trim(base), M = trim(this.rows), T = trim(theirs);
+    const r = merge3({ items: B, keys: B.map(key) }, { items: M, keys: M.map(key) }, { items: T, keys: T.map(key) }, (b, m, t) => {
+      if (b.length !== m.length || m.length !== t.length) return m;
+      return m.map((mr, i) => {
+        const br = b[i], tr = t[i], o = [];
+        for (let c = 0, w = Math.max(br.length, mr.length, tr.length); c < w; c++) o.push((mr[c] || '') !== (br[c] || '') ? mr[c] || '' : tr[c] || '');
+        return o;
+      });
+    });
+    // the cursor's rows, as data rows, to find them again
+    const dOf = vr => this.view[vr], to = d => (d === undefined ? undefined : d < M.length ? r.at[d] : r.out.length + d - M.length);
+    const cd = to(dOf(this.cur.r)), ad = to(dOf(this.anc.r)), top = this.scroll.scrollTop, left = this.scroll.scrollLeft;
+    const extra = this.rows.length - M.length;   // the grid's own empty rows at the end
+    this.rows = r.out.map(x => x.slice());
+    for (let i = 0; i < extra; i++) this.rows.push([]);
+    for (const row of this.rows) if (row.length > this.ncols) this.ncols = row.length;
+    this.fillWidths();
+    this.undos = [];
+    this.redos = [];
+    this.saved = 0;
+    this.pending = r.ours > 0;
+    this.refresh();
+    const back = d => { const i = d === undefined ? -1 : this.view.indexOf(d); return i >= 0 ? i : Math.min(this.cur.r, Math.max(0, this.view.length - 1)); };
+    this.cur = { r: back(cd), c: this.cur.c };
+    this.anc = { r: back(ad), c: this.anc.c };
+    this.render();
+    this.scroll.scrollTop = top;
+    this.scroll.scrollLeft = left;
+    this.changed();
+    return theirs.map(x => x.slice());
+  }
 
   exec(cmd) {
     if (this.ro) return;

@@ -93,6 +93,8 @@ async fn log(front: &'static str, req: Request, next: Next) -> Response {
         }
     });
     let referer = s(header::REFERER, 300).map(|r| r.split('?').next().unwrap_or("").to_string());
+    // the session its cookie stands for (Round 27): one-way, good or not; a sign-in's answer starts one
+    let sid = crate::activity::sid_in(h);
     let mut ev = json!({
         "front": front,
         "host": host,
@@ -104,6 +106,7 @@ async fn log(front: &'static str, req: Request, next: Next) -> Response {
         "referer": referer,
     });
     let resp = next.run(req).await;
+    ev["sid"] = sid.or_else(|| crate::activity::sid_set(resp.headers())).map_or(Value::Null, Value::from);
     ev["status"] = Value::from(resp.status().as_u16());
     ev["bytes"] = resp.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).map(Value::from).unwrap_or(Value::Null);
     ev["ms"] = Value::from((start.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0);
