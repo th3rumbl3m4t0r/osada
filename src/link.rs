@@ -248,7 +248,7 @@ impl Link {
         let mut invite_client = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(invite).map_err(err)?));
         invite_client.transport_config(transport);
 
-        let mut endpoint = Endpoint::server(server, addr).map_err(err)?;
+        let mut endpoint = Endpoint::new(quinn::EndpointConfig::default(), Some(server), udp_socket(addr).map_err(err)?, Arc::new(quinn::TokioRuntime)).map_err(err)?;
         endpoint.set_default_client_config(client);
 
         // the routed endpoint (Round 26): the same certificates, packets through other nodes; no
@@ -1249,6 +1249,42 @@ async fn read_frame(recv: &mut RecvStream) -> Result<Frame, LinkError> {
     let mut body = vec![0u8; len];
     recv.read_exact(&mut body).await.map_err(err)?;
     serde_json::from_slice(&body).map_err(err)
+}
+
+/// The UDP buffers a link's socket asks for (Round 29): with the default (208 KiB on Linux) the
+/// kernel dropped packets of fast transfers (UdpRcvbufErrors), and a routed link carried a third
+/// of what it could. The kernel caps them at net.core.rmem_max / wmem_max: osada-setup raises
+/// those (/etc/sysctl.d/60-osada.conf).
+pub const UDP_BUFFER: usize = 8 << 20;
+
+/// A UDP socket bound to `addr` with [`UDP_BUFFER`] asked for; says so when the kernel gives less.
+fn udp_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    let socket = std::net::UdpSocket::bind(addr)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = socket.as_raw_fd();
+        let mut got = Vec::new();
+        for opt in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+            let want = UDP_BUFFER as libc::c_int;
+            // SAFETY: setsockopt/getsockopt on a socket this function owns, with an int of the right size
+            unsafe {
+                libc::setsockopt(fd, libc::SOL_SOCKET, opt, &want as *const _ as *const libc::c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+                let mut have: libc::c_int = 0;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                libc::getsockopt(fd, libc::SOL_SOCKET, opt, &mut have as *mut _ as *mut libc::c_void, &mut len);
+                got.push(have as usize);
+            }
+        }
+        // Linux reports twice what it keeps for its own bookkeeping
+        if got.iter().any(|g| *g < UDP_BUFFER) {
+            eprintln!(
+                "link: the UDP buffers of {addr} are {} KiB to receive and {} KiB to send (asked {} KiB): fast transfers lose packets; raise net.core.rmem_max and net.core.wmem_max to {UDP_BUFFER} (osada-setup writes /etc/sysctl.d/60-osada.conf)",
+                got[0] / 1024, got[1] / 1024, UDP_BUFFER / 1024
+            );
+        }
+    }
+    Ok(socket)
 }
 
 #[cfg(test)]

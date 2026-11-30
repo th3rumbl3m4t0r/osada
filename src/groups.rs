@@ -26,7 +26,6 @@ use std::{
     task::{Context, Poll},
 };
 
-use futures_util::future::BoxFuture;
 use reed_solomon_erasure::galois_8::ReedSolomon;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -227,27 +226,42 @@ impl Ctx {
         let mut whole = Sha256::new();
         let mut stripes = Vec::new();
         let mut size = 0u64;
-        let mut buf = vec![0u8; full];
+        // several stripes on their way at once (Round 29: one at a time, a mirror member 48 ms away
+        // held writes to about 9 MB/s): up to 32 MiB of stripes, 2 to 16 of them
+        let in_flight = (32 * SHARD / full).clamp(2, 16);
+        let mut pending = futures_util::stream::FuturesOrdered::new();
+        let (mut next, mut read_all) = (0usize, false);
         loop {
-            let mut got = 0;
-            while got < full {
-                let n = r.read(&mut buf[got..]).await.map_err(|e| e.to_string())?;
-                if n == 0 {
+            while !read_all && pending.len() < in_flight {
+                let mut buf = vec![0u8; full];
+                let mut got = 0;
+                while got < full {
+                    let n = r.read(&mut buf[got..]).await.map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        break;
+                    }
+                    got += n;
+                }
+                if got == 0 && next > 0 {
+                    read_all = true;
                     break;
                 }
-                got += n;
+                buf.truncate(got);
+                whole.update(&buf);
+                size += got as u64;
+                let i = next;
+                next += 1;
+                read_all = got < full;
+                pending.push_back(async move { (self.put_stripe(i, salt, &buf, enc).await, got) });
             }
-            if got == 0 && !stripes.is_empty() {
-                break;
-            }
-            whole.update(&buf[..got]);
-            size += got as u64;
-            stripes.push(self.put_stripe(stripes.len(), salt, &buf[..got], enc).await?);
-            if let Some(t) = tr {
-                t.moved(got as u64);
-            }
-            if got < full {
-                break;
+            match futures_util::StreamExt::next(&mut pending).await {
+                Some((stripe, got)) => {
+                    stripes.push(stripe?);
+                    if let Some(t) = tr {
+                        t.moved(got as u64);
+                    }
+                }
+                None => break,
             }
         }
         Ok(Manifest { group: self.name.clone(), size, sha256: hex::encode(whole.finalize()), data: self.group.data, parity: self.group.parity, stripes, enc })
@@ -504,22 +518,35 @@ pub fn usable(sizes: &[u64], data: u8, parity: u8) -> u64 {
     raw / w * data as u64
 }
 
-/// A file kept in a group, read as a file: a stripe at a time, as the reader gets there.
+/// A file kept in a group, read as a file: a stripe at a time, as the reader gets there, the next
+/// few already on their way (Round 29: read-ahead, up to 16 MiB).
 pub struct Reader {
     ctx: Arc<Ctx>,
     m: Arc<Manifest>,
     pos: u64,
     cur: Option<(usize, Arc<Vec<u8>>)>,
-    fut: Option<(usize, BoxFuture<'static, Result<Vec<u8>, String>>)>,
+    ahead: std::collections::VecDeque<(usize, tokio::task::JoinHandle<Result<Vec<u8>, String>>)>,
 }
 
 impl Reader {
     pub fn new(ctx: Arc<Ctx>, m: Manifest) -> Reader {
-        Reader { ctx, m: Arc::new(m), pos: 0, cur: None, fut: None }
+        Reader { ctx, m: Arc::new(m), pos: 0, cur: None, ahead: Default::default() }
     }
 
     fn full(&self) -> u64 {
         SHARD as u64 * self.m.data as u64
+    }
+
+    fn depth(&self) -> usize {
+        (16 * SHARD / self.full().max(1) as usize).clamp(1, 4)
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        for (_, h) in self.ahead.drain(..) {
+            h.abort();
+        }
     }
 }
 
@@ -542,20 +569,32 @@ impl AsyncRead for Reader {
                     return Poll::Ready(Ok(()));
                 }
             }
-            if self.fut.as_ref().is_none_or(|(i, _)| *i != si) {
-                let (ctx, m) = (self.ctx.clone(), self.m.clone());
-                self.fut = Some((si, Box::pin(async move { ctx.read_stripe(&m, si).await })));
-            }
-            let (_, f) = self.fut.as_mut().expect("a future");
-            match f.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(b)) => {
-                    self.fut = None;
-                    self.cur = Some((si, Arc::new(b)));
+            // what is on its way and not wanted any more (a seek): dropped
+            let depth = self.depth();
+            while self.ahead.front().is_some_and(|(i, _)| *i != si) {
+                if let Some((_, h)) = self.ahead.pop_front() {
+                    h.abort();
                 }
-                Poll::Ready(Err(e)) => {
-                    self.fut = None;
-                    return Poll::Ready(Err(io::Error::other(e)));
+            }
+            let last = self.m.stripes.len();
+            let mut want = self.ahead.back().map_or(si, |(i, _)| i + 1);
+            while self.ahead.len() < depth && want < last {
+                let (ctx, m) = (self.ctx.clone(), self.m.clone());
+                let i = want;
+                self.ahead.push_back((i, tokio::spawn(async move { ctx.read_stripe(&m, i).await })));
+                want += 1;
+            }
+            let Some((_, h)) = self.ahead.front_mut() else {
+                return Poll::Ready(Err(io::Error::other("no such stripe")));
+            };
+            match Pin::new(h).poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(r) => {
+                    self.ahead.pop_front();
+                    match r.map_err(|e| e.to_string()).and_then(|x| x) {
+                        Ok(b) => self.cur = Some((si, Arc::new(b))),
+                        Err(e) => return Poll::Ready(Err(io::Error::other(e))),
+                    }
                 }
             }
         }

@@ -563,6 +563,22 @@ impl Node {
         if changes.is_empty() {
             return Ok(());
         }
+        // what does not pass, in words (Round 29: it was the problems' Debug text)
+        if let Err(problems) = new.check() {
+            // a node taken out is named as it was, and what holds on to it said
+            let mut text = new.explain(&problems);
+            let mut gone = Vec::new();
+            for id in old.nodes.keys().filter(|id| !new.nodes.contains_key(*id)) {
+                if text.contains(&id.0) {
+                    text = text.replace(&id.0, &format!("{} (taken out here)", old.node_label(id)));
+                    gone.push(old.node_label(id));
+                }
+            }
+            if !gone.is_empty() {
+                text.push_str(&format!(". Take {} out of these first (a storage group keeps its files on its other nodes; the files service picks another leader), then remove the node", gone.join(" and ")));
+            }
+            return Err(format!("not saved: {text}"));
+        }
         // the IdP master of / holds the cluster log (Round 14: no voter of its own); moving it moves
         // the cluster log, which is not built yet
         let root = self.root_ou();

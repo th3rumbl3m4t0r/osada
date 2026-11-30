@@ -971,7 +971,7 @@ function signInPage() {
   const to = new URLSearchParams(location.search).get('to');
   const s = win('sign in', form,
     nextUrl() && /^[a-z0-9][a-z0-9._-]{0,31}$/.test(to || '') ? h('p', {}, `to continue to ${to}`) : null,
-    h('p', { class: 'dim' }, 'You sign in at this node only if it keeps your account\'s secrets; it tells you where to go otherwise.'));
+    h('p', { class: 'dim' }, 'Your password is checked by a node that keeps your account\'s secrets (any page of osada gets you there).'));
   s.classList.add('signin');
   $app.append(s);
   // the program names who signs in (OIDC login_hint): filled in, on to the password
@@ -1282,6 +1282,9 @@ async function reloadAdmin(delay) {
 }
 
 async function savePlacement() {
+  // a node that lost its storage role (or got a rule never) while it keeps something: where it goes
+  const stuck = nodeNames().find(id => { const n = admin.draft.nodes[id]; return keptBy(id).some(k => !(n.roles || []).includes('store') || (n.rules || {})[k.dom] === 'never'); });
+  if (stuck && releaseKept(stuck, () => { markDirty(); savePlacement(); })) return;
   try {
     await api('POST', '/api/admin/placement', admin.draft);
     status('node control saved', 'ok');
@@ -1342,6 +1345,116 @@ function nodeLabel(id) {
 // the nodes' ids, in the order of their names
 function nodeNames() {
   return Object.keys(admin.draft.nodes).sort((a, b) => nodeLabel(a).localeCompare(nodeLabel(b)));
+}
+
+// ---- machines (Round 29): the nodes on one machine (osada-setup first --edge makes two: the first
+// node and its edge) shown as one; a node says its machine (a hash of /etc/machine-id) in nodes/info
+let nodesInfo = {};
+function machineKey(id) {
+  const i = nodesInfo[id] || {};
+  return i.machine ? 'm:' + i.machine : 'n:' + id;
+}
+// the machines of these nodes: each { main, ids } (main first: the one with the cluster log, else
+// one that is not an edge)
+function machineGroups(ids) {
+  const d = admin.draft, ov = admin.ov || {};
+  const by = new Map();
+  for (const id of ids) { const k = machineKey(id); if (!by.has(k)) by.set(k, []); by.get(k).push(id); }
+  const rank = id => (ov.voter === id ? 0 : 4) + (((d.nodes[id] || {}).roles || []).includes('edge-http') ? 2 : 0) + (/-edge$/.test(nodeLabel(id)) ? 1 : 0);
+  return [...by.values()].map(list => {
+    const sorted = [...list].sort((a, b) => rank(a) - rank(b) || nodeLabel(a).localeCompare(nodeLabel(b)));
+    return { main: sorted[0], ids: sorted };
+  });
+}
+// why a node does not answer (Round 29): the nodes that reached it directly when it last answered
+// (kept in the browser), and whether they answer now
+const LINKS_SEEN = 'osada-node-links-seen';
+function rememberLinks(info) {
+  let seen = {};
+  try { seen = JSON.parse(localStorage.getItem(LINKS_SEEN) || '{}'); } catch (e) { /* none */ }
+  for (const [id, i] of Object.entries(info || {})) if (i && !i.error && i.routes && i.routes.direct) seen[id] = i.routes.direct;
+  try { localStorage.setItem(LINKS_SEEN, JSON.stringify(seen)); } catch (e) { /* full */ }
+  return seen;
+}
+function whyAway(id, info) {
+  const i = (info || {})[id];
+  if (!i || !i.error) return '';
+  const seen = rememberLinks(info);
+  // what the answering node heard last of it (its announced links), else what this browser saw
+  const via = [...new Set([...(i.last_links || []), ...(seen[id] || []), ...Object.entries(seen).filter(([, d]) => d.includes(id)).map(([x]) => x)])].filter(x => x !== id && admin.draft.nodes[x]);
+  const down = via.filter(x => (info[x] || {}).error), up = via.filter(x => info[x] && !info[x].error);
+  const pub = ((admin.draft.nodes[id] || {}).addrs || []).length;
+  if (down.length && !up.length) return `reached only through ${down.map(nodeLabel).join(' and ')}, which ${down.length > 1 ? 'do' : 'does'} not answer either${pub ? '' : ' (it has no public address)'}`;
+  if (up.length) return `${up.map(nodeLabel).join(' and ')} reached it directly and ${up.length > 1 ? 'answer' : 'answers'}: the node itself, or that link, is down`;
+  return i.error;
+}
+
+function machineMates(id) {
+  const k = machineKey(id);
+  return nodeNames().filter(x => x !== id && machineKey(x) === k);
+}
+
+// ---- what a node keeps, and moving it before its storage goes (Round 29) ---------------------
+// the defaults, OUs' links and always rules that place a collection on the node
+function keptBy(id) {
+  const d = admin.draft, out = [];
+  for (const dom of DOMAINS) if (d.defaults[dom] === id) out.push({ kind: 'default', dom, text: `${dom} (the cluster's default)` });
+  for (const [o, ou] of Object.entries(d.ous || {})) {
+    for (const [dom, l] of Object.entries(ou.links || {})) if (l && l.node === id) out.push({ kind: 'link', ou: Number(o), dom, text: `${dom} of ${pathOf(Number(o))}` });
+  }
+  for (const [dom, r] of Object.entries((d.nodes[id] || {}).rules || {})) if (r === 'always' && dom !== 'ledger') out.push({ kind: 'always', dom, text: `${dom} (its always rule)` });
+  return out;
+}
+// what the node keeps that it no longer may (no storage role, or a rule never): asks where it goes,
+// moves it in the draft and then calls `after` (save, or redraw); the directory of / stays on the
+// node with the cluster log, which then keeps its storage role
+function releaseKept(id, after, cancelled) {
+  const d = admin.draft, ov = admin.ov, n = d.nodes[id];
+  const noStore = !(n.roles || []).includes('store');
+  const items = keptBy(id).filter(k => noStore || (n.rules || {})[k.dom] === 'never');
+  if (!items.length) { if (after) after(); return false; }
+  const root = rootOu();
+  const voterDir = ov.voter === id && items.some(k => k.dom === 'directory' && (k.kind === 'default' || (k.kind === 'link' && k.ou === root)));
+  const movable = items.filter(k => !(voterDir && k.dom === 'directory' && (k.kind === 'default' || k.ou === root)));
+  const may = (x, dom) => x !== id && ((d.nodes[x] || {}).roles || []).includes('store') && ((d.nodes[x].rules || {})[dom] || 'may') !== 'never';
+  const targets = nodeNames().filter(x => movable.every(k => may(x, k.dom)));
+  // the likeliest: where most of the others already are, else a node without public addresses
+  const count = x => DOMAINS.filter(dom => d.defaults[dom] === x).length;
+  const pick = [...targets].sort((a, b) => count(b) - count(a) || ((d.nodes[a].addrs || []).length - (d.nodes[b].addrs || []).length))[0] || '';
+  const sel = select(targets.map(x => [x, nodeLabel(x)]), pick, () => {}, { id: 'kept-to' });
+  const homes = h('p', { class: 'warn', id: 'kept-homes', hidden: true });
+  if (movable.some(k => k.dom === 'files')) {
+    api('GET', '/api/files/stores').then(v => {
+      const here = (v.owners || []).filter(o => !o.store && v.node === id);
+      if (here.length) { homes.hidden = false; homes.textContent = `${here.length} home${here.length > 1 ? 's are' : ' is'} kept on ${nodeLabel(id)}'s disk (${here.slice(0, 5).map(o => o.label).join(', ')}${here.length > 5 ? '…' : ''}): move ${here.length > 1 ? 'them' : 'it'} into a storage group first (files → where each home is kept), or ${here.length > 1 ? 'they stay' : 'it stays'} there.`; }
+    }).catch(() => {});
+  }
+  const msg = h('div', { class: 'msg' });
+  const box = modal(`what ${nodeLabel(id)} keeps`, h('div', { class: 'stack', id: 'kept-dialog' },
+    h('p', {}, `${nodeLabel(id)} keeps `, h('b', {}, items.map(k => k.text).join(', ')), noStore ? '. Without its storage role it cannot keep them.' : '. Its rules no longer let it keep them.'),
+    voterDir ? h('p', { class: 'warn' }, `The directory of / stays on ${nodeLabel(id)}: that node holds the cluster log, and moving the cluster log is not built yet. ${nodeLabel(id)} keeps its storage role for it; ${movable.length ? 'the rest moves' : 'nothing else to move'}.`) : null,
+    movable.length ? h('span', { class: 'lbl' }, `move ${movable.map(k => k.dom).filter((x, i, a) => a.indexOf(x) === i).join(', ')} to`) : null,
+    movable.length ? (targets.length ? sel : h('p', { class: 'bad' }, 'No other node may keep them (storage role, rules): give one storage first.')) : null,
+    homes, msg,
+    h('p', { class: 'dim' }, 'They move by planned handovers once node control is saved: nothing is lost, writes wait a moment. Admin → nodes → changes in progress shows it.')), [
+    h('button', { type: 'button', onclick: () => { box.close(); if (cancelled) cancelled(); } }, 'cancel'),
+    h('button', { type: 'button', class: 'primary', id: 'kept-move', disabled: movable.length && !targets.length, onclick: () => {
+      const to = sel.value;
+      if (movable.length && !to) { msg.className = 'msg bad'; msg.textContent = 'pick a node'; return; }
+      for (const k of movable) {
+        if (k.kind === 'default') d.defaults[k.dom] = to;
+        else if (k.kind === 'link') d.ous[k.ou].links[k.dom].node = to;
+        else if (k.kind === 'always') delete n.rules[k.dom];
+      }
+      if (voterDir && noStore) n.roles = ROLES.filter(r => r === 'store' || (n.roles || []).includes(r));
+      // a node without storage runs no files service
+      if (!(n.roles || []).includes('store') && d.files_service && (d.files_service.nodes || []).includes(id)) { d.files_service.nodes = d.files_service.nodes.filter(x => x !== id); fsTidy(); }
+      box.close();
+      status(movable.length ? `${movable.map(k => k.text).join(', ')} → ${nodeLabel(to)}${voterDir ? `; the directory of / stays on ${nodeLabel(id)}` : ''}` : `the directory of / stays on ${nodeLabel(id)}`, 'ok');
+      if (after) after();
+    } }, movable.length ? 'move them' : 'keep storage for it'),
+  ], { cls: 'pickmodal' });
+  return true;
 }
 
 // ---- module tabs: the files module (osada 0.1's storage limits, nightly backup), proxies, apps ----
@@ -1546,7 +1659,7 @@ function backupsBox() {
 }
 
 // the roles a node has for files (T2), as node control's roles
-const FILE_ROLES = [['store', 'storage', 'keeps files: the files of the OUs placed on it (its files authority)'],
+const FILE_ROLES = [['store', 'storage (all its data)', 'keeps data: the files, and also the directory, wiki, chat, links, mail, calendar and contacts of the OUs placed on it. Unticked: you are asked where what it keeps goes'],
   ['cache', 'cache', 'keeps copies of files fetched through it (an edge); sends one only after home said yes to the very request'],
   ['public-cache', 'external cache', 'keeps public links, the pages and static files for when home is away (as edge1 was in 0.1)']];
 
@@ -1594,6 +1707,8 @@ function filesWhere() {
         if (on) set.add(v); else set.delete(v);
         d.nodes[r.id].roles = ROLES.filter(x => set.has(x));
         markDirty();
+        // Round 29: what it keeps goes elsewhere first (asked now, not at saving)
+        if (v === 'store' && !on) releaseKept(r.id, () => { markDirty(); drawAdmin(); }, () => { d.nodes[r.id].roles = ROLES.filter(x => x === 'store' || d.nodes[r.id].roles.includes(x)); markDirty(); drawAdmin(); });
       } else if (v === 'live') {
         const free = n => backups.some(b => b.name === n) ? free(n.slice(0, 37) + '-2') : n;
         const name = free(('live-' + (r.kind === 'node' ? nodeLabel(r.id) : r.name)).toLowerCase().replace(/[^a-z0-9-]+/g, '-').slice(0, 40));
@@ -1621,7 +1736,7 @@ function filesWhere() {
     id: 'files-where', rows: rows(), sort: null,
     columns: [
       { key: 'name', label: 'where', cell: r => h('span', {}, h('b', {}, r.name), h('span', { class: 'dim' }, ' ' + (r.kind === 'node' ? 'node' : r.kind))) },
-      { key: 'roles', label: 'for files', value: r => r.kind === 'node' ? d.nodes[r.id].roles.filter(x => FILE_ROLES.some(f => f[0] === x)).join(' ') : 'other storage', cell: roleBoxes },
+      { key: 'roles', label: 'roles (storage: all its data)', value: r => r.kind === 'node' ? d.nodes[r.id].roles.filter(x => FILE_ROLES.some(f => f[0] === x)).join(' ') : 'other storage', cell: roleBoxes },
       { key: 'ous', label: 'files of the OUs', value: r => r.kind === 'node' ? ousOf(r.id).join(', ') : '', cell: r => r.kind !== 'node' ? '' : h('span', { class: 'cut', title: ousOf(r.id).join(', ') }, ousOf(r.id).join(', ') || h('span', { class: 'dim' }, '—')) },
       { key: 'holds', label: 'keeps', value: r => holds(r), cell: r => h('span', { class: 'cut', title: holds(r) }, holds(r) || h('span', { class: 'dim' }, r.kind === 'node' && !info[r.id] ? '…' : '—')) },
       { key: 'space', label: 'space', value: r => r.kind === 'node' ? '' : r.s.place, cell: r => {
@@ -2630,7 +2745,8 @@ function nodesTab() {
       sitesHere.length ? 'runs: ' + sitesHere.join(', ') : null, exposed.length ? 'exposes: ' + exposed.join(', ') : null,
       certs.length ? 'issues: ' + certs.join(', ') : null].filter(Boolean).join(' · ') || '—';
   };
-  const rows = () => nodeNames().map(id => ({ id, name: nodeLabel(id), n: d.nodes[id], i: info[id] }));
+  // one machine's nodes together, its main node first (Round 29)
+  const rows = () => machineGroups(nodeNames()).flatMap(g => g.ids.map((id, k) => ({ id, name: nodeLabel(id), n: d.nodes[id], i: info[id], mate: k ? g.main : null })));
   // the node the browser is connected to (an edge relaying to this one, or this one)
   const entry = ov.via || ov.me;
   // the round trip from the node the browser is connected to (Round 19): the answering node's own
@@ -2659,7 +2775,7 @@ function nodesTab() {
   const nodes = grid({
     id: 'nodes',
     columns: [
-      { key: 'name', label: 'node', cell: r => h('span', {}, h('b', {}, r.name), ov.voter === r.id ? h('span', { class: 'pill on', title: 'the IdP master of /: the master of everything in the background' }, ' IdP /') : null, h('div', { class: 'dim', style: 'font-size:smaller' }, r.id)) },
+      { key: 'name', label: 'node', cell: r => h('span', {}, r.mate ? h('span', { class: 'dim', title: `on the same machine as ${nodeLabel(r.mate)}` }, '↳ ') : null, h('b', {}, r.name), r.mate ? h('span', { class: 'pill', title: `the same machine as ${nodeLabel(r.mate)} (its own account and ports)` }, ` with ${nodeLabel(r.mate)}`) : null, ov.voter === r.id ? h('span', { class: 'pill on', title: 'the IdP master of /: the master of everything in the background' }, ' IdP /') : null, h('div', { class: 'dim', style: 'font-size:smaller' }, r.id)) },
       { key: 'link', label: `link (from ${nodeLabel(entry)})`, value: linkText, cell: r => {
         if (r.id === entry) return h('span', {}, h('b', {}, 'you are connected here'), r.id === ov.me ? h('span', { class: 'dim' }, ' · answers') : null);
         const v = rttFrom(r.id), sp = speedFrom(r.id);
@@ -2669,7 +2785,7 @@ function nodesTab() {
       { key: 'modules', label: 'modules', value: r => modulesOf(r.n).map(m => m.label).join(' '), cell: r => h('span', { class: 'row wrap' }, modulesOf(r.n).map(m => h('span', { class: 'pill on' }, m.label))) },
       { key: 'used', label: 'used for', value: r => usedFor(r.id), cell: r => h('span', { class: 'cut', title: usedFor(r.id) }, usedFor(r.id)) },
       { key: 'storage', label: 'storage', type: 'number', value: r => r.i && r.i.storage ? pct(r.i.storage.size - r.i.storage.free, r.i.storage.size) : null,
-        cell: r => !r.i ? h('span', { class: 'dim' }, '…') : r.i.error ? h('span', { class: 'bad', title: r.i.error }, 'no answer') : !r.i.storage ? '—'
+        cell: r => !r.i ? h('span', { class: 'dim' }, '…') : r.i.error ? h('span', { class: 'bad', title: r.i.error }, 'no answer: ' + whyAway(r.id, info)) : !r.i.storage ? '—'
           : h('span', { class: pct(r.i.storage.size - r.i.storage.free, r.i.storage.size) > 85 ? 'warn' : null }, `${fmtBytes(r.i.storage.size - r.i.storage.free)} of ${fmtBytes(r.i.storage.size)}`) },
       // a node that cannot read its load or memory (home's SELinux domain did not allow it) shows a dash
       { key: 'cpu', label: 'CPU', type: 'number', value: r => r.i && r.i.load && r.i.load.length ? r.i.load[0] / (r.i.cpus || 1) : null,
@@ -2713,7 +2829,9 @@ function nodesTab() {
   // what the nodes say; a part that cannot be drawn says why instead of leaving the cells empty
   const drawInfo = v => {
     info = v;
-    for (const [what, f] of [['nodes', () => nodes.refresh(rows())], ['certificates', () => certs.refresh(certRows())], ['map', () => nodeMap(map, info, ov)], ['transfers', () => drawTransfers(moving, info)]]) {
+    nodesInfo = v;
+    rememberLinks(v);
+    for (const [what, f] of [['nodes', () => nodes.refresh(rows())], ['certificates', () => certs.refresh(certRows())], ['map', () => nodeMap(map, info, ov, null, { focus: admin.mapFocus || '' })], ['transfers', () => drawTransfers(moving, info)]]) {
       try { f(); } catch (e) { console.error(e); status(`${what}: ${e.message}`, 'bad'); }
     }
   };
@@ -2740,20 +2858,25 @@ function nodesTab() {
     ],
     rows: DOMAINS.map(domain => ({ domain })),
   });
-  const secrets = h('div', { class: 'row' }, nodeNames().map(name => h('label', { class: 'row' },
-    check(d.default_secrets.includes(name), on => {
+  // Round 29: every node with IdP (and storage) keeps them, ticked or not (the owner)
+  const idpNode = id => { const r = (d.nodes[id] || {}).roles || []; return r.includes('idp') && r.includes('store'); };
+  const holders = () => nodeNames().filter(id => idpNode(id) || (d.default_secrets || []).includes(id));
+  const secrets = h('div', { class: 'row' }, nodeNames().map(name => h('label', { class: 'row', title: idpNode(name) ? 'it has IdP: it keeps them' : '' },
+    check(idpNode(name) || d.default_secrets.includes(name), on => {
       d.default_secrets = on ? [...d.default_secrets, name].sort() : d.default_secrets.filter(x => x !== name);
       markDirty();
-    }), nodeLabel(name))));
+    }, { disabled: idpNode(name) }), nodeLabel(name))));
   const again = h('button', { type: 'button', onclick: () => api('GET', '/api/admin/nodes/info').then(drawInfo).catch(e => status(e.message, 'bad')) }, 'again');
   return h('div', {},
     win('nodes (click one for its card: name, roles, rules, addresses, disks)', h('p', { class: 'dim', id: 'you-are-here' }, where), nodes.node),
     win('map: the nodes and their links; right-click a node or a link to change what it does', h('div', { class: 'row' }, again,
-      h('span', { class: 'dim' }, 'QUIC links: round trip, measured speed (the first node → the second / back, as the link\'s card says), what it carries now. A line is thicker the more it carries; a node that does not answer is red. Arrows: uplinks, the nodes a node reaches the others through (dashed: failovers). Right-click (or hold) a node for its modules, the default authority, its uplinks and routes; a link for prefer, normal, backup or off; empty space to arrange. Changes go into node control: save it after. Drag nodes about; the wheel zooms.')), map),
+      h('span', { class: 'dim' }, 'QUIC links: round trip, measured speed (the first node → the second / back, as the link\'s card says), what it carries now. A line is thicker the more it carries; a node that does not answer is red. Arrows: uplinks, the nodes a node reaches the others through (dashed: failovers). Right-click (or hold) a node for its modules, the default authority, its uplinks and routes; a link for prefer, normal, backup or off; empty space to arrange. Changes go into node control: save it after. Drag nodes about; the wheel zooms.')),
+      h('div', { class: 'row' }, h('span', { class: 'lbl' }, 'show'), select(mapFocusOptions(), admin.mapFocus || '', v => { admin.mapFocus = v; nodeMap(map, info, ov, null, { focus: v }); }, { id: 'map-focus' }),
+        h('span', { class: 'dim' }, 'a module or storage group: only the nodes it is on, and those on the way to them (dashed)')), map),
     win('changes in progress: data moving between nodes (backups, storage groups filled or repaired, files moved; the last ten minutes too)', moving),
     win('certificates for the public names (one node runs ACME for each, Let\'s Encrypt; the others get copies)', certs.node,
       h('p', { class: 'dim' }, 'For the names the edges answer: osada\'s own (its pages, sign-in, files) and proxies. A site with a certificate of its own (web) needs none here. The names\' DNS must point at the edges (dns) before the issuer can get it.')),
-    win('where secrets are kept', h('p', {}, 'Every node with IdP keeps the secrets (password hashes, second factors): ', h('b', { id: 'secrets-on' }, (d.default_secrets || []).map(nodeLabel).join(', ') || 'none'), '.'),
+    win('where secrets are kept', h('p', {}, 'Every node with IdP keeps the secrets (password hashes, second factors): ', h('b', { id: 'secrets-on' }, holders().map(nodeLabel).join(', ') || 'none'), '.'),
       h('p', { class: 'dim' }, 'Give a node IdP (its card) and it keeps them, signs people in and signs their tokens, also while the others are away; take IdP off and it erases its copy. An OU may name its own (IdP tab: tier 0 on a few nodes). Which node is the master of each module for each OU: the IdP tab and each module\'s tab.')));
 }
 
@@ -3042,7 +3165,9 @@ function markMapTransfers(info) {
   const by = {};
   for (const t of allTransfers(info)) {
     if (t.finished || !t.from || !t.to || t.from === t.to) continue;
-    const id = [t.from, t.to].sort().join('~');
+    const [ra, rb] = [mapRep[t.from] || t.from, mapRep[t.to] || t.to];
+    if (ra === rb) continue;
+    const id = [ra, rb].sort().join('~');
     (by[id] = by[id] || []).push(`⇄ ${t.total ? Math.round(100 * t.done / t.total) + ' % ' : ''}${fmtRate(t.rate)}`);
   }
   g.edges().forEach(e => {
@@ -3358,7 +3483,14 @@ function linkMenu(a, b, redraw) {
     { label: 'prefer: taken before other ways', on: cur === 'prefer', act: set('prefer') },
     { label: 'normal', on: cur === 'normal', act: set('normal') },
     { label: 'backup: only when there is no other way', on: cur === 'backup', act: set('backup') },
-    { label: 'off: never used, not dialed', on: cur === 'off', danger: true, act: set('off') },
+    { label: 'off: never used, not dialed', on: cur === 'off', danger: true, act: () => {
+      // Round 29: the only link of a node, turned off, stays as the last resort (else the node is cut
+      // off and cannot even learn that the setting changed back): said first
+      const others = x => (((nodesInfo[x] || {}).routes || {}).direct || []).filter(y => y !== a && y !== b && !(d.link_rules || []).some(r => r.use === 'off' && sameLink(r, x, y)));
+      const alone = [a, b].filter(x => nodesInfo[x] && !nodesInfo[x].error && !others(x).length);
+      if (!alone.length) return set('off')();
+      confirmModal('turn the link off', `${alone.map(nodeLabel).join(' and ')} ${alone.length > 1 ? 'have' : 'has'} no other link, so turning it off does not cut ${alone.length > 1 ? 'them' : 'it'} off: the link stays in use as the last resort (other ways first) until there is another. Turn it off anyway?`, set('off'));
+    } },
     { label: `for bulk traffic: ${curBulk || 'as the rest'}`, title: 'Storage group pieces, backups, copies, big files: e.g. a metered line normal for the rest, off for bulk.', sub: [
       { label: 'as the rest', on: !curBulk, act: setBulk(null) },
       { label: 'prefer', on: curBulk === 'prefer', act: setBulk('prefer') },
@@ -3373,23 +3505,165 @@ function linkMenu(a, b, redraw) {
 }
 
 // where the nodes are on the map, kept in the browser (the painter redraws and keeps them)
-const MAP_POS = 'osada-node-map-pos';
-function mapPositions() {
-  try { return JSON.parse(localStorage.getItem(MAP_POS) || '{}'); } catch (e) { return {}; }
+// Round 29: a new key, so that the layout without crossing lines is used once instead of the
+// circle kept before
+const MAP_POS = 'osada-node-map-pos-2';
+function mapPositions(key) {
+  try { return JSON.parse(localStorage.getItem(key || MAP_POS) || '{}'); } catch (e) { return {}; }
 }
-function keepMapPositions(g) {
-  const pos = mapPositions();
+function keepMapPositions(g, key) {
+  const pos = mapPositions(key);
   g.nodes().forEach(x => { pos[x.id()] = { x: Math.round(x.position('x')), y: Math.round(x.position('y')) }; });
-  try { localStorage.setItem(MAP_POS, JSON.stringify(pos)); } catch (e) { /* full */ }
+  try { localStorage.setItem(key || MAP_POS, JSON.stringify(pos)); } catch (e) { /* full */ }
 }
 
-async function nodeMap(box, info, ov, layoutAgain) {
+// the map's "show" (Round 29): all nodes, a module, a storage group
+function mapFocusOptions() {
+  const d = admin.draft;
+  return [['', 'all nodes'], ['files', 'files'], ['directory', 'IdP (directory, sign-in)'], ['wiki', 'wiki'], ['chat', 'chat'], ['mail', 'mail'], ['links', 'links'],
+    ['calendar', 'calendar'], ['contacts', 'contacts'], ['web', 'web (edges, sites)'], ...Object.keys(d.storage_groups || {}).map(g => ['group:' + g, `storage group ${g}`])];
+}
+
+// the nodes a module (or a storage group) is on, and why; and those on the way to them: from where
+// people come in (the edges) and between them, by the routes the nodes report
+function focusNodes(focus, info) {
+  const d = admin.draft, ov = admin.ov;
+  const why = new Map();
+  const add = (id, w) => { if (d.nodes[id]) why.set(id, [...new Set([...(why.get(id) || []), w])]); };
+  const roles = id => new Set((d.nodes[id] || {}).roles || []);
+  if (focus.startsWith('group:')) {
+    const g = (d.storage_groups || {})[focus.slice(6)];
+    (g ? g.nodes : []).forEach(id => add(id, `keeps pieces (${groupKind(g)})`));
+  } else if (focus === 'web') {
+    nodeNames().filter(id => roles(id).has('edge-http')).forEach(id => add(id, 'answers https'));
+    Object.entries(d.modules || {}).filter(([, m]) => m.kind === 'web' && m.node).forEach(([n, m]) => add(m.node, `runs ${n}`));
+  } else {
+    for (const o of ov.ous || []) { const r = o.resolved && o.resolved[focus]; if (r && r.node) add(r.node, `master of ${o.path}`); }
+    if (d.defaults[focus]) add(d.defaults[focus], 'the default');
+    if (focus === 'files') {
+      ((d.files_service || {}).nodes || []).forEach(id => add(id, 'files service'));
+      Object.entries(d.storage_groups || {}).forEach(([g, x]) => x.nodes.forEach(id => add(id, `group ${g}`)));
+      nodeNames().forEach(id => { if (roles(id).has('cache')) add(id, 'cache'); if (roles(id).has('public-cache')) add(id, 'public cache'); });
+      ((ov.settings && ov.settings.backups) || []).filter(b => (b.target || '').startsWith('node:')).forEach(b => add(b.target.slice(5), `backup ${b.name}`));
+    }
+    if (focus === 'directory') { (d.default_secrets || []).forEach(id => add(id, 'keeps the secrets')); if (ov.voter) add(ov.voter, 'the cluster log'); }
+    if (focus === 'mail') nodeNames().filter(id => roles(id).has('edge-mail')).forEach(id => add(id, 'SMTP, IMAP'));
+  }
+  const keep = new Set(why.keys());
+  const entries = focus.startsWith('group:') ? [] : nodeNames().filter(id => roles(id).has(focus === 'mail' ? 'edge-mail' : 'edge-http'));
+  const route = new Set(entries);
+  const via = (a, b) => { const x = ((((info[a] || {}).routes || {}).paths) || []).find(q => q.to === b); return x ? x.hops.slice(0, -1) : []; };
+  for (const a of new Set([...keep, ...entries])) for (const b of keep) if (a !== b) via(a, b).forEach(n => route.add(n));
+  keep.forEach(n => route.delete(n));
+  return { keep, route, why };
+}
+
+// a layout without crossing lines (Round 29): the public machines on an arc above, the others in
+// rows below by their hops from the public ones; each row's order searched for the fewest lines
+// that cross, then pass through a box, then the shortest. Seeded: the same map, the same picture.
+// boxes: [{ id, w, h, pub }], lines: [[a, b]]
+function untangle(boxes, lines) {
+  const ids = boxes.map(b => b.id), by = new Map(boxes.map(b => [b.id, b]));
+  const L = lines.filter(([a, b]) => a !== b && by.has(a) && by.has(b));
+  if (ids.length <= 1) return Object.fromEntries(ids.map(id => [id, { x: 0, y: 0 }]));
+  const W = Math.max(...boxes.map(b => b.w)) + 90, H = Math.max(...boxes.map(b => b.h)) + 120;
+  const adj = new Map(ids.map(id => [id, new Set()]));
+  for (const [a, b] of L) { adj.get(a).add(b); adj.get(b).add(a); }
+  const row = new Map();
+  let q = ids.filter(id => by.get(id).pub);
+  if (!q.length) q = [ids[0]];
+  q.forEach(id => row.set(id, 0));
+  while (q.length) {
+    const next = [];
+    for (const id of q) for (const o of adj.get(id)) if (!row.has(o)) { row.set(o, row.get(id) + 1); next.push(o); }
+    q = next;
+  }
+  const deepest = Math.max(...row.values());
+  ids.forEach(id => { if (!row.has(id)) row.set(id, deepest + 1); });
+  let rows = [];
+  ids.forEach(id => { const r = row.get(id); (rows[r] = rows[r] || []).push(id); });
+  rows = rows.filter(Boolean);
+  // a row of more than 6 wraps (each part a row of its own)
+  rows = rows.flatMap(r => { const out = []; for (let i = 0; i < r.length; i += 6) out.push(r.slice(i, i + 6)); return out; });
+  const place = order => {
+    const pos = {};
+    order.forEach((r, ri) => r.forEach((id, k) => {
+      const n = r.length, t = n > 1 ? k / (n - 1) * 2 - 1 : 0;
+      // an arc: the middle of a row higher, so that a line along the row passes beside its boxes
+      pos[id] = { x: (k - (n - 1) / 2) * W, y: ri * H - (n > 2 ? (1 - t * t) * H * 0.5 : 0) };
+    }));
+    return pos;
+  };
+  const side = (a, b, c) => (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+  const cross = (p1, p2, p3, p4) => {
+    const d1 = side(p3, p4, p1), d2 = side(p3, p4, p2), d3 = side(p1, p2, p3), d4 = side(p1, p2, p4);
+    return d1 * d2 < 0 && d3 * d4 < 0;
+  };
+  // the segment a-b through the box around c (Liang-Barsky)
+  const through = (a, b, c, bx) => {
+    const hw = bx.w / 2 + 12, hh = bx.h / 2 + 12, dx = b.x - a.x, dy = b.y - a.y;
+    let t0 = 0, t1 = 1;
+    for (const [pp, qq] of [[-dx, a.x - (c.x - hw)], [dx, c.x + hw - a.x], [-dy, a.y - (c.y - hh)], [dy, c.y + hh - a.y]]) {
+      if (pp === 0) { if (qq < 0) return false; continue; }
+      const r = qq / pp;
+      if (pp < 0) { if (r > t1) return false; if (r > t0) t0 = r; } else { if (r < t0) return false; if (r < t1) t1 = r; }
+    }
+    return t0 < t1;
+  };
+  const score = pos => {
+    let sc = 0;
+    for (let i = 0; i < L.length; i++) {
+      const [a, b] = L[i];
+      for (let j = i + 1; j < L.length; j++) {
+        const [c, e] = L[j];
+        if (a === c || a === e || b === c || b === e) continue;
+        if (cross(pos[a], pos[b], pos[c], pos[e])) sc += 1000;
+      }
+      for (const c of ids) if (c !== a && c !== b && through(pos[a], pos[b], pos[c], by.get(c))) sc += 400;
+      sc += Math.hypot(pos[a].x - pos[b].x, pos[a].y - pos[b].y) / W;
+    }
+    return sc;
+  };
+  let seed = 7;
+  for (const id of ids) for (let i = 0; i < id.length; i++) seed = (seed * 31 + id.charCodeAt(i)) >>> 0;
+  const rnd = () => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) / 4294967296;
+  // a start: each row by the mean place of its links in the row above, then swaps that do no worse
+  let best = rows.map(r => [...r].sort());
+  for (let ri = 1; ri < best.length; ri++) {
+    const prev = new Map(best[ri - 1].map((id, k) => [id, k]));
+    const bc = id => { const ks = [...adj.get(id)].filter(o => prev.has(o)).map(o => prev.get(o)); return ks.length ? ks.reduce((x, y) => x + y, 0) / ks.length : best[ri - 1].length / 2; };
+    best[ri].sort((x, y) => bc(x) - bc(y));
+  }
+  let bestS = score(place(best));
+  const movable = best.map((r, i) => i).filter(i => best[i].length > 1);
+  for (let it = 0; it < 3000 && movable.length; it++) {
+    const cand = best.map(r => [...r]);
+    const r = cand[movable[Math.floor(rnd() * movable.length)]];
+    const i = Math.floor(rnd() * r.length);
+    let j = Math.floor(rnd() * (r.length - 1));
+    if (j >= i) j++;
+    [r[i], r[j]] = [r[j], r[i]];
+    const sc = score(place(cand));
+    if (sc <= bestS) { best = cand; bestS = sc; }
+  }
+  const pos = place(best);
+  untangle.last = { crossings: Math.floor(bestS / 1000), score: bestS };
+  return pos;
+}
+
+// the nodes' map: admin → nodes (all of them, or what "show" picks), and a module's tab
+// (opts.focus): one box a machine (Round 29), the links between them, the painter's menus
+let mapRep = {};
+async function nodeMap(box, info, ov, layoutAgain, opts = {}) {
   let cy;
   try { cy = await cytoscapeReady(); } catch (e) { box.replaceChildren(h('p', { class: 'bad' }, e.message)); return; }
   // one map at a time; none drawn into a page that is gone
   if (nodeMapCy) { try { nodeMapCy.destroy(); } catch (e) { /* gone */ } nodeMapCy = null; }
   if (!box.isConnected) return;
+  nodesInfo = info;
   const d = admin.draft;
+  const focus = opts.focus || '';
+  const posKey = MAP_POS + (focus ? ':' + focus : '');
   const links = nodeLinks(info);
   const css = getComputedStyle(document.documentElement);
   const c = (v, dflt) => (css.getPropertyValue(v) || '').trim() || dflt;
@@ -3407,72 +3681,106 @@ async function nodeMap(box, info, ov, layoutAgain) {
     if (cur) out.push(cur);
     return out.map(cut);
   };
-  const nodes = nodeNames().map(id => {
-    const i = info[id] || {}, n = d.nodes[id] || { roles: [], rules: {} };
+  const f = focus ? focusNodes(focus, info) : null;
+  const shown = nodeNames().filter(id => !f || f.keep.has(id) || f.route.has(id));
+  const groups = machineGroups(shown);
+  const rep = {};
+  groups.forEach(g => g.ids.forEach(id => { rep[id] = g.main; }));
+  mapRep = rep;
+  const groupOf = Object.fromEntries(groups.map(g => [g.main, g]));
+  const nodes = groups.map(g => {
+    const id = g.main, i = info[id] || {};
+    const all = g.ids.map(x => d.nodes[x] || { roles: [], rules: {} });
     const up = i.links && i.links.tx_peak_mbit ? `uplink ≈ ${fmtMbit(i.links.tx_peak_mbit)} Mbit/s` : '';
-    const mods = modulesOf(n).map(m => m.label);
-    const lines = [cut(`${nodeLabel(id)}${ov.voter === id ? ' (IdP /)' : ''}`), cut(i.error ? 'no answer' : i.host || ''), ...wrapList(mods, ', '), up ? cut(up) : null,
-      n.no_default_route ? 'no default route' : null].filter(x => x !== null && x !== '');
+    const mods = [...new Set(all.flatMap(x => modulesOf(x).map(m => m.label)))];
+    const why = f ? [...new Set(g.ids.flatMap(x => f.why.get(x) || []))] : [];
+    const onWay = f && !g.ids.some(x => f.keep.has(x));
+    const away = i.error ? whyAway(id, info) : '';
+    const lines = [cut(`${nodeLabel(id)}${ov.voter === id ? ' (IdP /)' : ''}`), ...g.ids.slice(1).map(x => cut(`+ ${nodeLabel(x)}`)), ...(i.error ? ['no answer', ...wrapList(away.split(' '), ' ')] : [cut(i.host || '')]),
+      ...wrapList(mods, ', '), ...(f ? (onWay ? ['(on the way)'] : wrapList(why, '; ')) : []), up ? cut(up) : null,
+      all.some(x => x.no_default_route) ? 'no default route' : null].filter(x => x !== null && x !== '');
     const cols = Math.max(...lines.map(l => l.length), 10);
-    return { data: { id, label: lines.join('\n'), mods: mods.join(', ') || 'none', down: i.error ? 1 : 0, here: id === (ov.via || ov.me) ? 1 : 0, isolated: n.no_default_route ? 1 : 0,
+    return { data: { id, label: lines.join('\n'), mods: mods.join(', ') || 'none', down: g.ids.some(x => (info[x] || {}).error) ? 1 : 0, here: g.ids.includes(ov.via || ov.me) ? 1 : 0,
+      isolated: all.some(x => x.no_default_route) ? 1 : 0, onway: onWay ? 1 : 0, pub: all.some(x => (x.addrs || []).length) ? 1 : 0,
       bw: Math.round(cols * 6.8 + 26), bh: Math.round(lines.length * 14 + 18) } };
   });
-  const known = new Set(nodeNames());
-  const edges = links.filter(l => known.has(l.a) && known.has(l.b)).map(l => {
+  const visible = new Set(shown);
+  // the links, one line a pair of machines (the busiest of the pairs of their nodes)
+  const pairs = new Map();
+  const carried = l => (l.ab['1m'] || 0) + (l.ba['1m'] || 0);
+  for (const l of links) {
+    if (!visible.has(l.a) || !visible.has(l.b) || rep[l.a] === rep[l.b]) continue;
+    const key = [rep[l.a], rep[l.b]].sort().join('~');
+    const cur = pairs.get(key);
+    if (!cur) pairs.set(key, { l, all: [l] });
+    else { cur.all.push(l); if (carried(l) > carried(cur.l)) cur.l = l; }
+  }
+  const linkTitle = l => {
     const rtt = l.rtt.length ? Math.min(...l.rtt) : null;
-    const one = (l.ab['1m'] || 0) + (l.ba['1m'] || 0);
     const line = (from, to, x) => `${nodeLabel(from)} → ${nodeLabel(to)}: ${fmtRate(x['1m'])} (10 min: ${fmtRate(x['10m'])})`;
     const sp = (from, to, m) => m && (m.best || m.mbit_in) > 0
       ? `${nodeLabel(from)} → ${nodeLabel(to)}: ≈ ${fmtMbit(m.best || m.mbit_in)} Mbit/s (${m.mbit_in > 0 ? `measured ${fmtMbit(m.mbit_in)}, ${m.tested ? 'tested ' + new Date(m.tested).toLocaleDateString() : 'from transfers'}` : 'not tested'}${m.seen_in > 0 ? `; seen in traffic ${fmtMbit(m.seen_in)} on ${new Date(m.seen_at).toLocaleString()}` : ''})`
       : `${nodeLabel(from)} → ${nodeLabel(to)}: speed not measured yet (a test runs 5-35 min after a start, then weekly)`;
+    const use = linkUse(l.a, l.b);
+    return [rtt === null ? null : `round trip ${rtt.toFixed(2)} ms (QUIC)`, 'speed (measured):', sp(l.a, l.b, l.speed.ab), sp(l.b, l.a, l.speed.ba),
+      'now:', line(l.a, l.b, l.ab), line(l.b, l.a, l.ba), use === 'normal' ? null : `node control: ${use}`].filter(Boolean).join('\n');
+  };
+  const edges = [...pairs.entries()].map(([key, { l, all }]) => {
+    const [ra, rb] = key.split('~');
+    const rtt = l.rtt.length ? Math.min(...l.rtt) : null;
+    const one = all.reduce((x, y) => x + carried(y), 0);
     // a link carries at least what it carries now (Round 19): the measured speed, or more when
     // traffic (the node's best seen, or this minute) shows more
     const best = (m, x) => Math.max(m ? (m.best || m.mbit_in || 0) : 0, x && x['1m'] ? x['1m'] * 8 / 1e6 : 0);
-    const speeds = [best(l.speed.ab, l.ab), best(l.speed.ba, l.ba)].map(x => x > 0 ? fmtMbit(x) : '?');
+    const fwd = rep[l.a] === ra;
+    const speeds = (fwd ? [best(l.speed.ab, l.ab), best(l.speed.ba, l.ba)] : [best(l.speed.ba, l.ba), best(l.speed.ab, l.ab)]).map(x => x > 0 ? fmtMbit(x) : '?');
     const speedLabel = speeds.every(x => x === '?') ? '' : `≈ ${speeds[0]} / ${speeds[1]} Mbit/s`;
     const use = linkUse(l.a, l.b);
-    return { data: { id: `${l.a}~${l.b}`, source: l.a, target: l.b, use, w: Math.max(1.5, Math.min(12, 1.5 + Math.log10(1 + one * 8 / 1000) * 2.5)),
+    return { data: { id: key, source: ra, target: rb, use, pairs: all.map(x => [x.a, x.b]), w: Math.max(1.5, Math.min(12, 1.5 + Math.log10(1 + one * 8 / 1000) * 2.5)),
       label: [rtt === null ? '' : rtt.toFixed(1) + ' ms', speedLabel, `↔ ${fmtRate(one)}`, use === 'normal' ? '' : use].filter(Boolean).join('\n'),
-      title: [rtt === null ? null : `round trip ${rtt.toFixed(2)} ms (QUIC)`, 'speed (measured):', sp(l.a, l.b, l.speed.ab), sp(l.b, l.a, l.speed.ba),
-        'now:', line(l.a, l.b, l.ab), line(l.b, l.a, l.ba), use === 'normal' ? null : `node control: ${use}`].filter(Boolean).join('\n') } };
+      title: all.map(x => (all.length > 1 ? `${nodeLabel(x.a)} – ${nodeLabel(x.b)}:\n` : '') + linkTitle(x)).join('\n\n') } };
   });
   // links node control has a rule for that are not up: drawn faint, so they can be changed too
   const have = new Set(edges.map(e => e.data.id));
   for (const r of d.link_rules || []) {
-    const [a, b] = [r.a, r.b].sort();
-    if (!known.has(a) || !known.has(b) || have.has(`${a}~${b}`)) continue;
+    if (!visible.has(r.a) || !visible.has(r.b) || rep[r.a] === rep[r.b]) continue;
+    const [a, b] = [rep[r.a], rep[r.b]].sort();
+    if (have.has(`${a}~${b}`)) continue;
     have.add(`${a}~${b}`);
-    edges.push({ data: { id: `${a}~${b}`, source: a, target: b, use: r.use, planned: 1, w: 1.5, label: `${r.use} (not up)`, title: `node control: ${r.use}; no direct link now` } });
+    edges.push({ data: { id: `${a}~${b}`, source: a, target: b, use: r.use, planned: 1, pairs: [[r.a, r.b]], w: 1.5, label: `${r.use} (not up)`, title: `node control: ${r.use}; no direct link now` } });
   }
   // uplinks: an arrow from a node to each node it goes through (the first solid, failovers dashed)
-  for (const id of nodeNames()) {
+  for (const id of shown) {
     (d.nodes[id].uplinks || []).forEach((u, i) => {
-      if (!known.has(u)) return;
-      edges.push({ data: { id: `up:${id}>${u}`, source: id, target: u, kind: 'uplink', rank: i, w: 2, label: i === 0 ? 'uplink' : `failover ${i}`,
+      if (!visible.has(u) || rep[id] === rep[u]) return;
+      edges.push({ data: { id: `up:${id}>${u}`, source: rep[id], target: rep[u], kind: 'uplink', rank: i, w: 2, label: i === 0 ? 'uplink' : `failover ${i}`,
         title: `${nodeLabel(id)} reaches the others through ${nodeLabel(u)}${i ? ` when the ${i === 1 ? 'first is' : i + ' before are'} down` : ' first'}` } });
     });
   }
   const area = h('div', { class: 'node-map-area' });
   area.addEventListener('contextmenu', e => e.preventDefault());
-  const tip = h('pre', { class: 'node-map-tip dim' }, 'Click a link for what it carries each way; right-click a node or a link to change what it does (save node control after).');
+  const tip = h('pre', { class: 'node-map-tip dim' }, f
+    ? `${focus.startsWith('group:') ? 'storage group ' + focus.slice(6) : focus}: ${f.keep.size} node${f.keep.size === 1 ? '' : 's'} with it${f.route.size ? `, ${f.route.size} on the way (dashed)` : ''}. Right-click a node or a link to change what it does (save node control after).`
+    : 'Click a link for what it carries each way; right-click a node or a link to change what it does (save node control after).');
   box.replaceChildren(area, tip);
-  const pos = mapPositions();
+  const pos = mapPositions(posKey);
   const placed = !layoutAgain && nodes.every(x => pos[x.data.id]);
+  const untangled = () => untangle(nodes.map(x => ({ id: x.data.id, w: x.data.bw, h: x.data.bh, pub: x.data.pub })), edges.map(e => [e.data.source, e.data.target]));
   const g = nodeMapCy = cy({
     container: area,
     elements: [...nodes, ...edges],
-    // room for the boxes and the links' labels between them
     layout: placed ? { name: 'preset', positions: x => pos[x.id()], fit: true, padding: 30 }
       : layoutAgain === 'layers' ? { name: 'breadthfirst', directed: true, padding: 30, spacingFactor: 1.4, avoidOverlap: true, nodeDimensionsIncludeLabels: true,
-        roots: nodeNames().filter(id => !(d.nodes[id].uplinks || []).length) }
-      : nodes.length > 2 ? { name: 'circle', padding: 30, avoidOverlap: true, nodeDimensionsIncludeLabels: true, spacingFactor: 1.35 }
-      : { name: 'grid', padding: 30, avoidOverlap: true, avoidOverlapPadding: 120, nodeDimensionsIncludeLabels: true },
+        roots: shown.filter(id => !(d.nodes[id].uplinks || []).length).map(id => rep[id]) }
+      : layoutAgain === 'circle' && nodes.length > 2 ? { name: 'circle', padding: 30, avoidOverlap: true, nodeDimensionsIncludeLabels: true, spacingFactor: 1.35 }
+      : (pp => ({ name: 'preset', positions: x => pp[x.id()], fit: true, padding: 30 }))(untangled()),
     // Round 24: a mouse wheel's notch zooms noticeably (0.3 was slow with many nodes)
     wheelSensitivity: 1.5,
     style: [
       { selector: 'node', style: { shape: 'round-rectangle', width: 'data(bw)', height: 'data(bh)', 'background-color': panel, 'border-width': 2, 'border-color': accent,
         label: 'data(label)', 'text-wrap': 'wrap', 'text-max-width': 240, 'text-valign': 'center', 'text-halign': 'center', color: fg, 'font-size': 11, 'font-family': 'monospace' } },
       { selector: 'node[isolated = 1]', style: { 'border-style': 'dashed' } },
+      { selector: 'node[onway = 1]', style: { 'border-style': 'dashed', 'border-color': dim, color: dim } },
       { selector: 'node[down = 1]', style: { 'border-color': bad, color: bad } },
       { selector: 'node[here = 1]', style: { 'border-width': 4 } },
       { selector: 'edge', style: { width: 'data(w)', 'line-color': dim, 'curve-style': 'bezier', label: 'data(label)', 'text-wrap': 'wrap', 'font-size': 10,
@@ -3496,34 +3804,45 @@ async function nodeMap(box, info, ov, layoutAgain) {
   };
   g.on('select unselect', 'edge', readable);
   g.on('zoom', () => { if (g.edges(':selected').length) readable(); });
-  // a node: what it is, and the paths it takes to the others (Round 26)
+  // a machine: each of its nodes, what it is, the paths it takes to the others (Round 26)
   g.on('tap', 'node', e => {
-    const id = e.target.id(), i = info[id] || {};
-    const r = i.routes || {};
-    const paths = (r.paths || []).filter(p => p.hops.length > 1).map(p => `  → ${nodeLabel(p.to)} through ${p.hops.slice(0, -1).map(nodeLabel).join(', ')}${r.routed && r.routed[p.to] != null ? ` (${r.routed[p.to].toFixed(1)} ms)` : ''}`);
-    tip.textContent = `${nodeLabel(id)}: ${i.error ? 'no answer: ' + i.error : `${i.host || ''}, osada ${i.version || '?'}, load ${i.load && i.load.length ? i.load[0].toFixed(2) : '?'} / ${i.cpus || '?'} CPUs`}\nmodules: ${e.target.data('mods')}`
-      + (paths.length ? `\nthrough other nodes:\n${paths.join('\n')}` : '') + (r.forwarded ? `\npassed on for others: ${r.forwarded} packets` : '');
+    const grp = groupOf[e.target.id()] || { ids: [e.target.id()] };
+    tip.textContent = grp.ids.map(id => {
+      const i = info[id] || {}, r = i.routes || {};
+      const paths = (r.paths || []).filter(p => p.hops.length > 1).map(p => `  → ${nodeLabel(p.to)} through ${p.hops.slice(0, -1).map(nodeLabel).join(', ')}${r.routed && r.routed[p.to] != null ? ` (${r.routed[p.to].toFixed(1)} ms)` : ''}`);
+      const why = f && f.why.get(id) ? `\n${focus}: ${f.why.get(id).join('; ')}` : '';
+      return `${nodeLabel(id)}: ${i.error ? 'no answer: ' + whyAway(id, info) : `${i.host || ''}, osada ${i.version || '?'}, load ${i.load && i.load.length ? i.load[0].toFixed(2) : '?'} / ${i.cpus || '?'} CPUs`}\nmodules: ${modulesOf(d.nodes[id] || { roles: [] }).map(m => m.label).join(', ') || 'none'}${why}`
+        + (paths.length ? `\nthrough other nodes:\n${paths.join('\n')}` : '') + (r.forwarded ? `\npassed on for others: ${r.forwarded} packets` : '');
+    }).join(grp.ids.length > 1 ? '\n\n(the same machine)\n' : '');
   });
-  const redraw = again => { keepMapPositions(g); nodeMap(box, info, ov, again); };
+  const redraw = again => { keepMapPositions(g, posKey); nodeMap(box, info, ov, again, opts); };
   const at = e => { const o = e.originalEvent || {}; return [o.clientX || 0, o.clientY || 0]; };
-  const onNode = e => ctxMenu(...at(e), nodeMenu(e.target.id(), info, redraw));
-  const onEdge = e => ctxMenu(...at(e), linkMenu(e.target.data('source'), e.target.data('target'), redraw));
+  // a machine with several nodes: a menu for each
+  const onNode = e => {
+    const grp = groupOf[e.target.id()];
+    ctxMenu(...at(e), grp && grp.ids.length > 1 ? grp.ids.map(x => ({ label: nodeLabel(x) + (x === grp.main ? '' : ' (the same machine)'), sub: nodeMenu(x, info, redraw) })) : nodeMenu(e.target.id(), info, redraw));
+  };
+  const onEdge = e => {
+    const ps = e.target.data('pairs') || [[e.target.data('source'), e.target.data('target')]];
+    ctxMenu(...at(e), ps.length > 1 ? ps.map(([a, b]) => ({ label: `${nodeLabel(a)} – ${nodeLabel(b)}`, sub: linkMenu(a, b, redraw) })) : linkMenu(ps[0][0], ps[0][1], redraw));
+  };
   g.on('cxttap', 'node', onNode);
   g.on('taphold', 'node', onNode);
-  g.on('cxttap', 'edge', onEdge);
-  g.on('taphold', 'edge', onEdge);
+  g.on('cxttap', 'edge', e => { if (e.target.data('kind') !== 'uplink') onEdge(e); });
+  g.on('taphold', 'edge', e => { if (e.target.data('kind') !== 'uplink') onEdge(e); });
   g.on('cxttap', e => {
     if (e.target !== g) return;
     ctxMenu(...at(e), [
-      { label: 'arrange in a circle', act: () => { localStorage.removeItem(MAP_POS); redraw('circle'); localStorage.removeItem(MAP_POS); } },
-      { label: 'arrange by uplinks (the public ones on top)', act: () => { localStorage.removeItem(MAP_POS); redraw('layers'); } },
+      { label: 'arrange without crossing lines', act: () => { localStorage.removeItem(posKey); redraw('untangle'); } },
+      { label: 'arrange in a circle', act: () => { localStorage.removeItem(posKey); redraw('circle'); } },
+      { label: 'arrange by uplinks (the public ones on top)', act: () => { localStorage.removeItem(posKey); redraw('layers'); } },
       { label: 'fit to the window', act: () => g.fit(undefined, 30) },
     ]);
   });
-  g.on('dragfree', 'node', () => keepMapPositions(g));
+  g.on('dragfree', 'node', () => keepMapPositions(g, posKey));
   markMapTransfers(info);
-  if (layoutAgain) g.one('layoutstop', () => keepMapPositions(g));
-  if (!edges.length) tip.textContent = 'No link has been counted yet: the nodes sample their links every 10 s. Right-click a node to change what it does.';
+  if (layoutAgain) g.one('layoutstop', () => keepMapPositions(g, posKey));
+  if (!edges.length) tip.textContent = shown.length ? 'No link has been counted yet: the nodes sample their links every 10 s. Right-click a node to change what it does.' : (f ? `No node has ${focus} yet.` : 'No nodes.');
 }
 
 // a certificate of node control (D-U26): its host names, the node that runs ACME for it, the copies
@@ -3787,7 +4106,11 @@ function masterTree(domain, label) {
         markDirty(); draw();
       }, { 'data-ou': i, 'data-domain': domain });
       const eff = masterOf(domain, i);
-      return h('tr', {}, h('td', {}, h('code', {}, pathOf(i)), mine && mine.enforced ? h('span', { class: 'pill on', title: 'enforced: what is set below does not count' }, ' enforced') : null),
+      // Round 29: the files of every OU are with home (the files master of /); an OU's own files
+      // master was taken and shown, and nothing went there
+      const unused = domain === 'files' && i !== root;
+      return h('tr', {}, h('td', {}, h('code', {}, pathOf(i)), mine && mine.enforced ? h('span', { class: 'pill on', title: 'enforced: what is set below does not count' }, ' enforced') : null,
+        unused ? h('div', { class: 'warn', style: 'font-size:smaller' }, 'not used: the files of every OU are with the master of / (home); to keep some homes elsewhere, put them in a storage group (files → where each home is kept). ✕ removes it.') : null),
         h('td', {}, sel),
         h('td', {}, eff ? h('span', { class: eff.from === i && mine ? 'ok' : 'dim' }, nodeLabel(eff.node), eff.idp ? ' (the IdP master)' : '') : h('span', { class: 'bad' }, 'none')),
         h('td', {}, i === root ? '' : h('a', { class: 'bad', title: 'goes as the OU above again', onclick: () => { if (ou.links) delete ou.links[domain]; added.delete(i); markDirty(); draw(); } }, '✕')));
@@ -3798,7 +4121,8 @@ function masterTree(domain, label) {
     box.replaceChildren(h('table', { class: 'grid master-tree' },
       h('thead', {}, h('tr', {}, h('th', {}, 'OU'), h('th', {}, `${label} master here`), h('th', {}, 'in effect'), h('th', {}, ''))),
       h('tbody', {}, [root, ...list].map(row))),
-      h('div', { class: 'row' }, h('button', { type: 'button', class: 'master-new', onclick: () => { adder.hidden = false; const inp = adder.querySelector('input'); if (inp) inp.focus(); } }, '+ new'), adder),
+      domain === 'files' ? h('p', { class: 'dim' }, 'Files have one master, the one of / (home): the files service runs there and on the nodes picked below; where each home is kept (its node\'s disk or a storage group) is below too.')
+        : h('div', { class: 'row' }, h('button', { type: 'button', class: 'master-new', onclick: () => { adder.hidden = false; const inp = adder.querySelector('input'); if (inp) inp.focus(); } }, '+ new'), adder),
       h('p', { class: 'dim' }, `Listed: / and the OUs with a ${label} master of their own (${list.length}); every other OU goes as the one above it.`));
   };
   draw();
@@ -3809,7 +4133,11 @@ function masterTree(domain, label) {
 function moduleTab(domain, label, ...extra) {
   const mod = MODULES.find(m => m.domain === domain);
   const tagged = nodeNames().filter(id => hasModule(new Set(admin.draft.nodes[id].roles), admin.draft.nodes[id].rules || {}, mod));
+  // where it is (Round 29): only its nodes and those on the way to them, with the painter's menus
+  const map = h('div', { class: 'node-map', id: 'module-map' }, h('p', { class: 'dim' }, 'asking the nodes…'));
+  api('GET', '/api/admin/nodes/info').then(v => nodeMap(map, v, admin.ov, null, { focus: domain })).catch(e => map.replaceChildren(h('p', { class: 'bad' }, e.message)));
   return h('div', {},
+    win(`${label}: where it is (its nodes, and those on the way to them; right-click to change)`, map),
     win(`${label}: the master node for each OU`, masterTree(domain, label),
       h('p', { class: 'dim' }, tagged.length
         ? `The nodes with ${label} (nodes tab): ${tagged.map(nodeLabel).join(', ')}. The master keeps the OU's ${label} and answers for it; an OU without its own goes as the OU above it, and / as the IdP master. The smaller OU goes first.`

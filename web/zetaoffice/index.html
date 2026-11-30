@@ -14,58 +14,56 @@
 <title>office</title>
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/x11.css">
+<link rel="stylesheet" href="/static/app.css">
 <script src="/static/x11.js"></script>
 <style>
-  html, body { height: 100%; }
-  body { display: flex; flex-direction: column; overflow: hidden; }
-  #topbar { flex: none; }
+  /* Round 29: osada's own look (x11.css and app.css, as its other pages); here only what the office
+     has of its own */
   #topbar .doc { color: var(--fg); font-weight: bold; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 34vw; }
-  #topbar .mark { color: var(--warn, #d80); font-size: 12px; white-space: nowrap; }
-  #topbar .mark.bad { color: var(--bad, #c33); }
-  #topbar .saves { color: var(--fg-dim); font-size: 12px; white-space: nowrap; }
-  #msg { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 30vw; }
-  #msg.dim { color: var(--fg-dim); }
+  .statusbar .mark { color: var(--warn); white-space: nowrap; }
+  .statusbar .mark.bad { color: var(--danger); }
+  #msg { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  #msg.bad { color: var(--danger); }
+  #msg.warn { color: var(--warn); }
+  /* who has it open (Round 29): the number, the list on hover */
+  .present { position: relative; display: inline-flex; align-items: center; gap: 4px; padding: 0 6px; border: 1px solid var(--accent); color: var(--accent); font-size: 11px; cursor: default; white-space: nowrap; }
+  .present svg { width: 12px; height: 12px; fill: currentColor; }
+  .present .present-list { display: none; position: absolute; top: calc(100% + 2px); left: 0; z-index: 150; min-width: 240px; color: var(--fg); }
+  .present:hover .present-list, .present:focus-within .present-list { display: block; }
+  .present-list .body { padding: 4px 8px; }
+  .present-list .who { display: flex; gap: 8px; justify-content: space-between; padding: 2px 0; white-space: nowrap; }
+  .present-list .who .dim { font-size: 11px; }
   /* below the header: LibreOffice's own window */
-  .stage { position: relative; flex: 1; min-height: 0; background: #fff; border-top: 1px solid var(--border); }
+  .stage { position: relative; flex: 1; min-height: 0; background: var(--bg); border-top: 1px solid var(--border); }
   #loading { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; color: var(--fg-dim); background: var(--bg); text-align: center; padding: 20px; }
   /* LibreOffice asks something while it opens the file: its window below, this a line above it */
-  #loading.asking { inset: 0 0 auto 0; flex-direction: row; padding: 6px 12px; gap: 8px; z-index: 5; pointer-events: none; border-bottom: 1px solid var(--fg-dim); color: var(--fg); }
+  #loading.asking { inset: 0 0 auto 0; flex-direction: row; padding: 6px 12px; gap: 8px; z-index: 5; pointer-events: none; border-bottom: 1px solid var(--border); color: var(--fg); background: var(--titlebar); }
   #loading.asking .spinner { display: none; }
   .spinner { width: 46px; height: 46px; border: 6px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin 1.4s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
   /* Qt wants the canvas with this id, no border nor padding (an outline is fine) */
   #qtcanvas { border: 0 none; padding: 0; outline: none; width: 100%; height: 100%; visibility: hidden; display: block; }
-  .toast { position: fixed; right: 14px; bottom: 14px; z-index: 120; max-width: 46ch; padding: 8px 12px; background: var(--bg); color: var(--fg); border: 1px solid var(--accent); box-shadow: 0 2px 10px rgba(0,0,0,.3); opacity: 0; pointer-events: none; transition: opacity .2s; font-size: 13px; }
-  .toast.show { opacity: 1; }
-  .toast.warn { border-color: var(--warn, #d80); }
-  .toast.bad { border-color: var(--bad, #c33); }
-  /* the dialogs, as osada's */
+  /* the dialogs' insides */
   .share-find { flex: 1; min-width: 18em; }
   .share-results { border: 1px solid var(--accent); padding: 4px 8px 8px; margin: 4px 0 8px; }
   td.mono, b.mono { font-family: monospace; }
-  .dlg-back { position: fixed; inset: 0; z-index: 100; background: rgba(0, 0, 0, .45); display: flex; align-items: flex-start; justify-content: center; padding: 12vh 10px 10px; }
-  .dlg { width: 760px; max-width: 100%; max-height: 80vh; display: flex; flex-direction: column; }
-  .dlg > .body { overflow: auto; min-height: 0; padding: 6px 10px; }
-  .dlg-buttons { display: flex; justify-content: flex-end; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--border); }
-  .dlg-x { padding: 0 6px; font-size: 11px; }
+  .dlg > .body { padding: 6px 10px; }
   .dlg .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 6px 0; }
   .dlg .lbl { display: block; margin: 10px 0 3px; }
   .dlg .lbl-in { width: 5em; color: var(--fg-dim); }
-  .dlg input.wide { flex: 1; min-width: 16em; }
+  .dlg input.wide { flex: 1; min-width: 14em; }
   .dlg td.url { word-break: break-all; }
   .dlg td.act { white-space: nowrap; text-align: right; }
   .dlg input.num { width: 6em; }
-  .dim { color: var(--fg-dim); }
 </style>
 </head>
 <body>
 <header id="topbar"><div class="bar">
   <a class="brand" href="/files/home/">osada <small>// office</small></a>
   <span class="doc" id="name">office</span>
-  <span class="mark" id="mark"></span>
-  <span id="msg" class="dim"></span>
+  <span class="present" id="present" hidden tabindex="0" title=""><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5.5" cy="5" r="2.6"/><path d="M0.5 14c0-3 2.2-5 5-5s5 2 5 5z"/><circle cx="11.5" cy="5.5" r="2.2"/><path d="M11.2 9.2c2.5 0 4.3 1.8 4.3 4.8h-3.6c0-1.9-0.3-3.5-1.4-4.7z"/></svg><span id="present-n">2</span>
+    <div class="win present-list"><div class="titlebar">open now</div><div class="body" id="present-list"></div></div></span>
   <span class="spacer"></span>
-  <span class="saves" id="saves" hidden title="what you change goes to osada a moment after you stop typing; what others save there comes in here">saves by itself</span>
   <button type="button" id="saveas" title="a copy in another format (ODF, Word, Excel, PowerPoint, PDF…), next to it or downloaded">save a copy</button>
   <button type="button" id="pdf" title="a PDF of it, next to it or downloaded">PDF</button>
   <button type="button" id="print" title="print it: a PDF of it opens in a tab, print it from there">print</button>
@@ -78,7 +76,13 @@
   <div id="loading"><div class="spinner"></div><div id="loading-text">loading LibreOffice: about 55 MB the first time, kept by the browser after</div></div>
   <canvas id="qtcanvas" contenteditable="true" oncontextmenu="event.preventDefault()" onkeydown="event.preventDefault()"></canvas>
 </div>
-<div id="toast" class="toast"></div>
+<footer class="statusbar">
+  <span class="mark" id="mark"></span>
+  <span id="msg" class="dim"></span>
+  <span class="spacer"></span>
+  <span class="saves" id="saves" hidden title="what you change goes to osada a moment after you stop typing; what others save there comes in here">saves by itself</span>
+</footer>
+<div id="toast" class="win toast" hidden><div class="titlebar"></div><div class="body"></div></div>
 <script src="office.js"></script>
 </body>
 </html>

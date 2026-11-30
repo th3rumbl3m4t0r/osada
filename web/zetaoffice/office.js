@@ -35,6 +35,20 @@ const DIR = '/tmp/office';
 const FILE = DIR + '/file' + (ext ? '.' + ext : '');
 const OUT = DIR + '/out' + (ext ? '.' + ext : '');
 const THEIRS = DIR + '/theirs' + (ext ? '.' + ext : '');
+// the file as it was when this page and osada last agreed (the merge's base), and this page's
+// version read back for a merge (Round 29: no model of the document is taken at a save any more)
+// each under a name of its own: LibreOffice gives a document it read from a path before for that
+// path again, so a base or a read-back under one name was the first one ever
+const dotExt = ext ? '.' + ext : '';
+let baseN = 0, baseAt = '', mineN = 0;
+function keepBase(bytes) {
+  const old = baseAt;
+  baseAt = DIR + '/base-' + (++baseN) + dotExt;
+  FS.writeFile(baseAt, bytes);
+  if (old) { try { FS.unlink(old); } catch (e) { /* gone */ } }
+  return baseAt;
+}
+const mineAt = () => DIR + '/mine-' + (++mineN) + dotExt;
 
 const $ = id => document.getElementById(id);
 const canvas = $('qtcanvas');
@@ -47,13 +61,17 @@ function stopLoading(text, cls) {
   $('loading-text').textContent = text;
   $('loading-text').className = cls || '';
 }
+// as osada's (static1/util.js): a small window, on and then off
 let toastT = null;
 function toast(text, cls) {
   const t = $('toast');
-  t.textContent = text;
-  t.className = 'toast show ' + (cls || '');
+  const bad = cls === 'bad' || cls === 'err';
+  t.querySelector('.titlebar').textContent = bad ? 'error' : cls === 'warn' ? 'note' : 'ok';
+  t.querySelector('.titlebar').className = 'titlebar' + (bad ? ' bad' : '');
+  t.querySelector('.body').textContent = text;
+  t.hidden = false;
   clearTimeout(toastT);
-  toastT = setTimeout(() => { t.className = 'toast'; }, 5000);
+  toastT = setTimeout(() => { t.hidden = true; }, bad ? 6000 : 4000);
 }
 
 $('name').textContent = name || 'office';
@@ -79,11 +97,45 @@ function ask(cmd, args) {
   });
 }
 
-// LibreOffice's module: its files next to this page
+// LibreOffice's module: its files next to this page (as full URLs: its threads start from a Blob,
+// below, which nothing is relative to)
+const here = p => new URL(p, location.href).href;
+/* LibreOffice's look as osada's (Round 30): osada's colours (x11.css: night or day, its panels,
+   text, borders, the accent) as LibreOffice's theme, dark icons by night. Set where LibreOffice
+   reads them as it starts, its user profile: Round 29 set them once it ran, and they did nothing.
+   The document itself stays white: a file's own black text would vanish on a dark page. */
+function lookXcu() {
+  const day = document.documentElement.classList.contains('theme-day');
+  const st = getComputedStyle(document.documentElement);
+  const D = day ? { bg: 0xccd2da, panel: 0xdbe0e6, 'panel-2': 0xe9edf1, fg: 0x1f262e, 'fg-dim': 0x5a636f, border: 0xa6afbb, accent: 0x3b8a3e }
+    : { bg: 0x17110c, panel: 0x201810, 'panel-2': 0x281f16, fg: 0xddd2c4, 'fg-dim': 0x8c7f6d, border: 0x4a3c2d, accent: 0x3b8a3e };
+  const c = n => { const m = /^#([0-9a-f]{6})$/i.exec(st.getPropertyValue('--' + n).trim()); return m ? parseInt(m[1], 16) : D[n]; };
+  const item = (path, name, value) => `<item oor:path="${path}"><prop oor:name="${name}" oor:op="fuse"><value>${value}</value></prop></item>`;
+  const scheme = day ? 'COLOR_SCHEME_LIBREOFFICE_LIGHT' : 'COLOR_SCHEME_LIBREOFFICE_DARK';
+  const colours = {
+    WindowColor: c('panel'), FaceColor: c('panel'), BaseColor: day ? c('panel-2') : c('bg'), ButtonColor: c('panel-2'),
+    MenuBarColor: c('panel'), MenuColor: c('panel'), AppBackground: c('bg'),
+    WindowTextColor: c('fg'), ButtonTextColor: c('fg'), MenuTextColor: c('fg'), MenuBarTextColor: c('fg'),
+    DisabledColor: c('panel'), DisabledTextColor: c('fg-dim'), InactiveColor: c('panel-2'), InactiveTextColor: c('fg-dim'),
+    ShadowColor: c('border'), SeparatorColor: c('border'), MenuBorderColor: c('border'), ActiveBorderColor: c('border'), InactiveBorderColor: c('border'),
+    AccentColor: c('accent'), ActiveColor: c('accent'), ActiveTextColor: 0xffffff, MenuHighlightColor: c('accent'), MenuHighlightTextColor: 0xffffff,
+    MenuBarHighlightColor: c('accent'), MenuBarHighlightTextColor: 0xffffff,
+  };
+  return '<?xml version="1.0" encoding="UTF-8"?>\n<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n' +
+    item('/org.openoffice.Office.Common/Appearance', 'ApplicationAppearance', day ? 1 : 2) +
+    item('/org.openoffice.Office.Common/Appearance', 'LibreOfficeTheme', 1) +
+    item('/org.openoffice.Office.Common/Misc', 'SymbolStyle', day ? 'colibre' : 'colibre_dark') +
+    item('/org.openoffice.Office.UI/ColorScheme', 'CurrentColorScheme', scheme) +
+    Object.entries(colours).map(([k, v]) => item(`/org.openoffice.Office.UI/ColorScheme/ColorSchemes/org.openoffice.Office.UI:ColorScheme['${scheme}']/${k}`, 'Color', v)).join('') +
+    '\n</oor:items>\n';
+}
 var Module = {
   canvas,
-  uno_scripts: ['./zeta.js', './office_merge.js', './office_thread.js'],
-  locateFile: (p, prefix) => (prefix || '') + p,
+  preRun: [() => {
+    try { FS.mkdirTree('/instdir/user'); FS.writeFile('/instdir/user/registrymodifications.xcu', lookXcu()); } catch (e) { console.warn('office: its look', e); }
+  }],
+  uno_scripts: [here('./zeta.js'), here('./office_merge.js'), here('./office_thread.js')],
+  locateFile: p => here(p),
   // LibreOffice stopped (a crash in WebAssembly): say so, answer what waits, keep the page as it is
   onAbort: what => {
     if (dead) return;
@@ -105,7 +157,21 @@ async function call(method, url, body, headers) {
 /* ---- the editing in the files log (Round 27): one line when it opens, one when it closes ---- */
 const edit = { id: null, stopped: false };
 const mine = () => (edit.id ? { 'x-edit-id': edit.id } : {});
-const opened = () => (local ? Promise.resolve() : call('POST', '/api/edit/open', { loc, path }).then(r => { if (!edit.stopped) edit.id = r.id; }).catch(() => {}));
+// who has it open (Round 29): with someone else, the number of people; their list on hover
+const clock = ms => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+function present(who) {
+  const box = $('present');
+  const list = Array.isArray(who) ? who : [];
+  if (list.length < 2) { box.hidden = true; return; }
+  $('present-n').textContent = String(list.length);
+  $('present-list').replaceChildren(...list.map(w => el('div', { class: 'who' },
+    el('span', {}, el('b', { text: w.user }), w.me ? el('span', { class: 'dim', text: ' (you)' }) : null),
+    el('span', { class: 'dim', text: `${w.view ? 'looking' : 'editing'} since ${clock(w.since)}${w.windows > 1 ? `, ${w.windows} windows` : ''}` }))));
+  box.title = list.map(w => w.user + (w.me ? ' (you)' : '')).join(', ');
+  box.hidden = false;
+  if (window.officeTest) window.officeTest.who = list;
+}
+const opened = () => (local ? Promise.resolve() : call('POST', '/api/edit/open', { loc, path, view: readOnly }).then(r => { if (!edit.stopped) { edit.id = r.id; present(r.who); } }).catch(() => {}));
 function closed() {
   if (!edit.id) return;
   const body = JSON.stringify({ id: edit.id });
@@ -113,9 +179,11 @@ function closed() {
   if (navigator.sendBeacon) navigator.sendBeacon('/api/edit/close', new Blob([body], { type: 'text/plain' }));
   fetch('/api/edit/close', { method: 'POST', keepalive: true, credentials: 'same-origin', headers: { 'x-shelf': '1', 'content-type': 'text/plain' }, body }).catch(() => {});
 }
-setInterval(() => { if (edit.id) call('POST', '/api/edit/alive', { id: edit.id }).then(r => { if (r && r.known === false && !edit.stopped) { edit.id = null; opened(); } }).catch(() => {}); }, 60000);
+// still here, and who else is (every 15 s: the list stays fresh)
+const alive = () => { if (edit.id) call('POST', '/api/edit/alive', { id: edit.id }).then(r => { if (r && r.known === false && !edit.stopped) { edit.id = null; opened(); } else if (r) present(r.who); }).catch(() => {}); };
+setInterval(alive, 15000);
 window.addEventListener('pagehide', closed);
-window.addEventListener('pageshow', e => { if (e.persisted && !edit.id && !readOnly) opened(); });
+window.addEventListener('pageshow', e => { if (e.persisted && !edit.id) opened(); });
 
 async function fetchFile() {
   if (local) { const r = await local.read(token); return { bytes: new Uint8Array(r.bytes), etag: r.etag }; }
@@ -143,7 +211,9 @@ async function putRaw(list, bytes, how) {
 }
 
 /* ---- saving by itself ---- */
-const PAUSE = 1500, LONGEST = 20000, TICK = 1000, LOOK = 5000;
+// Round 29: saving stops LibreOffice for as long as it takes to make the file (0.3 s for 3000 rows),
+// so it waits for a real pause (2.5 s), at most 30 s, and even then for a second without typing
+const PAUSE = 2500, LONGEST = 30000, TICK = 1000, LOOK = 5000, GAP = 1000;
 let modified = false, saving = false, held = '', firstChange = 0, lastInput = 0, lastLook = 0, told = 0, failed = '';
 let job = Promise.resolve();
 const run = f => (job = job.then(f).then(() => { failed = ''; }, e => { if (e.message !== failed) { say(e.message, 'bad'); } failed = e.message; }));
@@ -160,7 +230,9 @@ async function incoming(why) {
   tlog('incoming', why || '', cur.etag, etag);
   if (cur.etag && cur.etag === etag) return;
   FS.writeFile(THEIRS, cur.bytes);
-  const r = await ask('merge', { path: THEIRS });
+  const mp = mineAt();
+  const r = await ask('merge', { path: THEIRS, mine: mp });
+  try { FS.unlink(mp); } catch (e) { /* not made */ }
   if (!r.ok) {
     // could not be taken in: with nothing changed here their file is opened instead; else this
     // version is kept next to it as a copy, and theirs opened
@@ -177,12 +249,15 @@ async function incoming(why) {
     }
     const rl = await ask('reload', { path: THEIRS });
     if (!rl.ok) throw new Error(rl.error);
+    await ask('base', { path: keepBase(cur.bytes) });
     etag = cur.etag;
     modified = false;
     show();
     if (!st.modified) note(why || 'changed elsewhere: reloaded');
     return;
   }
+  // theirs is what osada has now: the base of the next merge
+  await ask('base', { path: keepBase(cur.bytes), keep: true });
   etag = cur.etag;
   modified = !!r.modified;
   show();
@@ -210,7 +285,8 @@ async function save() {
     tlog('put', w.status, etag, w.data && w.data.etag, p.rev);
     if (w.ok) {
       etag = (w.data && w.data.etag) || etag;
-      const s = await ask('saved', { rev: p.rev });
+      // what osada has now: the base of the next merge (a copy of the file, no model taken)
+      const s = await ask('saved', { rev: p.rev, base: keepBase(FS.readFile(OUT)) });
       modified = !!s.modified;
       firstChange = modified ? Date.now() : 0;
       show();
@@ -233,7 +309,8 @@ async function tick() {
   const now = Date.now();
   if (modified && !readOnly) {
     if (!firstChange) firstChange = now;
-    if (now - lastInput < PAUSE && now - firstChange < LONGEST) return;
+    // a pause in typing first; after the longest wait a short one will do (Round 29: never mid-word)
+    if (now - lastInput < PAUSE && (now - firstChange < LONGEST || now - lastInput < GAP)) return;
     return save();
   }
   firstChange = 0;
@@ -443,6 +520,7 @@ async function start(file) {
   try { f = await file; } catch (err) { stopLoading(err.message, 'bad'); return; }
   try { FS.mkdir(DIR); } catch (err) { /* there */ }
   FS.writeFile(FILE, f.bytes);
+  const firstBase = keepBase(f.bytes);
   etag = f.etag;
   $('loading-text').textContent = `opening ${name}…`;
   let me = null;
@@ -456,11 +534,12 @@ async function start(file) {
   }
   const asks = mayAsk(f.bytes, name);
   const early = setTimeout(() => reveal(asks ? `${name} is encrypted: LibreOffice asks for its password, below` : `opening ${name}… (if LibreOffice asks something, it is below)`), asks ? 0 : 12000);
-  const r = await ask('open', { url: 'file://' + FILE, ro: readOnly, macros, test: location.hash === '#test', user: me ? { name: me.username, mail: me.upn || '' } : null });
+  const look = { theme: document.documentElement.classList.contains('theme-day') ? 'day' : 'night' };
+  const r = await ask('open', { url: 'file://' + FILE, base: firstBase, look, ro: readOnly, macros, test: location.hash === '#test', user: me ? { name: me.username, mail: me.upn || '' } : null });
   clearTimeout(early);
   if (!r.ok) { stopLoading(`LibreOffice cannot open ${name}: ${r.error}`, 'bad'); return; }
   docKind = r.kind;
-  if (!readOnly) opened();
+  opened();
   // share: the owner's (as in osada's file list; a file's own listing does not say whose it is)
   if (!local) call('GET', lsOf(segs.slice(0, -1))).then(l => { if (l && l.owner) $('share').hidden = false; }).catch(() => {});
   // the embedded window takes the canvas's size
@@ -479,7 +558,7 @@ async function start(file) {
 // the tests' hook
 // the tests' log: what the page did (saves, looks, merges), JSON-safe
 const tlog = (...e) => { if (window.officeTest) window.officeTest.log.push(JSON.stringify([Date.now() % 100000, ...e], (k, v) => (typeof v === 'bigint' ? String(v) : v))); };
-if (location.hash === '#test') window.officeTest = { ask, saveNow, merges: [], log: [], get state() { return { modified, saving, held, etag, ready, revealed, macros: macrosAsked, kind: docKind }; } };
+if (location.hash === '#test') window.officeTest = { ask, saveNow, present, merges: [], log: [], get state() { return { modified, saving, held, etag, ready, revealed, macros: macrosAsked, kind: docKind }; } };
 
 $('saveas').onclick = () => saveAsDialog();
 $('pdf').onclick = () => saveAsDialog('pdf');
@@ -520,7 +599,7 @@ function shareDialog() {
   const body = el('div', { class: 'body' }, el('div', { class: 'dim', text: 'loading…' }));
   const close = () => { back.remove(); document.removeEventListener('keydown', esc, true); };
   const esc = e => { if (e.key === 'Escape') { e.preventDefault(); close(); } };
-  const win = el('div', { class: 'win dlg', role: 'dialog' },
+  const win = el('div', { class: 'win dlg wide', role: 'dialog' },
     el('div', { class: 'titlebar' }, el('span', { class: 'grip', text: '::' }), `share ${name}`, el('span', { class: 'spacer' }), el('button', { class: 'dlg-x', text: 'x', title: 'close (esc)', onclick: close })),
     body, el('div', { class: 'dlg-buttons' }, el('button', { class: 'primary', text: 'close', onclick: close })));
   const back = el('div', { class: 'dlg-back', onclick: e => { if (e.target === back) close(); } }, win);
@@ -635,11 +714,22 @@ if (!window.crossOriginIsolated) {
 } else {
   const file = fetchFile();
   file.catch(() => {});
-  const s = document.createElement('script');
-  s.src = 'soffice.js';
-  s.onload = () => Module.uno_main.then(port => { thrPort = port; port.onmessage = e => onThread(e, file); });
-  s.onerror = () => stopLoading('LibreOffice\'s files are not on this site (soffice.js)', 'bad');
-  document.body.appendChild(s);
+  // Round 30: each of LibreOffice's threads is a Web Worker started from soffice.js, which osada
+  // has the browser ask for again each time (a signed-in site: no-cache); LibreOffice waited for
+  // that, a round trip to osada per thread (its first save of a big file starts four: 1 s at
+  // 150 ms). So soffice.js is fetched once, and the page and every thread start from that copy (a
+  // Blob). (Starting the threads before LibreOffice asks for them broke merges: not done.)
+  const begin = src => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.onload = () => Module.uno_main.then(port => { thrPort = port; port.onmessage = e => onThread(e, file); });
+    s.onerror = () => stopLoading('LibreOffice\'s files are not on this site (soffice.js)', 'bad');
+    document.body.appendChild(s);
+  };
+  fetch('soffice.js', { credentials: 'same-origin' }).then(r => (r.ok ? r.blob() : Promise.reject(new Error(r.status)))).then(blob => {
+    Module.mainScriptUrlOrBlob = blob;
+    begin(URL.createObjectURL(blob));
+  }, () => begin('soffice.js'));
 }
 
 }

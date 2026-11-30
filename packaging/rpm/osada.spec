@@ -74,6 +74,17 @@ install -Dm644 -t %{buildroot}%{_datadir}/osada maildot-webmail-*.zip
 %{_datadir}/osada/maildot-webmail-*.zip
 
 %changelog
+* Sun Nov 29 2026 osada <packages@repo.th3rumbl3.com> - 0.3.3-1
+- the common setup (data on nodes without public addresses, a mirror, cache-only edges): sign-in
+  and the admin pages through a files leader that keeps no secrets; node control saved through any
+  node; every node with IdP keeps the passwords; the links' UDP buffers (osada-setup raises the
+  limits); storage groups write several stripes at once and read ahead; a files leader cut off but
+  for one node no longer leaves the service without one; an only link turned off stays the last resort
+- admin: one box a machine on the map, laid out without crossing lines, a map per module; placement
+  problems in words; what a node keeps asked for when its storage goes; why a node does not answer
+- the office: saving no longer reads the whole document (the editor stood still), waits for a pause;
+  who has the file open (a number, the list on hover); osada's look
+
 * Sun Nov 29 2026 osada <packages@repo.th3rumbl3.com> - 0.3.1-1
 - a machine that reaches only one node of the cluster (a private network) joins through it: that
   node passes the join on to the first node; INSTALL.md: such machines, routes through nodes

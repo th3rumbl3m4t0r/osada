@@ -225,6 +225,8 @@ pub enum ClusterError {
 impl fmt::Display for ClusterError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ClusterError::Rejected(Rejected::NodeInUse(n)) => write!(f, "rejected: node {n} still keeps a collection (the directory, sign-in or a chat room): give it time to hand them over, or take its storage role off first"),
+            ClusterError::Rejected(Rejected::Placement(ps)) => write!(f, "rejected: {} problem(s) in node control: {ps:?}", ps.len()),
             ClusterError::Rejected(r) => write!(f, "rejected: {r:?}"),
             ClusterError::Log(e) => write!(f, "{e}"),
             ClusterError::Entry(m) => write!(f, "cluster log: {m}"),

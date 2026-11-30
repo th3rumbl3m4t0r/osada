@@ -45,6 +45,8 @@ struct Edit {
     bytes: u64,
     sid: Option<String>,
     client: Option<String>,
+    /// Only looking (the office opened read only), not editing (Round 29).
+    view: bool,
 }
 
 static EDITS: LazyLock<Mutex<HashMap<String, Edit>>> = LazyLock::new(Mutex::default);
@@ -61,7 +63,7 @@ fn line(op: &str, e: &Edit, why: Option<&str>) {
     let p = format!("/{}", e.path.trim_start_matches('/'));
     let secs = now_ms().saturating_sub(e.started) / 1000;
     let mut ev = json!({
-        "op": op, "user": e.user, "path": p, "how": "editor", "owner": e.owner, "mount": e.mount,
+        "op": op, "user": e.user, "path": p, "how": if e.view { "viewer" } else { "editor" }, "owner": e.owner, "mount": e.mount,
         "sid": e.sid, "client": e.client,
     });
     if op == "close" {
@@ -79,6 +81,8 @@ fn line(op: &str, e: &Edit, why: Option<&str>) {
 struct OpenReq {
     loc: String,
     path: String,
+    #[serde(default)]
+    view: bool,
 }
 
 async fn open(State(app): State<Arc<App>>, user: User, Json(req): Json<OpenReq>) -> Res<Json<Value>> {
@@ -89,7 +93,7 @@ async fn open(State(app): State<Arc<App>>, user: User, Json(req): Json<OpenReq>)
     let r = crate::activity::current();
     let id = crypto::random_token(16);
     let now = now_ms();
-    let e = Edit { user_id: user.id, user: user.username.clone(), owner: t.owner, mount: t.mount, path: t.path.to_string(), started: now, last: now, saves: 0, bytes: 0, sid: r.sid, client: r.client };
+    let e = Edit { user_id: user.id, user: user.username.clone(), owner: t.owner, mount: t.mount, path: t.path.to_string(), started: now, last: now, saves: 0, bytes: 0, sid: r.sid, client: r.client, view: req.view };
     line("open", &e, None);
     let mut m = EDITS.lock().unwrap_or_else(|e| e.into_inner());
     if m.values().filter(|x| x.user_id == user.id).count() >= PER_USER {
@@ -101,7 +105,29 @@ async fn open(State(app): State<Arc<App>>, user: User, Json(req): Json<OpenReq>)
         }
     }
     m.insert(id.clone(), e);
-    Ok(Json(json!({ "id": id })))
+    let who = who_of(&m, &id);
+    Ok(Json(json!({ "id": id, "who": who })))
+}
+
+/// Who has the file of edit `id` open (Round 29), the editor itself too: each person once, with
+/// since when, whether only looking, how many windows, and which is the asker.
+fn who_of(m: &HashMap<String, Edit>, id: &str) -> Vec<Value> {
+    let Some(me) = m.get(id) else { return Vec::new() };
+    let mut by: Vec<(i64, String, u64, bool, u32)> = Vec::new();
+    for e in m.values().filter(|e| e.owner == me.owner && e.mount == me.mount && e.path == me.path) {
+        match by.iter_mut().find(|x| x.0 == e.user_id) {
+            Some(x) => {
+                x.2 = x.2.min(e.started);
+                x.3 &= e.view;
+                x.4 += 1;
+            }
+            None => by.push((e.user_id, e.user.clone(), e.started, e.view, 1)),
+        }
+    }
+    by.sort_by_key(|x| x.2);
+    by.into_iter()
+        .map(|(uid, user, since, view, windows)| json!({ "user": user, "since": since, "view": view, "windows": windows, "me": uid == me.user_id }))
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -118,7 +144,9 @@ async fn alive(user: User, Json(req): Json<IdReq>) -> Json<Value> {
         }
         _ => false,
     };
-    Json(json!({ "known": known }))
+    // who else has it open (Round 29: the office shows them)
+    let who = if known { who_of(&m, &req.id) } else { Vec::new() };
+    Json(json!({ "known": known, "who": who }))
 }
 
 /// As the page goes away: a beacon (text/plain, no x-shelf; the session cookie, SameSite=Lax, only
@@ -166,5 +194,35 @@ pub async fn sweep() {
         for e in gone {
             line("close", &e, Some("the page went away"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn e(uid: i64, user: &str, path: &str, started: u64, view: bool) -> Edit {
+        Edit { user_id: uid, user: user.into(), owner: 1, mount: None, path: path.into(), started, last: started, saves: 0, bytes: 0, sid: None, client: None, view }
+    }
+
+    #[test]
+    fn who_has_a_file_open() {
+        let mut m = HashMap::new();
+        m.insert("a".to_string(), e(1, "alice", "doc.ods", 10, false));
+        m.insert("a2".to_string(), e(1, "alice", "doc.ods", 5, true));
+        m.insert("b".to_string(), e(2, "bob", "doc.ods", 20, true));
+        m.insert("c".to_string(), e(3, "carol", "other.ods", 1, false));
+        let w = who_of(&m, "b");
+        assert_eq!(w.len(), 2, "{w:?}");
+        // the earliest first; one line a person, their windows counted; editing if any window edits
+        assert_eq!(w[0]["user"], "alice");
+        assert_eq!(w[0]["windows"], 2);
+        assert_eq!(w[0]["since"], 5);
+        assert_eq!(w[0]["view"], false);
+        assert_eq!(w[0]["me"], false);
+        assert_eq!(w[1]["user"], "bob");
+        assert_eq!(w[1]["me"], true);
+        assert_eq!(w[1]["view"], true);
+        assert!(who_of(&m, "nobody").is_empty());
     }
 }

@@ -251,6 +251,23 @@ try:
     c = content(data)
     check("... the file has both, the formula too", "one from elsewhere" in c and "four from elsewhere" in c and "of:=[.C1]*2" in c, c[-800:])
 
+    # ---- Round 29: a big sheet saves without the document's model read; who has it open ----
+    ev(b, """(() => { const sh = doc.getSheets().getByIndex(0); const rows = []; for (let y = 0; y < 3000; y++) { const r = []; for (let x = 0; x < 12; x++) r.push('r' + y + 'c' + x); rows.push(r); } sh.getCellRangeByPosition(0, 10, 11, 3009).setDataArray(rows); return 1; })()""")
+    check("Round 29: a big sheet saved by itself", b.wait("window.officeTest.state.modified", 10) and settled(b, 90), b.js("JSON.stringify(window.officeTest.state)"))
+    t_model = ev(b, "(() => { const t = Date.now(); OM.model(doc); return Date.now() - t; })()")
+    t_pack = b.js("(async () => { const t = Date.now(); await window.officeTest.ask('pack', {to: '/tmp/office/t29.ods'}); return Date.now() - t; })()")
+    print(f"  the big sheet (3000 x 12): the document's model {t_model} ms (read at every save before Round 29), the file made {t_pack} ms")
+    check("Round 29: saving reads no model (the file alone)", isinstance(t_pack, (int, float)) and isinstance(t_model, (int, float)), (t_model, t_pack))
+    st = elsewhere(b, "test.ods", "two", "two from elsewhere")
+    came = b.wait("window.officeTest.ask('eval', {code: \"doc.getSheets().getByIndex(0).getCellRangeByName('B1').getString()\"}).then(r => r.value === 'two from elsewhere')", 90)
+    check("Round 29: their change into the big sheet, merged against the saved file", st == 200 and came, ev(b, "doc.getSheets().getByIndex(0).getCellRangeByName('B1').getString()"))
+    check("... the big sheet kept", ev(b, "doc.getSheets().getByIndex(0).getCellRangeByName('L3010').getString()") == "r2999c11")
+    two = b.js("fetch('/api/edit/open', {method: 'POST', headers: {'content-type': 'application/json', 'x-shelf': '1'}, body: JSON.stringify({loc: 'home', path: '/test.ods'})}).then(r => r.json())")
+    check("Round 29: a second window of the same person: one person, two windows", two and len(two.get("who", [])) == 1 and two["who"][0]["windows"] == 2 and two["who"][0]["me"], two)
+    b.js("window.officeTest.present([{user: 'admin', since: Date.now() - 60000, view: false, windows: 1, me: true}, {user: 'bob', since: Date.now(), view: true, windows: 1, me: false}])")
+    check("Round 29: two people: the number, the list on hover", b.js("!document.getElementById('present').hidden && document.getElementById('present-n').textContent === '2' && document.getElementById('present-list').textContent.includes('bob') && document.getElementById('present-list').textContent.includes('looking') && document.getElementById('present-list').textContent.includes('(you)')"), b.js("document.getElementById('present').outerHTML.slice(0, 600)"))
+    check("Round 29: osada's look: its app.css, the status bar, the toast as a window", b.js("!!document.querySelector('link[href=\"/static/app.css\"]') && !!document.querySelector('footer.statusbar #mark') && document.getElementById('toast').classList.contains('win')"))
+
     # a presentation, made here by LibreOffice (two slides, a text box each), saved to osada
     made = b.js("""window.officeTest.ask('eval', {code: `(() => {
       const P = (Name, Value) => new css.beans.PropertyValue({ Name, Value });

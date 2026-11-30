@@ -62,6 +62,8 @@ const AGE: Duration = Duration::from_secs(30);
 const QUEUE: usize = 4096;
 /// What a hop costs beside its round trip (ms): of two paths alike, the one with fewer hops.
 const HOP: f64 = 1.0;
+/// The factor of a link turned off that is the only one of a node (Round 29): above any failover.
+const LAST_RESORT: f64 = 1e8;
 
 /// A node's id as the packets carry it: the first 8 bytes of its id's SHA-256.
 pub type Hash = [u8; 8];
@@ -183,6 +185,9 @@ struct State {
     /// A stream per next hop, for packets a datagram cannot carry.
     tunnels: HashMap<NodeId, tokio::sync::mpsc::Sender<Bytes>>,
     lsas: HashMap<NodeId, (Lsa, Instant)>,
+    /// The last announcement of a node that is gone (aged out), with when it came (Round 29): whom it
+    /// linked to, so the admin pages can say why it is away (its only way was through a node down).
+    gone: HashMap<NodeId, (Vec<String>, Instant)>,
     policy: Policy,
     /// per class of traffic
     next: [HashMap<Hash, NodeId>; CLASSES],
@@ -327,6 +332,15 @@ impl Router {
         g
     }
 
+    /// A node no longer announced: whom it linked to when it last was, and how long ago that is.
+    pub fn last_links(&self, id: &NodeId) -> Option<(Vec<String>, Duration)> {
+        let st = self.st();
+        if st.lsas.contains_key(id) {
+            return None;
+        }
+        st.gone.get(id).map(|(p, at)| (p.clone(), at.elapsed()))
+    }
+
     /// Packets passed on and dropped since the start.
     pub fn counts(&self) -> (u64, u64) {
         let st = self.st();
@@ -335,7 +349,12 @@ impl Router {
 
     fn recompute(&self, st: &mut State) {
         let now = Instant::now();
-        st.lsas.retain(|_, (_, at)| now.duration_since(*at) < AGE);
+        let aged: Vec<NodeId> = st.lsas.iter().filter(|(_, (_, at))| now.duration_since(*at) >= AGE).map(|(o, _)| o.clone()).collect();
+        for o in aged {
+            if let Some((l, at)) = st.lsas.remove(&o) {
+                st.gone.insert(o, (l.peers.into_iter().map(|(p, _)| p).collect(), at));
+            }
+        }
         // the graph: this node's links as it sees them, the others' as they announce them
         let mut adj: BTreeMap<NodeId, BTreeMap<NodeId, f64>> = BTreeMap::new();
         let mut edge = |a: &NodeId, b: &NodeId, ms: f64| {
@@ -372,7 +391,11 @@ impl Router {
             }
             let first = best.get(&at).and_then(|b| b.1.clone());
             for (to, ms) in adj.get(&at).into_iter().flatten() {
-                let Some(f) = st.policy.of_class(class, &at, to) else { continue };
+                // a link node control turned off is not used, unless it is the only link of one of
+                // its ends (Round 29): then it is the last resort, so that the node is not cut off
+                // and the setting can be put right through it (the cluster log has to reach it)
+                let only = |x: &NodeId| adj.get(x).is_some_and(|m| m.len() == 1);
+                let Some(f) = st.policy.of_class(class, &at, to).or_else(|| (only(&at) || only(to)).then_some(LAST_RESORT)) else { continue };
                 let c = cost + (ms.max(0.05) + HOP) * f;
                 if best.get(to).is_none_or(|b| c < b.0) {
                     let hop = first.clone().or_else(|| Some(to.clone()));
@@ -447,6 +470,7 @@ impl Router {
                 st.names.insert(hash(&p), p);
             }
             st.lsas.insert(origin.clone(), (lsa.clone(), Instant::now()));
+            st.gone.remove(&origin);
             self.recompute(&mut st);
             st.neighbors.iter().filter(|(p, _)| *p != from && **p != origin).map(|(_, c)| c.clone()).collect::<Vec<_>>()
         };

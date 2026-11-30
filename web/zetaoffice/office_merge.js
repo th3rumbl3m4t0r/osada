@@ -585,9 +585,34 @@ const OM = (() => {
   }
   /* theirs (a document loaded hidden) into mine (the one open here): base, the model when the two
      last agreed. Returns the stats: what came in, and the clashes (both changed: mine kept) */
-  function merge(mine, theirs, base) {
+  /* mine's model with what is compared (the keys, a sheet's cells) as mine's file reads back, the
+     objects the merge changes from the document itself; where the two do not line up, the
+     document's own (Round 29) */
+  function aligned(M, R) {
+    if (!R || R.kind !== M.kind) return M;
+    if (M.kind === 'sheet' && R.sheets.length === M.sheets.length) {
+      M.sheets.forEach((sh, i) => {
+        const r = R.sheets[i];
+        if (r.name === sh.name && r.cells.length === sh.cells.length && r.cols === sh.cols) { sh.cells = r.cells; sh.blank = r.blank; sh.widths = r.widths; }
+      });
+    } else if (M.kind === 'text' && R.blocks.length === M.blocks.length) {
+      M.blocks.forEach((b, i) => { if (R.blocks[i].table === b.table) b.key = R.blocks[i].key; });
+    } else if ((M.kind === 'slides' || M.kind === 'draw') && R.slides.length === M.slides.length) {
+      M.slides.forEach((sl, i) => {
+        const r = R.slides[i];
+        if (r.shapes.length !== sl.shapes.length) return;
+        sl.key = r.key;
+        sl.shapes.forEach((sh, j) => { sh.key = r.shapes[j].key; });
+      });
+    }
+    if (R.macros) M.macros = R.macros;
+    return M;
+  }
+  /* mineRead, when given: mine's model as its file reads back (Round 29: base and theirs are read
+     from files, so mine is too, else what a format does not keep exactly looks like a change here) */
+  function merge(mine, theirs, base, mineRead) {
     const stats = { cells: 0, rows: 0, sheets: 0, blocks: 0, slides: 0, shapes: 0, macros: 0, clashes: 0, pasted: false };
-    const M = model(mine), T = model(theirs);
+    const M = aligned(model(mine), mineRead), T = model(theirs);
     if (!base || base.kind !== M.kind || T.kind !== M.kind) throw new Error('nothing to merge with');
     const um = mine.getUndoManager ? mine.getUndoManager() : null;
     if (um) um.enterUndoContext('changes from elsewhere');

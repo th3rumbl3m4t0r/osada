@@ -79,6 +79,23 @@ fn agent(data: &Path) -> Value {
     json!({ "running": alive, "last": v["results"] })
 }
 
+/// The machine this node runs on: the first 16 hex digits of the SHA-256 of /etc/machine-id (none
+/// when it cannot be read).
+fn machine() -> Option<String> {
+    static ONCE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ONCE.get_or_init(machine_now).clone()
+}
+
+fn machine_now() -> Option<String> {
+    use sha2::Digest;
+    let id = read("/etc/machine-id");
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    Some(hex::encode(sha2::Sha256::digest(format!("osada machine {id}").as_bytes()))[..16].to_string())
+}
+
 /// This node's state, for the admin pages.
 pub fn local(data: Option<&Path>) -> Value {
     let load: Vec<f64> = read("/proc/loadavg").split_whitespace().take(3).filter_map(|x| x.parse().ok()).collect();
@@ -87,6 +104,9 @@ pub fn local(data: Option<&Path>) -> Value {
     let storage = data.and_then(fs_of).map(|(size, free)| json!({ "size": size, "free": free }));
     json!({
         "host": read("/proc/sys/kernel/hostname").trim(),
+        // the machine (Round 29): nodes on one (the first node and its edge) are shown as one; a
+        // hash, not the machine id itself
+        "machine": machine(),
         "version": crate::VERSION,
         "uptime": uptime as u64,
         "cpus": std::thread::available_parallelism().map_or(1, |n| n.get()),

@@ -153,8 +153,34 @@ impl fmt::Display for NodeId {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct OuId(pub u64);
+
+/// A number, or one written as a string: an OU's id is a map's key (`ous`, a JSON object), and in
+/// a message of an internally tagged enum (the link's calls) serde buffers it as a string, which
+/// the derived impl refused ("invalid type: string \"1\", expected u64"), so node control could
+/// not be saved through a node other than the voter (Round 29: a files leader in a private network).
+impl<'de> Deserialize<'de> for OuId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = OuId;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("an OU's id: a number")
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<OuId, E> {
+                Ok(OuId(v))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<OuId, E> {
+                u64::try_from(v).map(OuId).map_err(|_| E::custom("an OU's id below 0"))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<OuId, E> {
+                v.parse().map(OuId).map_err(|_| E::custom(format!("an OU's id: {v:?} is not a number")))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
@@ -630,6 +656,73 @@ pub enum Problem {
 }
 
 impl Placement {
+    /// What a source of a placement is, in words.
+    fn source_words(&self, at: &Source) -> String {
+        match at {
+            Source::Always => "its own always rule".into(),
+            Source::Link(o) => format!("a link on OU {}", self.ou_path(*o)),
+            Source::Default => "the cluster's default".into(),
+        }
+    }
+
+    /// Problems in words, for a person (Round 29): node names, the collections, what to do. Those
+    /// of one node and kind (no storage role, barred) come together in one sentence.
+    pub fn explain(&self, problems: &[Problem]) -> String {
+        let mut out: Vec<String> = Vec::new();
+        let mut not_store: BTreeMap<NodeId, Vec<String>> = BTreeMap::new();
+        let mut barred: BTreeMap<NodeId, Vec<String>> = BTreeMap::new();
+        let ou = |o: &OuId| if self.ous.contains_key(o) { self.ou_path(*o) } else { format!("#{}", o.0) };
+        for pr in problems {
+            match pr {
+                Problem::NotStore(d, n, at) => not_store.entry(n.clone()).or_default().push(format!("{d} ({})", self.source_words(at))),
+                Problem::Barred(d, n, at) => barred.entry(n.clone()).or_default().push(format!("{d} ({})", self.source_words(at))),
+                // the node by its id too: the name may be the new one, the very thing refused
+                Problem::NodeName(n, why) => out.push(format!("node {} ({}…): {why}", self.node_label(n), n.0.get(..8).unwrap_or(&n.0))),
+                Problem::Roots(k) => out.push(format!("there must be exactly one top OU; there are {k}")),
+                Problem::NoParent(o) => out.push(format!("OU {} has no parent", ou(o))),
+                Problem::Cycle(o) => out.push(format!("OU {} would be inside itself", ou(o))),
+                Problem::UnknownOu(o) => out.push(format!("there is no OU #{}", o.0)),
+                Problem::UnknownNode(n, at) => out.push(format!("{} names node {n}, which is not in the cluster", self.source_words(at))),
+                Problem::LedgerPlaced(_) => out.push("the cluster log goes with its voters, it is not placed by a default or a link".into()),
+                Problem::TwoAlways(d, a, b) => out.push(format!("{} and {} both say always for {d}: only one may", self.node_label(a), self.node_label(b))),
+                Problem::Overridden { domain, ou: o, by } => out.push(format!("the link of {domain} on OU {} changes nothing: {} decides", ou(o), self.source_words(by))),
+                Problem::NoVoter => out.push("no node holds the cluster log (the voter role)".into()),
+                Problem::VoterBarred(n) => out.push(format!("{} holds the cluster log but its rule for it is never", self.node_label(n))),
+                Problem::NoIdp => out.push("no node has the IdP role (sign-in)".into()),
+                Problem::Unplaced(d, o) => out.push(format!("nothing places {d} for OU {}: set a default node for it", ou(o))),
+                Problem::OuName(o, why) => out.push(format!("the name of OU {}: {why}", ou(o))),
+                Problem::OuPolicy(o, why) => out.push(format!("OU {}: {why}", ou(o))),
+                Problem::Module(m, why) => out.push(format!("{m}: {why}")),
+                Problem::NotIdp(n, at) => out.push(format!("{} keeps secrets ({}) but has no IdP role", self.node_label(n), self.source_words(at))),
+                Problem::NoSecretHolder(o) => out.push(format!("no node keeps the secrets of OU {}", ou(o))),
+                Problem::AuthorityHoldsNoSecrets { ou: o, node } => {
+                    out.push(format!("{} is the directory of OU {} but does not keep its secrets: make it keep them, or move the directory", self.node_label(node), ou(o)))
+                }
+                Problem::SecretsOverridden { ou: o, by } => out.push(format!("the secrets link on OU {} changes nothing: the enforced one on {} decides", ou(o), ou(by))),
+            }
+        }
+        let join = |v: &Vec<String>| {
+            let mut v = v.clone();
+            v.dedup();
+            match v.len() {
+                0 | 1 => v.join(""),
+                k => format!("{} and {}", v[..k - 1].join(", "), v[k - 1]),
+            }
+        };
+        for (n, what) in &not_store {
+            let voter = self.nodes.get(n).is_some_and(|x| x.has(Role::Voter)) && what.iter().any(|w| w.starts_with("directory "));
+            out.insert(0, format!(
+                "{} keeps {} and so needs its storage role: move them to another storage node first (the defaults in admin → nodes, or the node's card), then untick storage{}",
+                self.node_label(n), join(what),
+                if voter { ". The directory of / stays on the node with the cluster log (moving that is not built yet), so this node keeps storage for it; the rest can move" } else { "" }
+            ));
+        }
+        for (n, what) in &barred {
+            out.insert(0, format!("{} is barred (rule never) from {}: place them elsewhere, or allow it", self.node_label(n), join(what)));
+        }
+        out.join("; ")
+    }
+
     /// The node that is the authority for `domain` in `ou`, and why.
     /// The node a person means: its id, else its name (any case).
     pub fn resolve_node(&self, s: &str) -> Option<NodeId> {
@@ -845,10 +938,23 @@ impl Placement {
             .iter()
             .find(|o| link(o).is_some_and(|l| l.enforced))
             .or_else(|| path.iter().rev().find(|o| link(o).is_some()));
-        let (nodes, source) = match found {
+        let can = |n: &NodeId| self.nodes.get(n).is_some_and(|x| x.has(Role::Idp) && x.has(Role::Store));
+        let (mut nodes, source) = match found {
             Some(o) => (link(o).unwrap().nodes.clone(), Source::Link(*o)),
-            None => (self.default_secrets.clone(), Source::Default),
+            // every node with IdP keeps them (Round 29, the owner: "any node that is authoritative on
+            // IdP should keep passwords"; a node joined as an edge had IdP and kept none)
+            None => {
+                let mut n = self.default_secrets.clone();
+                n.extend(self.nodes.keys().filter(|id| can(id)).cloned());
+                (n, Source::Default)
+            }
         };
+        // and the OU's directory authority, its IdP master, always keeps its OU's
+        if let Ok(a) = self.authority(Domain::Directory, ou) {
+            if can(&a.node) {
+                nodes.insert(a.node);
+            }
+        }
         if nodes.is_empty() {
             return Err(Problem::NoSecretHolder(ou));
         }
@@ -1105,7 +1211,7 @@ impl Placement {
             }
             let Some(name) = n.name.as_deref() else { continue };
             let why = if !valid_node_label(name) {
-                Some("a node's name is letters, digits, '-', '_' and '.', up to 63".to_string())
+                Some("a node's name is ASCII letters (no accents), digits, '-', '_' and '.', no spaces, up to 63".to_string())
             } else if self.nodes.iter().any(|(o, x)| o != id && (o.0.eq_ignore_ascii_case(name) || x.name.as_deref().is_some_and(|y| y.eq_ignore_ascii_case(name)))) {
                 Some(format!("another node is {name}"))
             } else {
@@ -1438,24 +1544,24 @@ mod tests {
     #[test]
     fn secrets_settings_are_checked() {
         let p = this_deployment();
-        assert_eq!(p.changed(|p| secrets(p, T0, &[], false)).unwrap_err(), [Problem::NoSecretHolder(T0)]);
+        // none named: its IdP master keeps them (Round 29: was no holder at all)
+        assert_eq!(p.changed(|p| secrets(p, T0, &[], false)).unwrap().secret_holders(T0).unwrap().nodes, [n("home")].into());
         let e = p
             .changed(|p| {
                 p.nodes.insert(n("witness"), Node::new([Voter], []));
                 secrets(p, T0, &["witness"], false);
             })
             .unwrap_err();
-        assert_eq!(
-            e,
-            [Problem::NotIdp(n("witness"), Source::Link(T0)), Problem::AuthorityHoldsNoSecrets { ou: T0, node: n("home") }]
-        );
-        // Tier 0 on a node of its own: its directory has to go there too.
+        // (its IdP master, home, keeps them anyway: Round 29)
+        assert_eq!(e, [Problem::NotIdp(n("witness"), Source::Link(T0))]);
+        // Tier 0 on a node of its own: its IdP master keeps them too (Round 29: was refused), and
+        // with the directory there as well, only that node
         let t0_node = |p: &mut Placement| {
             p.nodes.insert(n("t0"), Node::new([Idp, Store], []));
             secrets(p, T0, &["t0"], false);
         };
-        let e = p.changed(t0_node).unwrap_err();
-        assert_eq!(e, [Problem::AuthorityHoldsNoSecrets { ou: T0, node: n("home") }]);
+        let both = p.changed(t0_node).unwrap();
+        assert_eq!(both.secret_holders(T0).unwrap().nodes, [n("home"), n("t0")].into());
         let q = p
             .changed(|p| {
                 t0_node(p);
@@ -1671,4 +1777,52 @@ mod tests {
         let names: Vec<&str> = e.iter().filter_map(|x| if let Problem::Module(n, _) = x { Some(n.as_str()) } else { None }).collect();
         assert_eq!(names, ["a", "b", "c", "d", "e", "f"]);
     }
+
+    #[test]
+    fn problems_in_words() {
+        let mut p = this_deployment();
+        let first = p.defaults[&Domain::Files].clone();
+        p.nodes.get_mut(&first).unwrap().roles.retain(|r| *r != Role::Store);
+        let problems = p.check().unwrap_err();
+        let w = p.explain(&problems);
+        assert!(w.contains("keeps "), "{w}");
+        assert!(w.contains("files (the cluster's default)"), "{w}");
+        assert!(w.contains("home keeps directory (the cluster's default), files (the cluster's default) and wiki (the cluster's default)"), "{w}");
+        assert!(w.contains("stays on the node with the cluster log"), "{w}");
+        assert!(w.contains("untick storage"), "{w}");
+        assert!(!w.contains("NotStore"), "{w}");
+    }
+
+    #[test]
+    fn ou_ids_as_keys_through_a_tagged_enum() {
+        #[derive(Serialize, Deserialize)]
+        #[serde(tag = "call")]
+        enum Msg {
+            Commit { p: Placement },
+        }
+        let p = this_deployment();
+        let v = serde_json::to_vec(&Msg::Commit { p: p.clone() }).unwrap();
+        let Msg::Commit { p: back } = serde_json::from_slice(&v).unwrap();
+        assert_eq!(back, p);
+        assert_eq!(serde_json::from_str::<OuId>("7").unwrap(), OuId(7));
+        assert_eq!(serde_json::from_str::<OuId>("\"7\"").unwrap(), OuId(7));
+        assert!(serde_json::from_str::<OuId>("\"x\"").is_err());
+    }
+
+    #[test]
+    fn every_idp_node_keeps_the_secrets() {
+        let mut p = this_deployment();
+        // a node with IdP that nobody ticked to keep them (an edge joined with IdP)
+        p.nodes.insert(n("edge2"), Node::new([Idp, Store, Blob, EdgeHttp], [(Ledger, Rule::Never), (Files, Rule::Never)]));
+        p.nodes.insert(n("cache"), Node::new([EdgeHttp], []));
+        assert!(p.check().is_ok(), "{:?}", p.check());
+        let s = p.secret_holders(HOME).unwrap();
+        assert!(s.nodes.contains(&n("edge2")) && s.nodes.contains(&n("home")) && !s.nodes.contains(&n("cache")), "{:?}", s.nodes);
+        // an OU with its own (tier 0 on home only) stays so, but its IdP master is always there
+        assert_eq!(p.secret_holders(T0).unwrap().nodes, [n("home")].into());
+        p.ous.get_mut(&T0).unwrap().links.insert(Directory, Link { node: n("edge2"), enforced: false });
+        let s = p.secret_holders(T0).unwrap();
+        assert!(s.nodes.contains(&n("edge2")) && s.nodes.contains(&n("home")), "{:?}", s.nodes);
+    }
+
 }

@@ -12,8 +12,9 @@ or anywhere, and **edges** with public addresses that answer https and relay to 
   merge): text, Markdown, CSV, rich text, and **the office**, LibreOffice compiled to
   WebAssembly with its whole interface, for documents, spreadsheets, presentations and drawings
   (Word, Excel, PowerPoint and OpenDocument files), merged by sheet, row and cell, paragraph and
-  table, slide and shape. Basic and VBA macros run when the person says so (osada's own build
-  of the engine, `deploy/office-engine/`).
+  table, slide and shape. It shows who else has the file open, and takes osada's colours by
+  night and by day. Basic and VBA macros run when the person says so (osada's own build of the
+  engine, `deploy/office-engine/`).
 - **A desktop app** for EL9 and EL10 (`osada-desktop`, Electron): your osada in a window of its
   own, and the same office for files on the computer, saving by itself.
 - **Wiki** in several languages, with a built-in guide (`docs/wiki/osada`).
@@ -33,7 +34,8 @@ or anywhere, and **edges** with public addresses that answer https and relay to 
 - **A cluster**: replicated logs per collection, node control (which node keeps what), links
   between nodes over QUIC with the cluster's own CA, routes through nodes (a machine in a private
   network that sees only one node joins through it), the files service on several nodes (a
-  leader and replicas, a node takes over), edges that cache, logs shipped to one place.
+  leader and replicas, a node takes over), edges that cache, data on nodes without public
+  addresses behind them, logs shipped to one place.
 
 ## Install
 

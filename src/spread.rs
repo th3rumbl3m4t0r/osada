@@ -305,7 +305,13 @@ impl Spread {
         let p = self.placement();
         let st = self.st();
         let pos = LOG.position();
-        let leader_up = st.leader.as_ref().is_some_and(|l| *l == self.me && self.role() == Role::Leader || st.peers.get(l).is_some_and(|x| x.up));
+        // the leader is up when it answers and still leads (Round 29: a leader cut off but for one
+        // node, through a link node control turned off, stepped down for want of a majority, and
+        // that node, still seeing it answer, kept every other from taking over: no leader at all)
+        let leader_up = st.leader.as_ref().is_some_and(|l| {
+            *l == self.me && self.role() == Role::Leader
+                || st.peers.get(l).is_some_and(|x| x.up && x.report.as_ref().is_none_or(|r| r.role == "leader"))
+        });
         Report {
             files: p.files_nodes().contains(&self.me),
             role: self.role().name().into(),
@@ -531,7 +537,10 @@ impl Spread {
             async move {
                 let answer = match head["op"].as_str().unwrap_or_default() {
                     "health" => serde_json::to_value(s.report()).unwrap_or_default(),
-                    "who" => json!({ "person": s.local_person(head["hash"].as_str().unwrap_or_default()) }),
+                    "who" => {
+                        let hash = head["hash"].as_str().unwrap_or_default();
+                        json!({ "person": s.local_person(hash), "session": s.node.own_session_by_hash(hash) })
+                    }
                     "take" => {
                         let r = s.take(&peer, head["term"].as_u64().unwrap_or(0));
                         json!({ "ok": r.is_ok(), "error": r.err() })
@@ -629,6 +638,20 @@ impl Spread {
 
     // ---- sessions held on other nodes --------------------------------------------
 
+    /// Whether `n` keeps the secrets of the root OU (where the accounts without their own are).
+    fn holds_secrets(&self, p: &Placement, n: &NodeId) -> bool {
+        p.secret_holders(crate::cluster::ROOT_OU).is_ok_and(|s| s.nodes.contains(n))
+    }
+
+    /// A node with a link from here that keeps the root OU's secrets: the nearest.
+    fn secret_holder(&self, p: &Placement) -> Option<NodeId> {
+        let holders = p.secret_holders(crate::cluster::ROOT_OU).ok()?.nodes;
+        let peers = self.link.peers();
+        let rtts: HashMap<NodeId, Duration> = self.link.counters().into_iter().map(|(n, _, _, r)| (n, r)).collect();
+        let rtt = |n: &NodeId| rtts.get(n).copied().unwrap_or(Duration::MAX);
+        holders.into_iter().filter(|n| *n != self.me && peers.contains(n)).min_by_key(rtt)
+    }
+
     fn local_person(&self, hash: &str) -> Value {
         let Some((s, u)) = self.node.session_by_hash(hash) else { return Value::Null };
         json!({
@@ -663,7 +686,7 @@ impl Spread {
         let asks = p.nodes.keys().filter(|n| **n != self.me).map(|n| {
             let n = n.clone();
             let hash = hash.clone();
-            async move { self.ask(&n, HEALTH, json!({ "op": "who", "hash": hash })).await.ok().map(|v| v["person"].clone()).filter(|v| v.is_object()) }.boxed()
+            async move { self.ask(&n, HEALTH, json!({ "op": "who", "hash": hash })).await.ok().filter(|v| v["person"].is_object()) }.boxed()
         });
         let mut found = None;
         let mut all: futures_util::stream::FuturesUnordered<_> = asks.collect();
@@ -679,6 +702,11 @@ impl Spread {
                 _ = &mut deadline => break,
             }
         }
+        // the node's own pages (admin, chat, account) know the session too (Round 29)
+        if let Some(sess) = found.as_ref().and_then(|v| serde_json::from_value::<crate::node::Session>(v["session"].clone()).ok()) {
+            self.node.borrow_session(&hash, sess);
+        }
+        let found = found.map(|v| v["person"].clone());
         let person = found.map(|v| crate::osada1::auth::Person {
             sub: v["sub"].as_str().unwrap_or_default().into(),
             name: v["name"].as_str().unwrap_or_default().into(),
@@ -1147,6 +1175,15 @@ impl Spread {
     /// Where a request goes, while there is more than one files node: writes and everything not on
     /// the read list to the leader, reads by the mode. None: home as ever (or nobody up: away).
     pub fn pick(&self, method: &Method, path: &str, headers: &HeaderMap, client: IpAddr) -> Option<Pick> {
+        // signing in and changing credentials: at a node that keeps the secrets (Round 29), which
+        // the files leader (or home) in a private network need not be
+        if auth_path(path) {
+            let p = self.placement();
+            let to = p.home_node().filter(|h| self.holds_secrets(&p, h)).or_else(|| self.secret_holder(&p));
+            if let Some(node) = to.filter(|n| *n != self.me) {
+                return Some(Pick { node, min_seq: None, key: client_key(headers, client), busy: None, from_leader: None });
+            }
+        }
         let (fnodes, mode) = self.seen();
         if fnodes.len() <= 1 {
             return None;
@@ -1264,6 +1301,17 @@ fn is_read(m: &Method) -> bool {
 }
 
 /// The reads any files node answers (the rest goes to the leader).
+/// The requests that sign in, sign out or change credentials: answered by a node that keeps the
+/// secrets of the accounts (Round 29), not by the files leader as such.
+pub fn auth_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/signin" | "/api/signin/totp" | "/api/signin/fido2" | "/api/signout" | "/api/login" | "/api/logout" | "/api/account/password" | "/api/account/end-session"
+            | "/api/admin/users/reset-totp" | "/api/admin/users/reset-fido2" | "/api/admin/users/end-session"
+    ) || path.starts_with("/api/account/totp/")
+        || path.starts_with("/api/account/fido2/")
+}
+
 pub fn read_ok(path: &str) -> bool {
     const PREFIXES: [&str; 10] = ["/api/ls/", "/api/raw/", "/api/thumb/", "/api/du/", "/api/space/", "/api/v1/list", "/api/v1/file/", "/api/sync/ls/", "/s/", "/static/"];
     PREFIXES.iter().any(|p| path.starts_with(p)) || path == "/api/pictures"
@@ -1321,6 +1369,22 @@ pub async fn layer(State(app): State<Arc<App>>, req: Request, next: Next) -> Res
     }
     let mutating = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) && req.method().as_str() != "PROPFIND";
     s.prefetch_session(req.headers()).await;
+    // credentials: here when this node keeps the secrets, else at one that does (Round 29)
+    if auth_path(req.uri().path()) {
+        if s.node.keeps_any_secrets() {
+            let mut r = next.run(req).await;
+            tag(&mut r, &s);
+            return r;
+        }
+        if let Some(to) = s.secret_holder(&s.placement()) {
+            let client = req.extensions().get::<crate::osada1::edge::Remote>().map(|r| r.0).unwrap_or(IpAddr::from([127, 0, 0, 1]));
+            let mut r = crate::relay::forward(&s.link, &to, req, client).await;
+            if let Ok(v) = HeaderValue::from_str(&s.me.0) {
+                r.headers_mut().insert("x-osada-via", v);
+            }
+            return r;
+        }
+    }
     if role == Role::Leader {
         let mut r = next.run(req).await;
         let seq = LOG.position().0;

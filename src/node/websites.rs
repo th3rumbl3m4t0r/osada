@@ -603,16 +603,27 @@ impl Node {
             return Err("you cannot see the nodes".into());
         }
         let p = self.cluster_state().placement;
-        let mut out = serde_json::Map::new();
-        for n in p.nodes.keys() {
+        // all at once (Round 29: one after another, each node away added 5 s to the page), and
+        // what does not answer said with names
+        let p = &p;
+        let asks = p.nodes.keys().map(|n| async move {
             let v = match tokio::time::timeout(std::time::Duration::from_secs(5), self.ask(n, Call::NodeInfo)).await {
                 Ok(Ok(Answer::Web { value })) => value,
                 Ok(Ok(other)) => json!({ "error": format!("{other:?}") }),
-                Ok(Err(e)) => json!({ "error": e }),
+                Ok(Err(e)) => {
+                    let mut v = json!({ "error": e.replace("node link: no link to ", "no link now to ").replace(&n.0, &p.node_label(n)) });
+                    // whom it linked to when last heard of (Round 29): the page says why it is away
+                    if let Some((peers, ago)) = self.link_handle().router.last_links(n) {
+                        v["last_links"] = json!(peers);
+                        v["last_seen_s"] = json!(ago.as_secs());
+                    }
+                    v
+                }
                 Err(_) => json!({ "error": "no answer in 5 s" }),
             };
-            out.insert(n.0.clone(), v);
-        }
+            (n.0.clone(), v)
+        });
+        let out: serde_json::Map<String, Value> = futures_util::future::join_all(asks).await.into_iter().collect();
         Ok(Value::Object(out))
     }
 

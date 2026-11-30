@@ -13,8 +13,10 @@ let rev = 0, packedRev = -1;
 // our own work on the document (saving it, taking theirs in) is no change made here
 let quiet = 0;
 const still = f => { quiet++; try { return f(); } finally { quiet--; } };
-// the document's model when it and the file last agreed (for merging)
-let base = null;
+// the file as it was when it and the document last agreed (a path in LibreOffice's file system,
+// kept by the page), and its model once a merge needed it (Round 29: the model was taken at every
+// save, the whole document read through UNO, and the office stood still while it was)
+let baseFile = '', base = null;
 let interceptor = null;
 // the tests' hook (the page opened with #test): JavaScript run here
 let testing = false;
@@ -43,11 +45,18 @@ function setConfig(path, values) {
     acc.commitChanges();
   } catch (e) { console.warn('office: settings', path, msgOf(e)); }
 }
-function settings(user) {
+function settings(user, look) {
   setConfig('/org.openoffice.Office.Common/Save/Document', { WarnAlienFormat: false, CreateBackup: false, AutoSave: false });
   setConfig('/org.openoffice.Office.Common/Security/Scripting', { MacroSecurityLevel: 1, DisableMacrosExecution: false });
   for (const app of ['Calc', 'Writer']) setConfig(`/org.openoffice.Office.${app}/Filter/Import/VBA`, { Load: true, Executable: true, Save: true });
   setConfig('/org.openoffice.Office.Impress/Filter/Import/VBA', { Load: true, Save: true });
+  // LibreOffice's own look as osada's (Round 29): night or day, its icons to match
+  if (look) {
+    const dark = look.theme === 'night';
+    setConfig('/org.openoffice.Office.Common/Misc', { SymbolStyle: dark ? 'colibre_dark' : 'colibre' });
+    setConfig('/org.openoffice.Office.Common/Appearance', { ApplicationAppearance: short(dark ? 2 : 1) });
+    setConfig('/org.openoffice.Office.Common/Misc', { ApplicationAppearance: short(dark ? 2 : 1) });
+  }
   if (user && user.name) {
     const parts = String(user.name).trim().split(/\s+/);
     setConfig('/org.openoffice.UserProfile/Data', { givenname: parts.slice(0, -1).join(' ') || parts[0], sn: parts.length > 1 ? parts[parts.length - 1] : '', initials: parts.map(p => p[0]).join('').slice(0, 4), mail: user.mail || '' });
@@ -74,7 +83,13 @@ function intercept() {
     removeStatusListener() {},
   });
   let slave = null, master = null;
-  interceptor = zetajs.unoObject([css.frame.XDispatchProviderInterceptor], {
+  // only the commands that come to the page (XInterceptorInfo: LibreOffice asks this interceptor
+  // for these URLs alone). Round 30: without it LibreOffice asked it for every command of its
+  // menus and toolbars, 515 each time a cell's editing began or ended, each through JavaScript:
+  // the office stood still a second at the first key typed into a cell and again at Enter
+  const urls = Object.keys(OURS).flatMap(u => [u, u + '?*']);
+  interceptor = zetajs.unoObject([css.frame.XDispatchProviderInterceptor, css.frame.XInterceptorInfo], {
+    getInterceptedURLs() { return urls; },
     getSlaveDispatchProvider() { return slave; },
     setSlaveDispatchProvider(p) { slave = p; },
     getMasterDispatchProvider() { return master; },
@@ -126,8 +141,8 @@ function modeOf(macros) {
   return macros === true ? M.ALWAYS_EXECUTE_NO_WARN : macros === false ? M.NEVER_EXECUTE : M.USE_CONFIG;
 }
 
-function open(url, ro, user, macros) {
-  settings(user);
+function open(url, ro, user, macros, look, basePath) {
+  settings(user, look);
   macroMode = modeOf(macros);
   const args = [pv('MacroExecutionMode', short(macroMode)), ...asking()];
   if (ro) args.push(pv('ReadOnly', true));
@@ -141,7 +156,8 @@ function open(url, ro, user, macros) {
   watch(doc);
   intercept();
   frame.getContainerWindow().FullScreen = true;
-  base = OM.model(doc);
+  baseFile = basePath || '';
+  base = null;
   rev = 0; packedRev = -1;
   return { kind, filter };
 }
@@ -159,24 +175,30 @@ function busy() {
 
 /* the file as it is now, in its format, at `to` (LibreOffice's file system); the document stays
    where it is (its URL, modified) */
-function pack(to) {
+function packArgs() {
   const args = [pv('Overwrite', true)];
   if (filter) args.push(pv('FilterName', filter));
   if (filterOptions) args.push(pv('FilterOptions', filterOptions));
+  return args;
+}
+function pack(to) {
   const at = rev;
-  // the model as saved: the base for the next merge (taken before typing goes on)
-  const m = still(() => OM.model(doc));
-  still(() => doc.storeToURL('file://' + to, args));
+  still(() => doc.storeToURL('file://' + to, packArgs()));
   packedRev = at;
-  pending = m;
   return { rev: at };
 }
-let pending = null;
-/* the page stored what pack made: unchanged since, the document is saved */
-function saved(r) {
-  if (pending) { base = pending; pending = null; }
+/* the page stored what pack made (and keeps it as the base file): unchanged since, the document
+   is saved */
+function saved(r, basePath) {
+  if (basePath) { baseFile = basePath; base = null; }
   if (r === rev) still(() => { try { doc.setModified(false); } catch (e) { /* read only */ } });
   return { modified: safeModified() };
+}
+/* a file's model: loaded hidden, read, closed */
+function modelOfFile(path) {
+  const d = desktop.loadComponentFromURL('file://' + path, '_blank', 0, [pv('Hidden', true), pv('ReadOnly', true), pv('MacroExecutionMode', short(css.document.MacroExecMode.NEVER_EXECUTE))]);
+  if (!d) throw new Error('LibreOffice cannot read ' + path);
+  try { return OM.model(d); } finally { try { d.close(true); } catch (e) { try { d.dispose(); } catch (e2) { /* gone */ } } }
 }
 /* a copy in another format (Save As, PDF) at `to` */
 function exportAs(to, filterName, options) {
@@ -188,15 +210,26 @@ function exportAs(to, filterName, options) {
 
 /* what someone else saved (a file at `path`) into the document here; nothing of theirs is lost
    only where both changed the same place (theirs is then kept by the page as a copy) */
-function merge(path) {
+function merge(path, minePath) {
   const before = rev, wasModified = safeModified();
   quiet++;
   try {
+  // the three as files read back, so that what a format does not keep exactly (a number format's
+  // key, a width rounded) is the same in each and no change of anyone's
+  if (!base) {
+    if (!baseFile) throw new Error('nothing to merge with');
+    base = modelOfFile(baseFile);
+  }
+  let mineModel = null;
+  if (minePath) {
+    still(() => doc.storeToURL('file://' + minePath, packArgs()));
+    mineModel = modelOfFile(minePath);
+  }
   const theirs = desktop.loadComponentFromURL('file://' + path, '_blank', 0, [pv('Hidden', true), pv('ReadOnly', true), pv('MacroExecutionMode', short(css.document.MacroExecMode.NEVER_EXECUTE))]);
   if (!theirs) throw new Error('LibreOffice cannot read their version');
   let r;
   try {
-    r = OM.merge(doc, theirs, base);
+    r = OM.merge(doc, theirs, base, mineModel);
   } finally {
     try { theirs.close(true); } catch (e) { try { theirs.dispose(); } catch (e2) { /* gone */ } }
   }
@@ -221,7 +254,9 @@ function reload(path) {
   doc = nd;
   watch(doc);
   try { if (view) doc.getCurrentController().restoreViewData(view); } catch (e) { /* as it opens */ }
-  base = OM.model(doc);
+  // their file is the base now (the page keeps it); its model when a merge needs it
+  baseFile = path;
+  base = null;
   rev++;
   return { kind: OM.kindOf(doc) };
 }
@@ -240,14 +275,15 @@ function uno(command) {
 
 function handle(d) {
   switch (d.cmd) {
-    case 'open': testing = !!d.test; return open(d.url, d.ro, d.user, d.macros);
+    case 'open': testing = !!d.test; return open(d.url, d.ro, d.user, d.macros, d.look, d.base);
     case 'eval': if (!testing) throw new Error('not here'); return { value: (0, eval)(d.code) };
     case 'state': return { modified: safeModified(), rev, busy: busy(), kind };
     case 'pack': return pack(d.to);
-    case 'saved': return saved(d.rev);
+    case 'saved': return saved(d.rev, d.base);
     case 'export': return exportAs(d.to, d.filter, d.options);
-    case 'merge': return merge(d.path);
+    case 'merge': return merge(d.path, d.mine);
     case 'reload': return reload(d.path);
+    case 'base': baseFile = d.path; if (!d.keep) base = null; return {};
     case 'modified': try { doc.setModified(true); } catch (e) { /* fine */ } return {};
     case 'uno': return uno(d.command);
     case 'focus': try { frame.getContainerWindow().setFocus(); } catch (e) { /* fine */ } return {};

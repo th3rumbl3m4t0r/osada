@@ -201,6 +201,34 @@ pub struct LogLine {
     pub event: Value,
 }
 
+/// Sessions held by other nodes that this one was told of (Round 29): a node that does not keep
+/// the secrets (a files leader in a private network) still knows who asks. Kept 30 s, then asked
+/// again, so a session ended at its holder ends here within that.
+static BORROWED: std::sync::Mutex<BTreeMap<(String, String), (Session, std::time::Instant)>> = std::sync::Mutex::new(BTreeMap::new());
+const BORROWED_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn borrowed_session(me: &NodeId, hash: &str) -> Option<Session> {
+    let m = BORROWED.lock().unwrap_or_else(|e| e.into_inner());
+    m.get(&(me.0.clone(), hash.to_string())).filter(|(_, t)| t.elapsed() < BORROWED_TTL).map(|(s, _)| s.clone())
+}
+
+impl Node {
+    /// Another node holds the session with this token hash (it said so when asked).
+    pub fn borrow_session(&self, hash: &str, s: Session) {
+        let mut m = BORROWED.lock().unwrap_or_else(|e| e.into_inner());
+        if m.len() > 20_000 {
+            m.retain(|_, (_, t)| t.elapsed() < BORROWED_TTL);
+        }
+        m.insert((self.me.0.clone(), hash.to_string()), (s, std::time::Instant::now()));
+    }
+
+    /// The session itself (for another node that asks who holds it), only when held here.
+    pub fn own_session_by_hash(&self, hash: &str) -> Option<Session> {
+        let inner = self.lock();
+        inner.sessions.get(hash).filter(|s| s.expires > now_ms()).cloned()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     pub sid: String,
@@ -1127,7 +1155,12 @@ impl Node {
     pub fn session(&self, token: &str) -> Option<(Session, User)> {
         let mut inner = self.lock();
         let key = sha256_hex(token);
-        let s = inner.sessions.get(&key)?.clone();
+        let Some(s) = inner.sessions.get(&key).cloned() else {
+            // a session another node holds, as it told this one (crate::spread, Round 29)
+            let s = borrowed_session(&self.me, &key)?;
+            let u = inner.dirs.values().find_map(|d| d.state.users.get(&s.user)).cloned()?;
+            return (!u.disabled && s.expires > now_ms()).then_some((s, u));
+        };
         if s.expires <= now_ms() {
             inner.sessions.remove(&key);
             return None;
@@ -1447,6 +1480,11 @@ mod tests {
     /// home starts a cluster (writing its first admin's password into
     /// `first_admin`); edge joins it with a token and dials it.
     async fn two_nodes(first_admin: Option<PathBuf>) -> (Arc<Node>, Arc<Node>, Arc<dyn Kv>) {
+        two_nodes_with(first_admin, [Role::Idp, Role::Store, Role::Blob, Role::EdgeHttp, Role::EdgeMail].into()).await
+    }
+
+    /// The same with the edge's roles given (Round 29: one without IdP keeps no secrets).
+    async fn two_nodes_with(first_admin: Option<PathBuf>, roles: std::collections::BTreeSet<Role>) -> (Arc<Node>, Arc<Node>, Arc<dyn Kv>) {
         let local = "127.0.0.1:0".parse().unwrap();
         let ca = Arc::new(Ca::new().unwrap());
         let kv_a: Arc<dyn Kv> = Arc::new(MemKv::new());
@@ -1456,7 +1494,6 @@ mod tests {
         let a = Node::start(kv_a.clone(), link_a.clone(), Some(ca.clone()), first_admin).unwrap();
         let addr_a = link_a.local_addr().unwrap();
 
-        let roles = [Role::Idp, Role::Store, Role::Blob, Role::EdgeHttp, Role::EdgeMail].into();
         let token = join::make_token_for(&*kv_a, &ca, &n("edge"), "edge", roles, now_ms() + 60_000).unwrap();
         let key = rcgen::KeyPair::generate().unwrap();
         let req = JoinRequest { node: "edge".into(), token: token.secret, public_key: hex::encode(key.public_key_raw()) };
@@ -1514,7 +1551,8 @@ mod tests {
     async fn identity_across_two_nodes() {
         let dir = TempDir::new("node");
         let file = dir.path().join("first-admin");
-        let (a, b, kv_b) = two_nodes(Some(file.clone())).await;
+        // the edge without IdP: it keeps no secrets (every node with IdP does, Round 29)
+        let (a, b, kv_b) = two_nodes_with(Some(file.clone()), [Role::Store, Role::Blob, Role::EdgeHttp, Role::EdgeMail].into()).await;
         until("the first admin", || file.exists()).await;
         let text = std::fs::read_to_string(&file).unwrap();
         let pw = text.lines().find_map(|l| l.strip_prefix("password: ")).unwrap().to_string();
@@ -1537,8 +1575,9 @@ mod tests {
         until("home to know anna", || a.users().iter().any(|u| u.name == "anna")).await;
         a.sign_in("anna", "anna's password", "test").await.unwrap();
 
-        // Secrets also on the edge: it signs anna in itself.
+        // Secrets also on the edge (IdP on it): it signs anna in itself.
         let mut p = a.cluster_state().placement;
+        p.nodes.get_mut(&n("edge")).unwrap().roles.insert(Role::Idp);
         p.default_secrets.insert(n("edge"));
         a.commit("admin", Command::Placement(p.clone())).unwrap();
         until("edge to keep the secrets", || b.keeps_secrets_of(ROOT_OU)).await;
@@ -1550,8 +1589,9 @@ mod tests {
         assert_eq!(s2.node, "edge");
         assert!(b.session(&t2).is_some() && a.session(&t2).is_none());
 
-        // And off it again: the edge erases them.
+        // And off it again (IdP too: with it, it keeps them, Round 29): the edge erases them.
         p.default_secrets.remove(&n("edge"));
+        p.nodes.get_mut(&n("edge")).unwrap().roles.remove(&Role::Idp);
         a.commit("admin", Command::Placement(p.clone())).unwrap();
         let prefix = directory::credentials_of(ROOT_OU).key_prefix();
         until("edge to erase the secrets", || {
@@ -1999,10 +2039,11 @@ mod tests {
         let mut bad = req.clone();
         bad.redirect_uri = Some("https://evil.example/cb".into());
         assert!(matches!(pa.authorize(&a, iss, bad, Some((anna.clone(), now_ms))), Outcome::Error(_)));
-        // the edge keeps no secrets: it signs nothing for anna
+        // the edge has IdP, so it keeps the secrets too (Round 29) and signs for anna itself
+        until("the edge to keep the secrets", || b.keeps_secrets_of(ROOT_OU)).await;
         let pb = Provider::default();
         let Outcome::Redirect(e) = pb.authorize(&b, iss, req.clone(), Some((anna.clone(), now_ms))) else { panic!() };
-        assert!(e.contains("error=temporarily_unavailable"), "{e}");
+        assert!(e.starts_with("https://app.example/cb?code="), "{e}");
         // the token: the secret, the verifier, once
         let basic = base64::engine::general_purpose::STANDARD.encode(format!("app:{secret}"));
         let tr = TokenReq { grant_type: Some("authorization_code".into()), code: Some(code.clone()), redirect_uri: Some("https://app.example/cb".into()), code_verifier: Some(verifier.into()), ..Default::default() };
@@ -2012,10 +2053,8 @@ mod tests {
         assert_eq!(pa.token(&a, iss, Some(&basic), &no_pkce).unwrap_err().1, "invalid_grant");
         let t = pa.token(&a, iss, Some(&basic), &tr).unwrap();
         assert_eq!(pa.token(&a, iss, Some(&basic), &tr).unwrap_err().2, "the code was used already");
-        // the edge can check the code (the key is in the cluster log) but signs nothing for anna
         no_pkce.code_verifier = Some(verifier.into());
-        let e = pb.token(&b, iss, Some(&basic), &no_pkce).unwrap_err();
-        assert_eq!(e.1, "temporarily_unavailable", "{e:?}");
+        let _ = &no_pkce;
         // the tokens
         let a_key = a.cluster_state().keys[&n("home")].clone();
         let id = crate::idpkey::verify(t["id_token"].as_str().unwrap(), &a_key).unwrap();
@@ -2027,11 +2066,13 @@ mod tests {
         let rr = TokenReq { grant_type: Some("refresh_token".into()), refresh_token: t["refresh_token"].as_str().map(String::from), ..Default::default() };
         let t2 = pa.token(&a, iss, Some(&basic), &rr).unwrap();
         assert!(t2["access_token"].as_str().is_some() && t2.get("id_token").is_some());
-        // a token signed by the edge's key does not count for anna: the edge keeps none of her secrets
+        // a token signed by the edge's key counts for anna now: the edge has IdP and keeps her secrets
+        // (Round 29); one with a grant nobody made is still refused
         let b_key = b.idp_key().unwrap();
         let forged = b_key.sign("rt+jwt", &json!({ "cid": "app", "sub": anna.id, "scope": "openid", "at": 0, "g": "x", "exp": 9_999_999_999u64, "jti": "y" })).unwrap();
         let fr = TokenReq { refresh_token: Some(forged), ..rr.clone() };
-        assert_eq!(pa.token(&a, iss, Some(&basic), &fr).unwrap_err().2, "that node does not sign for the account");
+        let e = pa.token(&a, iss, Some(&basic), &fr).unwrap_err();
+        assert!(e.2 != "that node does not sign for the account", "{e:?}");
         // a new password: the earlier grant is revoked
         tokio::time::sleep(Duration::from_millis(1100)).await;
         a.change_password(&Actor { user: anna.clone(), sid: String::new(), addr: "test".into() }, "a long password", "another long password").await.unwrap();

@@ -370,7 +370,7 @@ impl Opts {
     fn node(&self) -> Result<&str> {
         let node = self.one("--node")?;
         if !osada::placement::valid_node_label(node) {
-            return Err(usage("a node's name is letters, digits, '-', '_' and '.', up to 63"));
+            return Err(usage("a node's name is ASCII letters (no accents), digits, '-', '_' and '.', no spaces, up to 63"));
         }
         Ok(node)
     }
