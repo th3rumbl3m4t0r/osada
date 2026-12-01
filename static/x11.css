@@ -10,7 +10,7 @@
   --accent-soft: color-mix(in srgb, var(--accent) 22%, transparent);
 
   --font-mono: "DejaVu Sans Mono", "JetBrains Mono", "IBM Plex Mono",
-               "Menlo", "Consolas", "Liberation Mono", monospace;
+               "Menlo", "Consolas", monospace;
 
   /* night palette doubles as the no-JS default */
   --bg: #17110c;

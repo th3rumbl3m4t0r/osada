@@ -13,6 +13,8 @@ pub mod crypto;
 pub mod db;
 pub mod edge;
 pub mod edits;
+pub mod comments;
+pub mod live;
 pub mod error;
 pub mod federation;
 pub mod files;
@@ -24,6 +26,7 @@ pub mod apptab;
 pub mod oidc;
 pub mod pictures;
 pub mod public;
+pub mod renditions;
 pub mod quota;
 pub mod repl;
 pub mod sendmail;
@@ -384,6 +387,8 @@ async fn shutdown(stop: tokio_util::sync::CancellationToken) {
     }
     tracing::info!("shutting down");
     pictures::stop();
+    // the live streams never end by themselves: the graceful shutdown would wait for them
+    live::stop();
     stop.cancel();
 }
 
@@ -412,6 +417,9 @@ pub async fn run(mut app: App, extra: Option<Extra>) -> anyhow::Result<()> {
         .merge(users::routes())
         .merge(files::routes())
         .merge(edits::routes())
+        .merge(live::routes())
+        .merge(renditions::routes())
+        .merge(comments::routes())
         .merge(shares::routes())
         .merge(federation::routes())
         .merge(mounts::routes())
@@ -442,6 +450,7 @@ pub async fn run(mut app: App, extra: Option<Extra>) -> anyhow::Result<()> {
         .layer(middleware::from_fn_with_state(app.clone(), crate::spread::layer));
     // editors that went without a word are closed in the files log
     tokio::spawn(edits::sweep());
+    tokio::spawn(renditions::sweep(app.cfg.data.clone()));
     // what only the leader of the files service does (all of it with one files node)
     crate::spread::spawn_leading(&app, "housekeeping", housekeeping);
     crate::spread::spawn_leading(&app, "the nightly backup", backup::scheduler);

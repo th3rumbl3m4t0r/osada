@@ -581,6 +581,8 @@ const OM = (() => {
     else if (k === 'text') m = textModel(doc);
     else if (k === 'slides' || k === 'draw') m = slideModel(doc);
     m.macros = macroModel(doc);
+    // Round 32: its comments (office_comments.js), merged on their own
+    try { m.comments = typeof OC !== 'undefined' ? OC.model(doc, k) : null; } catch (e) { m.comments = null; }
     return m;
   }
   /* theirs (a document loaded hidden) into mine (the one open here): base, the model when the two
@@ -606,12 +608,13 @@ const OM = (() => {
       });
     }
     if (R.macros) M.macros = R.macros;
+    if (R.comments) M.comments = R.comments;
     return M;
   }
   /* mineRead, when given: mine's model as its file reads back (Round 29: base and theirs are read
      from files, so mine is too, else what a format does not keep exactly looks like a change here) */
-  function merge(mine, theirs, base, mineRead) {
-    const stats = { cells: 0, rows: 0, sheets: 0, blocks: 0, slides: 0, shapes: 0, macros: 0, clashes: 0, pasted: false };
+  function merge(mine, theirs, base, mineRead, asUser) {
+    const stats = { cells: 0, rows: 0, sheets: 0, blocks: 0, slides: 0, shapes: 0, macros: 0, comments: 0, clashes: 0, pasted: false };
     const M = aligned(model(mine), mineRead), T = model(theirs);
     if (!base || base.kind !== M.kind || T.kind !== M.kind) throw new Error('nothing to merge with');
     const um = mine.getUndoManager ? mine.getUndoManager() : null;
@@ -631,6 +634,7 @@ const OM = (() => {
       else if (M.kind === 'text') stats.pasted = mergeText(mine, theirs, base, M, T, stats);
       else if (M.kind === 'slides' || M.kind === 'draw') mergeSlides(mine, theirs, base, M, T, stats);
       mergeMacros(mine, theirs, base.macros, M.macros, T.macros, stats);
+      if (typeof OC !== 'undefined') OC.merge(mine, M.kind, base.comments, M.comments, T.comments, stats, asUser || ((n, f) => f()));
     } finally {
       if (um) um.leaveUndoContext();
       if (keep) {

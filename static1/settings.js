@@ -131,7 +131,21 @@ async function settingsPage() {
         r.addEventListener('change', () => { if (r.checked) { localStorage.setItem('osada.editor', v); toast(tx('documents open {where} now', { where: v === 'office' ? tx('in the office') : tx('in the quick editors') })); } });
         return h('label', { class: 'chk block' }, r, ' ', label);
       })),
-      h('p', { class: 'dim', text: tx('both save by themselves and take in what others save meanwhile. the file page has the other one too (edit / quick edit).') })]) : null,
+      h('p', { class: 'dim', text: tx('both save by themselves and take in what others save meanwhile. the file page has the other one too (edit / quick edit).') }),
+      // Round 34: LibreOffice behind a document's view, for this browser
+      (() => {
+        const c = h('input', { type: 'checkbox', checked: localStorage.getItem('osada.behind') !== 'off' });
+        c.addEventListener('change', () => localStorage.setItem('osada.behind', c.checked ? 'on' : 'off'));
+        // Round 36: a document's or a spreadsheet's page is the office itself (or osada's page of it)
+        const f = h('input', { type: 'checkbox', checked: localStorage.getItem('osada.officeFirst') !== 'off' });
+        f.addEventListener('change', () => localStorage.setItem('osada.officeFirst', f.checked ? 'on' : 'off'));
+        return h('div', {}, h('label', { class: 'chk block' }, c, ' ', tx('open LibreOffice behind a document\'s view, so that edit is at once (about 1 GB of memory while the view is open; computers only)')),
+          h('label', { class: 'chk block' }, f, ' ', tx('open documents and spreadsheets in the office at once (else osada\'s page of them first)')));
+      })()]) : null,
+    // Round 33: the width a csv's columns open with, for the person in every browser
+    win(tx('csv files'), [field(tx('default column width'), colWidthSelect(S.me.prefs ? S.me.prefs.csv_col_width : undefined,
+      v => setPref('csv_col_width', v).then(() => toast(tx('csv files open with this column width now'))).catch(fail))),
+    h('p', { class: 'dim', text: tx("LibreOffice opens a csv with 2.26 cm columns. the csv editor's toolbar has this too.") })]),
     win(tx('API keys'), [
       keys.length ? h('table', { class: 'x11' }, h('thead', {}, h('tr', {}, ['name', 'folder', 'access', 'expires', 'last used', ''].map(t => h('th', { text: tx(t) })))), h('tbody', {}, keyRows(keys, again, true)))
         : h('p', { class: 'dim', text: tx('none yet. a key lets a program list, download and (if it may edit) upload, move and delete files in one folder.') }),

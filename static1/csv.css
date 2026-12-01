@@ -70,3 +70,27 @@
 .pop-sheet .af-list label { padding: 7px 8px; }
 .pop-sheet .dlg-buttons button, .pop-sheet input[type="search"] { padding: 8px 12px; }
 @media (pointer: coarse) { .csv-scroll .l .af { display: block; } }
+
+/* Round 33: Calc's grid for a csv (LibreOffice at 100 %, measured): white cells with #ccc lines, 10 pt
+   Liberation Sans in 17 px rows, columns 82 px; the headers in osada's panel colour, 20 lighter by
+   night and 20 darker by day, their lines the border colour, the selected one in the accent; text
+   runs on over the empty cells to its right. Black on white whatever the theme, as LibreOffice's. */
+.csv-host.calc { --calc-head: rgb(from var(--panel) calc(r + 20) calc(g + 20) calc(b + 20)); }
+.theme-day .csv-host.calc { --calc-head: rgb(from var(--panel) calc(r - 20) calc(g - 20) calc(b - 20)); }
+.calc .csv-scroll { background: #fff; font: 10pt "Liberation Sans", Arial, sans-serif; }
+.calc .csv-scroll .r { height: 17px; }
+.calc .csv-scroll .r > div { height: 17px; line-height: 16px; padding: 0 2px; border-color: #ccc; }
+.calc .csv-scroll .c { background: #fff; color: #000; }
+.calc .csv-scroll .c.sel { background: color-mix(in srgb, var(--accent) 18%, #fff); }
+.calc .csv-scroll .c.ov { overflow: visible; text-overflow: clip; z-index: 1; }
+.calc .csv-scroll .c.ov > span { display: block; overflow: hidden; white-space: nowrap; }
+.calc .csv-scroll .hr > div, .calc .csv-scroll .n { background: var(--calc-head); color: var(--fg); border-color: var(--border); font: 9pt "Liberation Sans", Arial, sans-serif; line-height: 16px; }
+.calc .csv-scroll .n { text-align: center; }
+.calc .csv-head .r.hr:first-child, .calc .csv-head .r.hr:first-child > div { height: 25px; line-height: 24px; }
+.calc .csv-scroll .corner { background: var(--panel); }
+.calc .csv-scroll .l.on, .calc .csv-scroll .n.on { background: var(--accent); color: #fff; box-shadow: none; }
+.calc .csv-scroll .hr.names > div:not(.n) { background: #fff; color: #000; font: 10pt "Liberation Sans", Arial, sans-serif; line-height: 16px; border-color: #ccc; border-bottom-color: #000; }
+.calc .csv-scroll .hr.names > .n { border-bottom-color: #000; }
+.calc .csv-edit { min-height: 17px; padding: 0 2px; font: 10pt "Liberation Sans", Arial, sans-serif; line-height: 15px; background: #fff; color: #000; }
+.calc .ob-sel.csv-filter { width: 160px; }
+.calc .ob-sel.ob-colw { width: 150px; }

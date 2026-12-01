@@ -6,6 +6,8 @@
 #   ZETA=/root/dl/zetaoffice-20261118/files tests/office.sh target/release/osada
 set -u
 D=/root/t-office28; B=$(realpath "${1:-/root/osada-0.2/target/release/osada}"); HTTP=18983
+# the program, for tests that need it (office32: a second account by rescue)
+export OSADA_BIN=$B
 HERE=$(dirname "$(realpath "$0")")
 ZETA=${ZETA:?a folder with ZetaOffice\'s files}
 rm -rf $D; mkdir -p $D/home

@@ -77,6 +77,39 @@ pub fn store_id(owner: i64, mount: Option<i64>) -> String {
     mount.map_or_else(|| format!("u{owner}"), |m| format!("m{m}"))
 }
 
+/// The storage a target's file is in, the same for everyone who reaches it (Round 32): a home or a
+/// mount (store_id), or a group's folder (`g<id>`: its Target's owner is whoever asks).
+pub fn store_of(t: &Target) -> String {
+    match &t.group {
+        Some(g) => format!("g{g}"),
+        None => store_id(t.owner, t.mount),
+    }
+}
+
+/// The files being written here: one writer each at a time (raw_put).
+static WRITING: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = std::sync::LazyLock::new(Default::default);
+
+/// Held while a file is written; the next writer of it waits.
+pub struct OneWriter {
+    key: String,
+    _held: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for OneWriter {
+    fn drop(&mut self) {
+        let mut m = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        // nobody else waits for it (the map's and this one's): gone from the map
+        if m.get(&self.key).is_some_and(|a| Arc::strong_count(a) <= 2) {
+            m.remove(&self.key);
+        }
+    }
+}
+
+pub async fn one_writer(key: String) -> OneWriter {
+    let lock = WRITING.lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()).or_default().clone();
+    OneWriter { key, _held: lock.lock_owned().await }
+}
+
 pub fn home_backend(app: &App, username: &str) -> Arc<dyn Backend> {
     // on this node's disk, or in a storage group (Round 26)
     super::stores::backend(app, &format!("u:{username}"), app.user_root(username))
@@ -323,7 +356,7 @@ async fn raw_get(
     let t = resolve(&app, &user, &loc, &sub).await?;
     let (e, r) = t.backend.open(&t.path).await?;
     // an editor reloading what it has open: part of its editing (edits.rs)
-    if !crate::osada1::edits::within(&headers, &user, t.owner, t.mount, &t.path.to_string(), None) {
+    if !crate::osada1::edits::within(&headers, &user, &store_of(&t), &t.path.to_string(), None) {
         note(3, "read", &user.username, t.owner, t.mount, &t.path, None, Some(e.size), "web");
     }
     let probe = edge::probe(&app, &headers, &store_id(t.owner, t.mount), &t.path);
@@ -372,6 +405,10 @@ async fn raw_put(
     if t.path.is_root() {
         return Err(AppError::bad("no file name"));
     }
+    // one write of a file at a time (Round 32): two saves made at the same moment, each against the
+    // version it had, were both taken (each checked If-Match before the other had written), and the
+    // later one silently replaced the earlier one
+    let _one = one_writer(format!("{}\u{1}{}", store_of(&t), t.path)).await;
     let cur = t.backend.stat(&t.path).await;
     if cur.is_ok() && q.mode.as_deref() == Some("new") {
         return Err(AppError::conflict("already exists"));
@@ -403,9 +440,15 @@ async fn raw_put(
     }
     app.sizes.touch(&store_id(t.owner, t.mount), &t.path);
     // an editor's save: counted in its editing, one line when it closes (edits.rs)
-    if !crate::osada1::edits::within(&headers, &user, t.owner, t.mount, &t.path.to_string(), Some(e.size)) {
+    let store = store_of(&t);
+    if !crate::osada1::edits::within(&headers, &user, &store, &t.path.to_string(), Some(e.size)) {
         note(1, if cur.is_ok() { "write" } else { "create" }, &user.username, t.owner, t.mount, &t.path, None, Some(e.size), "web");
     }
+    // everyone with it open hears at once (Round 31, live.rs)
+    let by = headers.get("x-edit-id").and_then(|v| v.to_str().ok());
+    crate::osada1::edits::changed(&store, &t.path.to_string(), &e.etag(), &user, by);
+    // comments the editor took into the file with this save (comments.rs, Round 32)
+    crate::osada1::comments::saved(&app, &store, &t.path.to_string(), &e.etag(), &user, &headers);
     Ok(Json(e.json()))
 }
 
@@ -552,4 +595,26 @@ async fn my_groups(State(app): State<Arc<App>>, user: User) -> Res<Json<Value>> 
         _ => Vec::new(),
     };
     Ok(Json(json!(list.into_iter().map(|(id, name)| json!({ "loc": format!("g{id}"), "id": id, "name": name })).collect::<Vec<_>>())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn one_writer_of_a_file_at_a_time() {
+        let a = one_writer("t\u{1}/a".into()).await;
+        // another file: at once
+        let b = tokio::time::timeout(Duration::from_millis(200), one_writer("t\u{1}/b".into())).await;
+        assert!(b.is_ok());
+        // the same file: waits until the first is done
+        let k = "t\u{1}/a".to_string();
+        assert!(tokio::time::timeout(Duration::from_millis(100), one_writer(k.clone())).await.is_err());
+        drop(a);
+        let again = tokio::time::timeout(Duration::from_millis(200), one_writer(k.clone())).await;
+        assert!(again.is_ok());
+        drop(again);
+        drop(b);
+        assert!(!WRITING.lock().unwrap().contains_key(&k));
+    }
 }

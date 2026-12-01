@@ -1,0 +1,49 @@
+/* osada's toolbar for documents (Round 33, officebar.js): LibreOffice's bar in osada's colours,
+   around LibreOffice's document and osada's own editors alike */
+.officebar { gap: 2px; padding: 3px 6px; flex-wrap: wrap; }
+.officebar .sep { margin: 3px 4px; }
+.officebar .ob-btn { display: inline-flex; align-items: center; justify-content: center; min-width: 26px; height: 26px; padding: 0 4px;
+  border-color: transparent; background: transparent; text-transform: none; letter-spacing: 0; }
+.officebar .ob-btn:hover { border-color: var(--accent); }
+.officebar .ob-btn:disabled:hover { border-color: transparent; }
+.officebar svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: square; stroke-linejoin: miter; }
+.officebar .ob-s { font-size: 13px; line-height: 1; min-width: 12px; text-align: center; white-space: nowrap; }
+.officebar .ob-b .ob-s, .officebar .ob-i .ob-s, .officebar .ob-u .ob-s, .officebar .ob-s.ob-a { font-family: serif; font-size: 15px; }
+.officebar .ob-b .ob-s, .officebar .ob-s.ob-a { font-weight: bold; }
+.officebar .ob-i .ob-s { font-style: italic; }
+.officebar .ob-u .ob-s { text-decoration: underline; }
+.officebar .ob-sel { height: 26px; padding: 1px 4px; }
+.officebar .ob-style { width: 160px; }
+.officebar .ob-font { width: 150px; }
+.officebar .ob-size { width: 60px; }
+.officebar .ob-split { display: inline-flex; align-items: stretch; }
+.officebar .ob-col { flex-direction: column; gap: 1px; padding-top: 1px; }
+.officebar .ob-col .ob-s { font-size: 13px; }
+.officebar .ob-col svg { width: 14px; height: 14px; }
+.officebar .ob-swatch { display: block; width: 16px; height: 3px; }
+.officebar .ob-more { min-width: 12px; padding: 0 1px; font-size: 9px; }
+.ob-pop { position: fixed; z-index: 300; padding: 6px; display: flex; flex-direction: column; gap: 6px; }
+.ob-palette { display: grid; grid-template-columns: repeat(12, 16px); gap: 2px; }
+.ob-palette .ob-c { width: 16px; height: 16px; padding: 0; border: 1px solid var(--border); }
+.ob-palette .ob-c:hover { outline: 1px solid var(--accent); }
+.ob-pop .ob-auto { width: 100%; text-transform: none; }
+.ob-pop .ob-any { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--fg-dim); }
+
+@media (max-width: 760px) {
+  .officebar .ob-style, .officebar .ob-font { width: 110px; }
+}
+
+/* who has it open (Round 29, the office's page; Round 33 osada's own editors too): the number, the list on hover */
+.present { position: relative; display: inline-flex; align-items: center; gap: 4px; padding: 0 6px; border: 1px solid var(--accent); color: var(--accent); font-size: 11px; cursor: default; white-space: nowrap; }
+.present[hidden] { display: none; }
+.present svg { width: 12px; height: 12px; fill: currentColor; }
+.present .present-list { display: none; position: absolute; top: calc(100% + 2px); left: 0; z-index: 150; min-width: 240px; color: var(--fg); text-transform: none; letter-spacing: 0; }
+.present:hover .present-list, .present:focus-within .present-list { display: block; }
+.present-list .body { padding: 4px 8px; }
+.present-list .who { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; padding: 2px 0; white-space: nowrap; }
+.present-list .who .dim { font-size: 11px; }
+.present-list .who .tab { flex-basis: 100%; padding-left: 12px; font-size: 11px; color: var(--fg-dim); }
+.present-list .who .tab.here { color: var(--accent); }
+
+/* Round 36: looking at a file the person may change: the editor's bar, what would change it off */
+.officebar.looking .ob-edit { opacity: .4; pointer-events: none; }

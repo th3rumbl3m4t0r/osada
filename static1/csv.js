@@ -5,13 +5,28 @@ part('csv', ({ CSV, cellAt, typed }) => {
 
 const RH = 22;   // row height, px
 const NW = 56;   // row number column, px
+/* Round 33: Calc's grid, as LibreOffice draws it at 100 % (measured): rows 17 px, columns 82 px
+   (both with their line), the row numbers 44 px */
+const CALC = { rh: 17, nw: 44, w: 82 };
+// centimetres as Calc draws them at 100 % (its 2.258 cm default: 82 px)
+const cmPx = cm => Math.round(cm * CALC.w / 2.258);
+const CSV_CMDS = ['.uno:Undo', '.uno:Redo', '.uno:InsertRowsBefore', '.uno:InsertColumnsBefore', '.uno:DeleteRows', '.uno:DeleteColumns',
+  '.uno:SortAscending', '.uno:SortDescending'];
 
 /* The grid. host gets a toolbar and the table; opts = {readonly, name,
-   onChange(dirty), onStatus(text)}. text() gives the CSV to save. */
+   onChange(dirty), onStatus(text), office: the part officebar (Round 33: osada's toolbar, Calc's
+   grid), colWidth: the person's default column width ('fit' or cm), onColWidth(v) when they pick
+   another}. text() gives the CSV to save. */
 class CsvGrid {
   constructor(host, text, opts) {
     this.opts = opts || {};
     this.ro = !!this.opts.readonly;
+    const calc = !!this.opts.office;
+    this.rh = calc ? CALC.rh : RH;
+    this.nw = calc ? CALC.nw : NW;
+    this.colW = calc ? CALC.w : 90;
+    this.fitW = !calc;
+    if (calc) this.widthIs(this.opts.colWidth);
     this.filter = '';
     this.colf = new Map();   // column filters, by column: see colTest
     this.undos = [];
@@ -50,6 +65,8 @@ class CsvGrid {
   }
 
   autoWidths() {
+    // Calc gives a csv's columns its default width (or the person's own)
+    if (!this.fitW) { for (let c = 0; c < this.ncols; c++) this.widths[c] = this.colW; return; }
     const sample = this.rows.slice(0, 300);
     for (let c = 0; c < this.ncols; c++) {
       let m = 3;
@@ -134,6 +151,7 @@ class CsvGrid {
   redo() { const c = this.redos.pop(); if (!c) return; c.redo(); this.undos.push(c); this.refresh(); this.changed(); }
   changed() {
     if (this.opts.onChange) this.opts.onChange(this.dirty);
+    if (this.bar) { this.bar.set('.uno:Undo', this.undos.length > 0); this.bar.set('.uno:Redo', this.redos.length > 0); return; }
     this.bUndo.disabled = !this.undos.length;
     this.bRedo.disabled = !this.redos.length;
   }
@@ -150,7 +168,7 @@ class CsvGrid {
     });
     this.exec({ redo: () => apply(list), undo: () => { apply(old); this.ncols = oldN; } });
   }
-  fillWidths() { while (this.widths.length < this.ncols) this.widths.push(90); }
+  fillWidths() { while (this.widths.length < this.ncols) this.widths.push(this.colW); }
 
   insertRows(at, n) {
     this.exec({
@@ -168,7 +186,7 @@ class CsvGrid {
   }
   insertCol(at) {
     this.exec({
-      redo: () => { for (const r of this.rows) if (r.length > at) r.splice(at, 0, ''); this.ncols++; this.widths.splice(at, 0, 90); },
+      redo: () => { for (const r of this.rows) if (r.length > at) r.splice(at, 0, ''); this.ncols++; this.widths.splice(at, 0, this.colW); },
       undo: () => { for (const r of this.rows) if (r.length > at) r.splice(at, 1); this.ncols--; this.widths.splice(at, 1); },
     });
   }
@@ -313,6 +331,52 @@ class CsvGrid {
       this.headerBox(), this.filterBox(),
       h('span', { class: 'lbl', text: tx('delimiter') }), this.delimSel);
   }
+  /* Round 33: osada's toolbar, as around LibreOffice's spreadsheets: the commands a csv has, and its own */
+  officeBar() {
+    const host = h('div', {});
+    this.delimSel = h('select', { class: 'ob-sel', title: tx('delimiter used when saving'), 'aria-label': tx('delimiter used when saving'), disabled: this.ro },
+      [[',', 'comma'], [';', 'semicolon'], ['\t', 'tab'], ['|', 'pipe']].map(([v, l]) => h('option', { value: v, text: tx(l) })));
+    this.delimSel.value = this.delim;
+    this.delimSel.addEventListener('change', () => { this.delim = this.delimSel.value; this.delimChanged = true; this.changed(); });
+    const filter = this.filterBox();
+    filter.classList.add('ob-sel');
+    this.bar = new this.opts.office.OfficeBar(host, {
+      kind: 'sheet', readOnly: this.ro, only: CSV_CMDS, acts: [],
+      extra: [[{ act: 'header', i: 'header', t: 'the first row holds column names', on: 1, ro: 1 }, { node: filter }],
+        [{ node: colWidthSelect(this.opts.colWidth, v => { this.setColWidth(v); this.scroll.focus(); }, 'ob-sel ob-colw'), ro: 1 }],
+        this.ro ? [] : [{ node: this.delimSel }]],
+      run: c => this.command(c),
+      act: a => { if (a === 'header') { this.setHeader(!this.header); this.bar.press('header', this.header); } },
+      focus: () => this.scroll.focus(),
+    });
+    this.bar.press('header', this.header);
+    return host;
+  }
+  /* the default column width: 'fit' (to what is in them) or centimetres (none: Calc's) */
+  widthIs(v) {
+    this.fitW = v === 'fit';
+    this.colW = typeof v === 'number' && v > 0 ? cmPx(v) : CALC.w;
+  }
+  setColWidth(v) {
+    this.widthIs(v);
+    this.widths = [];
+    this.autoWidths();
+    this.fillWidths();
+    this.layout();
+    this.render();
+    if (this.opts.onColWidth) this.opts.onColWidth(v);
+  }
+  command(c) {
+    if (this.edit) this.commit(true);
+    if (c === '.uno:Undo') this.undo();
+    else if (c === '.uno:Redo') this.redo();
+    else if (c === '.uno:InsertRowsBefore') this.addRow(0);
+    else if (c === '.uno:InsertColumnsBefore') this.addCol(0);
+    else if (c === '.uno:DeleteRows') this.delRows();
+    else if (c === '.uno:DeleteColumns') this.delCols();
+    else if (c === '.uno:SortAscending') this.sort(this.cur.c, false);
+    else if (c === '.uno:SortDescending') this.sort(this.cur.c, true);
+  }
   filterBox() {
     this.filterIn = h('input', { type: 'search', placeholder: tx('filter rows'), class: 'csv-filter', spellcheck: false,
       title: tx('text anywhere in the row; or for one column, by letter or header name:\nprice>100  B:abc  B!:abc  status=done  city<>Brno  date>=2025-01-01\nseveral with ; between\n(right click a column, or its ▾, for its values)') });
@@ -332,13 +396,14 @@ class CsvGrid {
 
   build(host) {
     const b = (label, title, fn, cls) => h('button', { text: label, title, class: cls || null, onclick: () => { fn(); this.scroll.focus(); } });
-    const bar = this.toolbar(b);
+    const bar = this.opts.office ? this.officeBar() : this.toolbar(b);
     this.scroll = h('div', { class: 'csv-scroll', tabindex: '0' });
     this.head = h('div', { class: 'csv-head' });
     this.body = h('div', { class: 'csv-body' });
     this.scroll.append(this.head, this.body);
     clear(host).append(bar, this.scroll);
     host.classList.add('csv-host');
+    host.classList.toggle('calc', !!this.opts.office);
 
     let raf = 0;
     this.scroll.addEventListener('scroll', () => {
@@ -374,18 +439,19 @@ class CsvGrid {
     document.removeEventListener('cut', this.onCut);
     document.removeEventListener('paste', this.onPaste);
     this.ro0.disconnect();
+    if (this.bar) this.bar.destroy();
   }
 
   layout() {
     this.fillWidths();
     this.offs = [];
-    let x = NW;
+    let x = this.nw;
     for (let c = 0; c < this.ncols; c++) { this.offs.push(x); x += this.widths[c]; }
     this.total = x;
-    const cols = NW + 'px ' + this.widths.slice(0, this.ncols).map(w => w + 'px').join(' ');
+    const cols = this.nw + 'px ' + this.widths.slice(0, this.ncols).map(w => w + 'px').join(' ');
     this.scroll.style.setProperty('--cols', cols);
     this.scroll.style.setProperty('--total', x + 'px');
-    this.body.style.height = (this.view.length * RH) + 'px';
+    this.body.style.height = (this.view.length * this.rh) + 'px';
     // column letters, and the header row; the ▾ (sort and filter) on the names of columns with something in them, or on the letters
     const names = this.header && this.rows.length, f = c => (this.colf.has(c) ? ' f' : '');
     let used = 0;
@@ -404,11 +470,12 @@ class CsvGrid {
       s += '</div>';
     }
     this.head.innerHTML = s;
-    this.headH = this.head.offsetHeight || RH;
+    this.headH = this.head.offsetHeight || this.rh;
   }
 
   render() {
     const s = this.scroll;
+    const RH = this.rh;
     const first = Math.max(0, Math.floor(s.scrollTop / RH) - 4);
     const last = Math.min(this.view.length, first + Math.ceil(s.clientHeight / RH) + 8);
     const { r0, r1, c0, c1 } = this.range();
@@ -435,6 +502,12 @@ class CsvGrid {
   cellHtml(i, d, c, cls) {
     const v = this.rows[d][c];
     if (v && !isNaN(CSV.num(v))) cls += ' num';
+    else if (v && this.opts.office && !this.rows[d][c + 1] && c + 1 < this.ncols) {
+      // Calc's: text runs on over the empty cells to its right, up to the next one with something
+      let w = this.widths[c], k = c + 1;
+      while (k < this.ncols && !this.rows[d][k]) w += this.widths[k++];
+      return '<div class="' + cls + ' ov" data-r="' + i + '" data-c="' + c + '"><span style="width:' + (w - 5) + 'px">' + escHtml(v.replace(/\r?\n/g, ' ⏎ ')) + '</span></div>';
+    }
     return '<div class="' + cls + '" data-r="' + i + '" data-c="' + c + '">' + (v ? escHtml(v.replace(/\r?\n/g, ' ⏎ ')) : '') + '</div>';
   }
   numAt(d, c) { return CSV.num(this.get(d, c)); }
@@ -457,7 +530,7 @@ class CsvGrid {
 
   /* bring the cursor into view */
   reveal() {
-    const s = this.scroll, y = this.cur.r * RH, x = this.offs[this.cur.c], w = this.widths[this.cur.c];
+    const s = this.scroll, RH = this.rh, NW = this.nw, y = this.cur.r * RH, x = this.offs[this.cur.c], w = this.widths[this.cur.c];
     const vh = s.clientHeight - this.headH;
     if (y < s.scrollTop) s.scrollTop = y;
     else if (y + RH > s.scrollTop + vh) s.scrollTop = y + RH - vh;
@@ -545,7 +618,7 @@ class CsvGrid {
     if (this.edit || e.target !== this.scroll) return;   // keys the cell editor already handled bubble up to here
     const k = e.key, ctrl = e.ctrlKey || e.metaKey, sh = e.shiftKey;
     const { r, c } = this.cur;
-    const page = Math.max(1, Math.floor((this.scroll.clientHeight - this.headH) / RH) - 1);
+    const page = Math.max(1, Math.floor((this.scroll.clientHeight - this.headH) / this.rh) - 1);
     const lastR = Math.max(0, this.view.length - 1), lastC = this.ncols - 1;
     if (e.altKey && k === 'ArrowDown') {   // the column's sort and filter menu, as in a spreadsheet
       e.preventDefault();
@@ -588,7 +661,7 @@ class CsvGrid {
       Object.assign(ta.style, { left: r.left + 'px', top: r.top + 'px', width: Math.max(r.width, 120) + 'px' });
       document.body.appendChild(ta);
     } else {
-      Object.assign(ta.style, { left: this.offs[c] + 'px', top: (this.cur.r * RH) + 'px', width: Math.max(this.widths[c], 120) + 'px' });
+      Object.assign(ta.style, { left: this.offs[c] + 'px', top: (this.cur.r * this.rh) + 'px', width: Math.max(this.widths[c], 120) + 'px' });
       this.body.appendChild(ta);
     }
     this.edit = { el: ta, d, c, orig: this.get(d, c) };

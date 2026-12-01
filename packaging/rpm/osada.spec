@@ -74,6 +74,17 @@ install -Dm644 -t %{buildroot}%{_datadir}/osada maildot-webmail-*.zip
 %{_datadir}/osada/maildot-webmail-*.zip
 
 %changelog
+* Tue Dec 01 2026 osada <packages@repo.th3rumbl3.com> - 0.3.14-1
+- the office: a file's page is the office on a computer; osada draws the file at once as
+  LibreOffice will (spreadsheets as Calc's grid, texts as Writer's pages, presentations and
+  drawings as Impress and Draw show them), LibreOffice opens under it and takes its place; edit is
+  at once (no reopening); LibreOffice waits behind osada's pages (one a tab) where the browser
+  isolates a frame, views made for files nobody opened yet
+- the office: live cells between those who have a spreadsheet open, clashes red in the status bar;
+  osada's own toolbar and side panel around LibreOffice; the share button again
+- osada's own editors (rich text, csv, text, Markdown) in the office's frame and toolbar; the
+  default width of csv columns in the settings
+
 * Sun Nov 29 2026 osada <packages@repo.th3rumbl3.com> - 0.3.3-1
 - the common setup (data on nodes without public addresses, a mirror, cache-only edges): sign-in
   and the admin pages through a files leader that keeps no secrets; node control saved through any

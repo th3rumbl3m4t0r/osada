@@ -336,6 +336,13 @@ impl Db {
                name TEXT NOT NULL, is_dir INTEGER NOT NULL, size INTEGER, secret TEXT NOT NULL, created INTEGER NOT NULL,
                UNIQUE (peer, remote_id));",
         )?;
+        // Round 33: a person's own settings, which follow them from browser to browser (a csv's
+        // default column width); osada 0.2's own table (osada 0.1 never reads it)
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS user_prefs (
+               user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, name TEXT NOT NULL, value TEXT NOT NULL,
+               PRIMARY KEY (user_id, name));",
+        )?;
         Ok(Db(Mutex::new(c)))
     }
 

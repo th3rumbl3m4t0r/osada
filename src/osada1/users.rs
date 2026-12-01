@@ -26,6 +26,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/logout", post(logout))
         .route("/api/me", get(me))
         .route("/api/me/lang", put(set_lang))
+        .route("/api/me/prefs", put(set_pref))
         .route("/api/password", post(password))
         .route("/api/usernames", get(usernames))
         .route("/api/people", get(people))
@@ -354,6 +355,8 @@ async fn me(State(app): State<Arc<App>>, remote: Option<Extension<Remote>>, head
     }
     Ok(Json(json!({
         "id": user.id, "username": user.username, "upn": upn_of(&app, &user.username), "admin": user.admin, "lang": lang,
+        // the person's own settings (Round 33), by name
+        "prefs": prefs_of(&app, user.id)?,
         "host": app.cfg.host, "version": env!("CARGO_PKG_VERSION"),
         // the node serving this page, as node control names it (T14)
         "node_name": app.bridge.as_ref().and_then(|b| b.node_name()),
@@ -394,6 +397,54 @@ async fn set_lang(State(app): State<Arc<App>>, user: User, Json(req): Json<LangR
     }
     app.db.with(|c| c.execute("UPDATE users SET lang = ?1 WHERE id = ?2", params![req.lang, user.id]))?;
     Ok(Json(json!({ "lang": req.lang })))
+}
+
+/// A person's own settings (Round 33): their names, and what each takes.
+const PREFS: &[&str] = &["csv_col_width"];
+
+fn pref_ok(name: &str, v: &Value) -> bool {
+    match name {
+        // a csv's default column width: "fit" (to what is in them), or centimetres
+        "csv_col_width" => v.as_str() == Some("fit") || v.as_f64().is_some_and(|cm| (0.3..=30.0).contains(&cm)),
+        _ => false,
+    }
+}
+
+fn prefs_of(app: &App, user: i64) -> Res<Value> {
+    let rows: Vec<(String, String)> = app.db.with(|c| {
+        let mut s = c.prepare("SELECT name, value FROM user_prefs WHERE user_id = ?1")?;
+        let r = s.query_map([user], |r| Ok((r.get(0)?, r.get(1)?)))?.collect();
+        r
+    })?;
+    Ok(Value::Object(rows.into_iter().filter_map(|(n, v)| Some((n, serde_json::from_str(&v).ok()?))).collect()))
+}
+
+#[derive(Deserialize)]
+struct PrefReq {
+    name: String,
+    #[serde(default)]
+    value: Value,
+}
+
+/// One setting of the person's; null: back to osada's default.
+async fn set_pref(State(app): State<Arc<App>>, user: User, Json(req): Json<PrefReq>) -> Res<Json<Value>> {
+    if !PREFS.contains(&req.name.as_str()) {
+        return Err(AppError::bad("unknown setting"));
+    }
+    if req.value.is_null() {
+        app.db.with(|c| c.execute("DELETE FROM user_prefs WHERE user_id = ?1 AND name = ?2", params![user.id, req.name]))?;
+    } else {
+        if !pref_ok(&req.name, &req.value) {
+            return Err(AppError::bad("not a value of this setting"));
+        }
+        app.db.with(|c| {
+            c.execute(
+                "INSERT INTO user_prefs (user_id, name, value) VALUES (?1, ?2, ?3) ON CONFLICT (user_id, name) DO UPDATE SET value = excluded.value",
+                params![user.id, req.name, req.value.to_string()],
+            )
+        })?;
+    }
+    Ok(Json(json!({ "name": req.name, "value": req.value })))
 }
 
 #[derive(Deserialize)]
@@ -680,6 +731,17 @@ pub fn cli(app: &App, args: &[String]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefs_take_what_they_say() {
+        assert!(pref_ok("csv_col_width", &json!("fit")));
+        assert!(pref_ok("csv_col_width", &json!(2.26)));
+        assert!(pref_ok("csv_col_width", &json!(3)));
+        for bad in [json!("wide"), json!(0.1), json!(31), json!(true), json!([2])] {
+            assert!(!pref_ok("csv_col_width", &bad), "{bad}");
+        }
+        assert!(!pref_ok("theme", &json!("day")));
+    }
 
     #[test]
     fn mail_account_pages() {

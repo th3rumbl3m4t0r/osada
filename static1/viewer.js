@@ -8,6 +8,8 @@
      mdOf(text),             the same for a text of its own (a file in an archive), or null
      save(name, bytes),      keeps something taken out of the file next to it, or null
      extract(entries),       writes an archive's entries into a folder next to it -> {n, kept}, or null
+     rendition,              url of the office's ready-made views of it (Round 31), or null
+     office(),               opens it in the office instead (no ready-made view yet), or null
    }
    Returns {el, prev, next, destroy}; prev / next are sibling names or null. */
 'use strict';
@@ -38,6 +40,248 @@ async function fetchBuf(url, max) {
   const r = await fetchFile(url, {});
   if (max && +r.headers.get('content-length') > max) throw new Error(tx('too big to show here (over {size}); download it', { size: fmtSize(max) }));
   return new Uint8Array(await r.arrayBuffer());
+}
+
+/* Round 31: one viewer per kind of file. Documents, spreadsheets and presentations are LibreOffice's:
+   the view it made when the file was last saved (renditions.rs) shows at once; without one the
+   file opens in the office. Offline (home away), the light readers below show what they can. */
+const OFFICE_VIEW = /^(doc|sheet|slides)$/;
+
+/* Round 32: with the file's comments beside it (officeview.js) */
+function officeView(host, src, keep) {
+  (async () => {
+    const x = await keep.hold('officeview');
+    // Round 34: LibreOffice behind the view (src.frameUrl), osada's light reader while there is none
+    const v = new x.OfficeView(host, { rendition: src.rendition, name: src.name, kind: kindOf(src.name), office: src.office, frameUrl: src.frameUrl || null,
+      light: box => lightView(box, src, keep) });
+    keep.shown(v);
+    // Round 36: the office itself over the page at once (its look of the file, LibreOffice under it)
+    if (src.frameUrl && officeFirst(src.name) && behindOk() && dipLikely()) v.officeNow();
+    await v.ready;
+    return null;
+  })().then(() => {}, e => { if (!keep.gone()) clear(host).appendChild(h('div', { class: 'viewer-note dim', text: txErr(e.message) })); });
+}
+
+/* Round 34: LibreOffice behind osada's pages. The office's page in a frame of this page (?embed=1),
+   out of sight (transparent, behind the page, inert: no focus, no keys) until a file page shows it:
+   while the person reads a file's view LibreOffice has the file open to look at, so that "edit"
+   shows it at once and turns it into the editor in place; a folder page has it make the views its
+   office files lack. One a tab: the next file opens in the same LibreOffice (office.js openOther),
+   with no new start; between pages it waits (parked), and goes after 5 minutes unused. Only where
+   it can (behindOk): a computer (a phone has not the memory: about 1 GB), a browser that isolates
+   such a frame (Document-Isolation-Policy: Chromium; else it says so and is not tried again this
+   session), not turned off in the settings. */
+function behindOk() {
+  if (!S.me || !S.me.office || offline()) return false;
+  try { if (localStorage.getItem('osada.behind') === 'off' || sessionStorage.getItem('osada.frame') === 'no') return false; } catch (e) { return false; }
+  if ((matchMedia('(pointer: coarse)').matches && !matchMedia('(any-pointer: fine)').matches) || matchMedia('(max-width: 760px)').matches) return false;
+  return navigator.deviceMemory === undefined || navigator.deviceMemory >= 4;
+}
+/* Round 36: a browser that isolates a frame of a page (Document-Isolation-Policy: Chromium 137 and
+   later) can hold LibreOffice in osada's pages; another (Firefox, Safari) opens the office's own page */
+function dipLikely() {
+  try { if (sessionStorage.getItem('osada.frame') === 'no') return false; } catch (e) { /* asked */ }
+  const d = navigator.userAgentData;
+  return !!(d && (d.brands || []).some(b => /Chrom/.test(b.brand) && +b.version >= 137));
+}
+/* Round 36: on a computer a spreadsheet's or a text's page (Round 37: a presentation's and a
+   drawing's too) is the office itself: osada's look of the
+   file at once (drawn as LibreOffice draws it), LibreOffice under it, "edit" in place. Not on a
+   phone, not where the settings turned LibreOffice behind pages off, not ?page=1 (osada's own page
+   of the file: its view, comments, versions) */
+function officeFirst(name) {
+  if (!S.me || !S.me.office || offline() || !/^(doc|sheet|slides)$/.test(kindOf(name))) return false;
+  try { if (localStorage.getItem('osada.behind') === 'off' || localStorage.getItem('osada.officeFirst') === 'off') return false; } catch (e) { return false; }
+  if ((matchMedia('(pointer: coarse)').matches && !matchMedia('(any-pointer: fine)').matches) || matchMedia('(max-width: 760px)').matches) return false;
+  return new URLSearchParams(location.search).get('page') !== '1';
+}
+const officePath = p => '/' + String(p || '').split('/').filter(Boolean).join('/');
+class OfficeFrame {
+  /* url: the office's page; owner: the page using it now ({ready, cannot, failed, leave, view, made}) */
+  constructor(url, owner) {
+    this.owner = owner || {};
+    this.running = false;   // LibreOffice runs (it said ready once)
+    this.ready = false;     // the file wanted is open in it
+    this.want = null;       // the file wanted: {loc, path}
+    this.shown = false;
+    this.editing = false;
+    this.wantEdit = false;
+    this.gone = false;
+    this.state = { modified: false, saving: false, held: '' };
+    this.el = h('iframe', { class: 'office-frame', src: url, title: tx('the office'), allow: 'clipboard-read; clipboard-write; fullscreen', tabindex: '-1' });
+    this.el.inert = true;
+    this.onMsg = e => {
+      const m = e.data || {};
+      if (this.gone || e.source !== this.el.contentWindow || e.origin !== location.origin || !m.osadaOffice) return;
+      const mine = () => !m.path || !this.want || (m.loc === this.want.loc && officePath(m.path) === this.want.path);
+      if (m.op === 'ready') {
+        this.running = true;
+        // a file asked for before LibreOffice ran: now
+        if (this.pending) { const p = this.pending; this.pending = null; this.post(Object.assign({ op: 'open' }, p)); }
+        if (m.maker || !mine()) { if (this.owner.running) this.owner.running(m); return; }
+        this.ready = true;
+        this.editing = !m.readOnly;
+        if (this.wantEdit) { this.wantEdit = false; this.post({ op: 'edit' }); }
+      } else if (m.op === 'editing') this.editing = !!m.ok;
+      // shown before its page listened: told again
+      if ((m.op === 'look' || m.op === 'ready') && this.shown) this.post({ op: 'shown' });
+      else if (m.op === 'state' || m.op === 'saved') {
+        this.state = { modified: !!m.modified, saving: !!m.saving, held: m.held || '' };
+        if (m.op === 'saved' && this.savedWait) { this.savedWait(); this.savedWait = null; }
+      } else if (m.op === 'cannot' || m.op === 'busy') {
+        if (m.why === 'isolation') { try { sessionStorage.setItem('osada.frame', 'no'); } catch (x) { /* asked again */ } officeHost.drop(this); }
+        if (!mine()) return;
+      } else if (m.op === 'failed') officeHost.drop(this);
+      if (this.owner[m.op]) this.owner[m.op](m);
+      if (this.owner.running && m.op === 'ready') this.owner.running(m);
+    };
+    addEventListener('message', this.onMsg);
+    document.body.appendChild(this.el);
+  }
+  post(m) { try { this.el.contentWindow.postMessage(Object.assign({ osadaOffice: 1 }, m), location.origin); } catch (e) { /* gone */ } }
+  // the file wanted, in this LibreOffice (another file: opened in it, no new start)
+  open(loc, path, w, back) {
+    path = officePath(path);
+    this.want = { loc, path };
+    this.ready = false;
+    this.editing = false;
+    this.wantEdit = false;
+    this.state = { modified: false, saving: false, held: '' };
+    if (this.running) this.post({ op: 'open', loc, path, w: !!w, back });
+    else this.pending = { loc, path, w: !!w, back };
+  }
+  show() {
+    if (this.shown) return;
+    this.shown = true;
+    this.el.inert = false;
+    this.el.classList.add('shown');
+    this.el.focus();
+    this.post({ op: 'shown' });
+  }
+  hide() {
+    if (!this.shown) return;
+    this.shown = false;
+    this.el.classList.remove('shown');
+    this.el.inert = true;
+    this.post({ op: 'hidden' });
+  }
+  edit() { this.show(); if (this.ready) this.post({ op: 'edit' }); else this.wantEdit = true; }
+  get dirty() { return !!(this.state.modified || this.state.saving); }
+  save() { return new Promise(res => { this.savedWait = res; this.post({ op: 'save' }); setTimeout(res, 15000); }); }
+  destroy() { this.gone = true; removeEventListener('message', this.onMsg); this.el.remove(); }
+}
+const officeHost = (() => {
+  let cur = null, idle = null;
+  const IDLE = 5 * 60000;
+  const park = f => {
+    f.owner = {};
+    clearTimeout(idle);
+    if (f !== cur) { f.destroy(); return; }
+    idle = setTimeout(() => { if (cur === f && !Object.keys(f.owner).length) { cur = null; f.destroy(); } }, IDLE);
+  };
+  const usable = () => cur && !cur.gone && !cur.shown && !cur.dirty;
+  const host = {
+    get frame() { return cur; },
+    /* a file page's: the tab's LibreOffice with the file open (frameUrl: the office's page for it) */
+    forFile(loc, path, frameUrl, owner) {
+      clearTimeout(idle);
+      const q = new URLSearchParams(frameUrl.split('?')[1] || '');
+      const w = q.get('w') === '1', back = q.get('back') || '';
+      if (usable()) {
+        const f = cur;
+        // an edit being finished (saved, its view made): this file after it
+        if (f.finishing) { f.afterFinish = () => { f.owner = owner; f.open(loc, path, w, back); }; return f; }
+        f.owner = owner;
+        const same = f.want && f.want.loc === loc && f.want.path === officePath(path);
+        if (same && f.ready && !f.editing) setTimeout(() => { if (f.owner === owner && owner.ready) owner.ready({}); }, 0);
+        else if (!same || f.editing) f.open(loc, path, w, back);
+        return f;
+      }
+      // none yet, or the one there is shown or has something unsaved: a new one
+      cur = new OfficeFrame(frameUrl, owner);
+      cur.want = { loc, path: officePath(path) };
+      return cur;
+    },
+    /* a folder page's: the tab's LibreOffice to make views with (the one there, or one with no file) */
+    forViews(owner) {
+      clearTimeout(idle);
+      if (usable() && !cur.finishing) { const f = cur; f.owner = owner; if (f.running) setTimeout(() => { if (f.owner === owner && owner.running) owner.running({}); }, 0); return f; }
+      if (cur) return null;   // busy with a file page's edit: not now
+      cur = new OfficeFrame(S.me.office + '?' + new URLSearchParams({ make: '1', embed: '1' }), owner);
+      return cur;
+    },
+    /* the page using it goes: an edit is saved and its view made first (out of sight), then it
+       waits for the next page */
+    release(f) {
+      if (!f || f.gone) return;
+      if (f.shown) f.hide();
+      if (f.editing || f.dirty) {
+        f.finishing = true;
+        f.afterFinish = null;
+        const t = setTimeout(() => { f.finishing = false; host.drop(f); }, 20000);
+        f.owner = { done: () => {
+          clearTimeout(t);
+          f.finishing = false; f.editing = false; f.ready = false; f.want = null;
+          park(f);
+          if (f.afterFinish && f === cur) { const a = f.afterFinish; f.afterFinish = null; clearTimeout(idle); a(); }
+        } };
+        f.post({ op: 'finish' });
+        return;
+      }
+      park(f);
+    },
+    drop(f) { if (!f) return; if (f === cur) cur = null; f.destroy(); },
+  };
+  return host;
+})();
+
+/* Round 34: views made for a folder's office files that have none (uploads, files from before
+   views were made): while the person stays on the folder, the tab's LibreOffice (officeHost) makes
+   them one after another; their pages then open at once. For files the person may change. Gives
+   {stop(), again()}: again after an upload. */
+function viewsBehind(loc, dir) {
+  let frame = null, busy = false, stopped = false, timer = null;
+  const queue = [], done = new Set();
+  const owner = {
+    running: () => next(),
+    made: m => {
+      busy = false;
+      done.add(m.path + ' ' + m.etag);
+      if (window.viewsTest) window.viewsTest.made.push(m);
+      next();
+    },
+  };
+  const stop = () => { stopped = true; clearTimeout(timer); if (frame && frame.owner === owner) officeHost.release(frame); frame = null; };
+  function next() {
+    if (stopped || busy || !frame || !frame.running || frame.owner !== owner) return;
+    const f = queue.shift();
+    if (!f) return;
+    busy = true;
+    frame.post({ op: 'make', loc, path: joinPath(dir, f.name), etag: f.etag });
+  }
+  async function look() {
+    if (stopped || !behindOk()) return;
+    if (document.hidden) { timer = setTimeout(look, 10000); return; }
+    let r;
+    try { r = await api('GET', '/api/renditions/missing/' + loc + encP(dir)); } catch (e) { return; }
+    if (stopped) return;
+    const fresh = (r.files || []).filter(f => !done.has(joinPath(dir, f.name) + ' ' + f.etag) && !queue.some(x => x.name === f.name));
+    if (!fresh.length) return;
+    queue.push(...fresh);
+    if (!frame) frame = officeHost.forViews(owner);
+    next();
+  }
+  timer = setTimeout(look, 3000);
+  return { stop, again: () => { if (stopped) return; clearTimeout(timer); timer = setTimeout(look, 3000); } };
+}
+
+/* osada's light reader of an office file (PART_VIEWS) into box: what the file page shows while the
+   file has no view of LibreOffice's yet (Round 34) */
+function lightView(box, src, keep) {
+  const pv = PART_VIEWS[kindOf(src.name)];
+  if (!pv) return Promise.reject(new Error(tx('no preview for this kind of file')));
+  box.classList.add(...pv.cls.split(' '));
+  return keep.hold(typeof pv.part === 'function' ? pv.part(src.name) : pv.part).then(x => pv.show(x, box, src));
 }
 
 /* kinds a part shows (util.js loads it when such a file is opened): the part, the class of
@@ -162,6 +406,10 @@ function viewer(src) {
       fetchText(src.raw, TEXT_MAX).then(r => { body.replaceWith(h('pre', { class: 'text-view', text: r.text })); },
         e2 => { clear(body).appendChild(note(txErr(e2.message))); });
     });
+  } else if (OFFICE_VIEW.test(kind) && src.rendition && src.office && !offline()) {
+    const host = h('div', { class: 'office-view' }, note(tx('loading…')));
+    el.appendChild(host);
+    officeView(host, src, { hold: n => parts.hold(n), gone: () => gone, shown: v => { if (!v) return; if (gone) v.destroy(); else shown = v; } });
   } else if (PART_VIEWS[kind]) {
     const pv = PART_VIEWS[kind], host = h('div', { class: pv.cls }, note(tx('loading…')));
     el.appendChild(host);
@@ -192,6 +440,11 @@ function viewer(src) {
 
   return {
     el, prev, next,
+    // Round 34: an office file's LibreOffice behind its view: edit there, unsaved there, back
+    edit: () => !!(shown && shown.editHere && shown.editHere()),
+    dirty: () => !!(shown && shown.dirty && shown.dirty()),
+    save: () => (shown && shown.save ? shown.save() : Promise.resolve()),
+    pop: () => !!(shown && shown.pop && shown.pop()),
     destroy() {
       if (media) { media.pause(); media.removeAttribute('src'); media.load(); }
       blobs.forEach(u => URL.revokeObjectURL(u));

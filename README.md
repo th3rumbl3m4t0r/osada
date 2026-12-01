@@ -14,7 +14,10 @@ or anywhere, and **edges** with public addresses that answer https and relay to 
   (Word, Excel, PowerPoint and OpenDocument files), merged by sheet, row and cell, paragraph and
   table, slide and shape. It shows who else has the file open, and takes osada's colours by
   night and by day. Basic and VBA macros run when the person says so (osada's own build of the
-  engine, `deploy/office-engine/`).
+  engine, `deploy/office-engine/`). A file opens at once: osada draws it as LibreOffice will
+  (Calc's grid, Writer's pages, Impress's and Draw's page) while LibreOffice loads under it, and
+  "edit" is instant. Cells typed in a spreadsheet show in the others' copies within half a second;
+  two people changing one cell at once are told, in red. osada's own toolbar goes around it.
 - **A desktop app** for EL9 and EL10 (`osada-desktop`, Electron): your osada in a window of its
   own, and the same office for files on the computer, saving by itself.
 - **Wiki** in several languages, with a built-in guide (`docs/wiki/osada`).

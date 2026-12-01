@@ -200,6 +200,12 @@ const PART_DEPS = {
   mail: [], msg: ['mail', 'cfb', 'rtf'], pub: ['cfb', 'rich'],
   archive: ['zip'], sevenz: ['archive', 'lzma'], rar: ['archive'], lzma: [], bzip2: [], ppmd: [],
   img: [], epub: ['zip'], cal: [], font: [], iwork: ['zip'],
+  // the pages of a PDF: the office's ready-made views (Round 31)
+  pdfview: [],
+  // with its comments (Round 32)
+  officeview: ['pdfview'],
+  // osada's toolbar for documents, around LibreOffice and osada's own editors (Round 33)
+  officebar: [],
   // pages and dialogs of the app most sessions never open
   edit: [], share: [], versions: [], pictures: ['share'], sftp: [], settings: ['share', 'sftp'], admin: ['sftp'], wiki: [], tree: [],
 };

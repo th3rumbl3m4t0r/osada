@@ -114,6 +114,18 @@ const MD_TOOLS = [
   ['rule', 'horizontal rule', ta => mdInsert(ta, '\n---\n')],
 ];
 
+/* Round 33: osada's toolbar (officebar.js) over text and markdown: LibreOffice's commands as
+   markdown's marks; plain text has undo and redo */
+const MD_CMDS = ['.uno:Undo', '.uno:Redo', '.uno:StyleApply', '.uno:Bold', '.uno:Italic', '.uno:Strikeout', '.uno:DefaultBullet',
+  '.uno:DefaultNumbering', '.uno:InsertTable', '.uno:HyperlinkDialog'];
+const MD_STYLES = [['Default Paragraph Style', ''], ['Heading 1', '# '], ['Heading 2', '## '], ['Heading 3', '### '], ['Block Quotation', '> '], ['Preformatted Text', '```']];
+// the line's heading or quote mark, as another or none
+function mdBlock(ta, prefix) {
+  const [s, e] = lineRange(ta);
+  const out = ta.value.slice(s, e).split('\n').map(l => prefix + l.replace(/^(#{1,6}\s+|>\s?)/, '')).join('\n');
+  taReplace(ta, s, e, out, s, s + out.length);
+}
+
 class TextEditor {
   constructor(host, text, opts) {
     this.opts = opts;
@@ -130,7 +142,7 @@ class TextEditor {
     this.ta.addEventListener('compositionstart', () => { this.composing = true; });
     this.ta.addEventListener('compositionend', () => { this.composing = false; });
     this.ta.addEventListener('keydown', e => this.keys(e));
-    const st = () => { cancelAnimationFrame(this.raf); this.raf = requestAnimationFrame(() => this.status()); };
+    const st = () => { cancelAnimationFrame(this.raf); this.raf = requestAnimationFrame(() => { this.status(); this.marks(); }); };
     this.ta.addEventListener('keyup', st);
     this.ta.addEventListener('click', st);
     const wrapOn = localStorage.getItem('osada.wrap') !== '0';
@@ -158,15 +170,71 @@ class TextEditor {
       const r = this.ta.scrollTop / Math.max(1, this.ta.scrollHeight - this.ta.clientHeight);
       this.prev.scrollTop = r * (this.prev.scrollHeight - this.prev.clientHeight);
     });
-    clear(host).append(h('div', { class: 'toolbar' }, tools), this.split);
+    if (opts.office) {
+      // Round 33: osada's toolbar, as over LibreOffice's documents; LibreOffice's page for the text
+      const barHost = h('div', {});
+      this.bar = new opts.office.OfficeBar(barHost, {
+        kind: 'text', only: this.md ? MD_CMDS : ['.uno:Undo', '.uno:Redo'], acts: this.md ? ['picture'] : [],
+        extra: (this.md ? [[{ act: 'code', i: 'code', t: 'code' }, { act: 'task', i: 'task', t: 'task list' }, { act: 'rule', i: 'rule', t: 'horizontal rule' },
+          { act: 'ref', i: 'ref', t: 'reference to a wiki article (ctrl+e): find one, or name one yet to be written' }],
+        [{ act: 'mode-edit', i: 'edit', t: 'edit', on: 1, ro: 1 }, { act: 'mode-split', i: 'split', t: 'split', on: 1, ro: 1 }, { act: 'mode-preview', i: 'preview', t: 'preview', on: 1, ro: 1 }]] : [])
+          .concat([[{ act: 'wrap', i: 'wrap', t: 'wrap long lines', on: 1, ro: 1 }]]),
+        run: (c, args) => this.command(c, args),
+        act: a => this.act(a, wrapBox),
+        focus: () => this.focus(),
+      });
+      if (this.md) this.bar.styles(MD_STYLES.map(([display]) => ({ display })));
+      this.bar.press('wrap', wrapOn);
+      this.split.classList.add('office', this.md ? 'md' : 'txt');
+      clear(host).append(barHost, this.split);
+    } else clear(host).append(h('div', { class: 'toolbar' }, tools), this.split);
     if (this.md) { this.setMode(this.mode); this.preview(true); }
+  }
+
+  /* a command of osada's toolbar (LibreOffice's name), as markdown */
+  command(c, args) {
+    const ta = this.ta, arg = n => { const a = (args || []).find(x => x[0] === n); return a ? a[1] : undefined; };
+    ta.focus();
+    if (c === '.uno:Undo' || c === '.uno:Redo') { document.execCommand(c === '.uno:Undo' ? 'undo' : 'redo'); return; }
+    if (c === '.uno:Bold') mdWrap(ta, '**', '**', tx('bold'));
+    else if (c === '.uno:Italic') mdWrap(ta, '*', '*', tx('italic'));
+    else if (c === '.uno:Strikeout') mdWrap(ta, '~~', '~~', tx('text'));
+    else if (c === '.uno:DefaultBullet') mdLines(ta, '- ', LIST_RE);
+    else if (c === '.uno:DefaultNumbering') mdLines(ta, '', LIST_RE, true);
+    else if (c === '.uno:InsertTable') mdInsert(ta, '\n| column | column |\n| ------ | ------ |\n| cell   | cell   |\n');
+    else if (c === '.uno:HyperlinkDialog') mdWrap(ta, '[', '](https://)', tx('text'));
+    else if (c === '.uno:StyleApply') {
+      const st = MD_STYLES.find(x => x[0] === arg('Style'));
+      if (!st) return;
+      if (st[1] === '```') mdWrap(ta, '```\n', '\n```', tx('code'));
+      else mdBlock(ta, st[1]);
+    }
+    this.marks();
+  }
+  act(a, wrapBox) {
+    const ta = this.ta;
+    if (a === 'picture') mdWrap(ta, '![', '](picture.png)', tx('description'));
+    else if (a === 'code') MD_TOOLS[3][2](ta);
+    else if (a === 'task') mdLines(ta, '- [ ] ', LIST_RE);
+    else if (a === 'rule') mdInsert(ta, '\n---\n');
+    else if (a === 'ref') this.reference().catch(fail);
+    else if (a.startsWith('mode-')) this.setMode(a.slice(5));
+    else if (a === 'wrap') { wrapBox.checked = !wrapBox.checked; wrapBox.dispatchEvent(new Event('change')); this.bar.press('wrap', wrapBox.checked); }
+  }
+  /* the line's style on osada's toolbar: a heading, a quote, or none */
+  marks() {
+    if (!this.bar || !this.md) return;
+    const v = this.ta.value, p = this.ta.selectionStart, line = v.slice(v.lastIndexOf('\n', p - 1) + 1, p + 8);
+    const m = /^(#{1,3}) |^> ?/.exec(line), st = m ? (m[1] ? MD_STYLES[m[1].length] : MD_STYLES[4]) : MD_STYLES[0];
+    this.bar.set('.uno:StyleApply', true, { StyleName: st[0] });
   }
 
   setMode(m) {
     this.mode = m;
     localStorage.setItem('osada.mdmode', m);
-    this.split.className = 'md-split mode-' + m;
-    this.modeBtns.forEach(b => b.classList.toggle('on', b.dataset.mode === m));
+    this.split.className = 'md-split mode-' + m + (this.bar ? ' office md' : '');
+    if (this.modeBtns) this.modeBtns.forEach(b => b.classList.toggle('on', b.dataset.mode === m));
+    if (this.bar) for (const x of ['edit', 'split', 'preview']) this.bar.press('mode-' + x, x === m);
     if (m !== 'preview') this.ta.focus();
   }
 
@@ -260,7 +328,7 @@ class TextEditor {
     this.opts.onStatus(tx('line {line}, col {col}', { line, col }) + ' | ' + txn(v.length, '{n} char', '{n} chars') + (this.eol === '\r\n' ? ' | crlf' : ''));
   }
   focus() { if (!this.md || this.mode !== 'preview') this.ta.focus(); }
-  destroy() { clearTimeout(this.pt); }
+  destroy() { clearTimeout(this.pt); if (this.bar) this.bar.destroy(); }
 }
 
 /* ---- merging text: by line (util.js merge3); lines both sides changed, by character ---- */
@@ -296,13 +364,15 @@ const TICK = 5000;
 /* io = {max: the file's size limit, dirty(), busy() (not now: a cell or an input method being
    typed in), flush() (before leaving: what is being typed goes in), pack() -> {bytes, done()}
    (or null: not saving, see held), rebase(bytes) (async: their file, the changes made here on
-   top)}; show() repaints the titlebar's mark */
+   top), who(list) (Round 33: who has it open)}; show() repaints the titlebar's mark */
 function autosave(loc, path, etag, io, show) {
   let saving = false, job = Promise.resolve(), failed = '', running = false, told = 0, stopped = false;
   /* the editing in the files log (Round 27): one line when it opens, one when it closes, the saves
      between counted there (x-edit-id), not a line each */
   const edit = { id: null };
-  const opened = () => api('POST', '/api/edit/open', { loc, path }).then(r => { if (!stopped) edit.id = r.id; }).catch(() => {});
+  const lv = window.osadaLive || null;
+  const who = r => { if (r && r.who && io.who) io.who(r.who); };
+  const opened = () => api('POST', '/api/edit/open', { loc, path, conn: lv ? lv.conn : null }).then(r => { if (!stopped) { edit.id = r.id; who(r); } }).catch(() => {});
   opened();
   const mine = () => (edit.id ? { 'x-edit-id': edit.id } : {});
   const closed = () => {
@@ -315,7 +385,24 @@ function autosave(loc, path, etag, io, show) {
     if (navigator.sendBeacon) navigator.sendBeacon('/api/edit/close', new Blob([body], { type: 'text/plain' }));
     fetch('/api/edit/close', { method: 'POST', keepalive: true, credentials: 'same-origin', headers: { 'x-shelf': '1', 'content-type': 'text/plain' }, body }).catch(() => {});
   };
-  const alive = setInterval(() => { if (edit.id) api('POST', '/api/edit/alive', { id: edit.id }).then(r => { if (r && r.known === false && !stopped) { edit.id = null; opened(); } }).catch(() => {}); }, 60000);
+  // still here, and who else is: every 15 s, or with the live stream (Round 31) every minute, as the list comes down it
+  let aliveAt = 0;
+  const ping = more => {
+    if (!edit.id) return;
+    aliveAt = Date.now();
+    api('POST', '/api/edit/alive', { id: edit.id, ...(more || {}) }).then(r => { if (r && r.known === false && !stopped) { edit.id = null; opened(); } else who(r); }).catch(() => {});
+  };
+  const alive = setInterval(() => { if (!(lv && lv.conn) || Date.now() - aliveAt > 55000) ping(); }, 15000);
+  /* Round 33: the live stream: who is in the file, and a save made elsewhere looked at at once */
+  let conn = null, soon = null;
+  const unLive = lv ? lv.on(m => {
+    if (!m || stopped) return;
+    if (!m.event) { if ('conn' in m) { const was = conn; conn = m.conn || null; if (conn && conn !== was) ping({ conn }); } return; }
+    const d = m.data || {};
+    if (!edit.id || d.edit !== edit.id) return;
+    if (m.event === 'who' && io.who) io.who(d.who);
+    else if (m.event === 'saved' && d.etag && d.etag !== etag) { clearTimeout(soon); soon = setTimeout(() => { if (!running) { running = true; run(tick).then(() => { running = false; }); } }, 300); }
+  }) : null;
   const back = e => { if (e.persisted && !stopped && !edit.id) opened(); };
   window.addEventListener('pagehide', closed);
   window.addEventListener('pageshow', back);
@@ -365,7 +452,7 @@ function autosave(loc, path, etag, io, show) {
     leave: url => now().then(() => navigate(url)),
     stop: () => {
       stopped = true;
-      clearInterval(timer); clearInterval(alive); document.removeEventListener('visibilitychange', vis);
+      clearInterval(timer); clearInterval(alive); clearTimeout(soon); if (unLive) unLive(); document.removeEventListener('visibilitychange', vis);
       window.removeEventListener('pagehide', closed); window.removeEventListener('pageshow', back);
       // what is still being saved goes first, then the editing closes
       job.then(closed, closed);
@@ -393,6 +480,11 @@ async function editPage(loc, path, parts) {
   // documents (rtf, odt) in the document editor (rich.js), presentations (odp) in the slide editor (slides.js), the rest as text
   const rich = kind === 'rtf' || kind === 'odt' || kind === 'odp';
   const x = rich || kind === 'csv' ? await parts.hold(kind) : {};
+  /* Round 33: osada's toolbar over its own editors as over LibreOffice's, and LibreOffice's look
+     inside: its page, Calc's grid, its fonts (from the office's engine) */
+  const office = kind !== 'odp' ? await parts.hold('officebar') : null;
+  if (office && S.me && S.me.office) office.engineFonts(S.me.office);
+  const present = office ? presence() : null;
   const parse = b => (kind === 'odt' ? x.ODT.parse(b) : kind === 'rtf' ? x.RTF.parse(x.RTF.bytesToString(b)) : kind === 'odp' ? x.ODP.parse(b) : null);
   const doc = await parse(bytes);
 
@@ -419,7 +511,7 @@ async function editPage(loc, path, parts) {
     if (ed && ed.destroy) ed.destroy();
     if (rich) {
       ed = kind === 'odp' ? new x.SlideEditor(host, doc, { onChange, format: x.ODP_FORMAT })
-        : new x.DocEditor(host, doc, { onChange, format: kind === 'rtf' ? x.RTF_FORMAT : x.ODT_FORMAT });
+        : new x.DocEditor(host, doc, { onChange, office, format: kind === 'rtf' ? x.RTF_FORMAT : x.ODT_FORMAT });
       const lost = Object.keys(ed.lost);
       if (lost.length) { note.hidden = false; note.textContent = tx('this file has {what}: the editor does not keep them, saving drops them.', { what: lost.map(k => tx(k)).join(', ') }); }
       base = ed.snapshot();   // as opened: the editor's copy reads as the file does
@@ -434,8 +526,12 @@ async function editPage(loc, path, parts) {
     if (bom) t = t.slice(1);
     encSel.replaceChildren(...['utf-8'].concat(LEGACY).map(e => h('option', { value: e, text: e })));
     encSel.value = enc;
-    if (kind === 'csv') { ed = new x.CsvGrid(host, t, { name, onChange, onStatus }); base = ed.snapshot(); }
-    else ed = new TextEditor(host, t, { md: kind === 'md', onChange, onStatus, imgBase: '/api/raw/' + loc + encP(dir) + '/', linkBase: '/view/' + loc + encP(dir) + '/' });
+    if (kind === 'csv') {
+      const colWidth = S.me && S.me.prefs ? S.me.prefs.csv_col_width : undefined;
+      ed = new x.CsvGrid(host, t, { name, onChange, onStatus, office, colWidth, onColWidth: v => setPref('csv_col_width', v).catch(fail) });
+      base = ed.snapshot();
+    }
+    else ed = new TextEditor(host, t, { md: kind === 'md', office, onChange, onStatus, imgBase: '/api/raw/' + loc + encP(dir) + '/', linkBase: '/view/' + loc + encP(dir) + '/' });
     if (ed.status) ed.status();
     show();
     if (!forceEnc && enc !== 'utf-8') toast(tx('not UTF-8: opened as {enc}, pick another encoding if it looks wrong', { enc }), 'warn');
@@ -486,6 +582,7 @@ async function editPage(loc, path, parts) {
     busy: () => !!(ed && ed.busy),
     flush: () => { if (ed.flush) ed.flush(); },
     pack, rebase,
+    who: present ? present.set : null,
   }, show);
   bytes = null;
 
@@ -514,7 +611,7 @@ async function editPage(loc, path, parts) {
   }
 
   const el = h('section', { class: 'win editwin' },
-    h('div', { class: 'titlebar' }, h('span', { class: 'grip', text: '::' }), crumbs(loc, ls.root_name, path, false), mark,
+    h('div', { class: 'titlebar' }, h('span', { class: 'grip', text: '::' }), crumbs(loc, ls.root_name, path, false), mark, present ? present.el : null,
       h('span', { class: 'spacer' }), h('span', { class: 'dim', text: tx('saves by itself') }), saveBtn,
       kind === 'odp' ? btn(tx('export .pptx'), tx('a copy in the PowerPoint format'), () => exportPptx().catch(fail))
         : rich ? btn(tx('export .docx'), tx('a copy in the Word format'), () => exportDocx().catch(fail)) : encSel,
@@ -530,6 +627,39 @@ async function editPage(loc, path, parts) {
     destroy: () => { saver.stop(); if (ed && ed.destroy) ed.destroy(); },
     shown: () => { onStatus(statusText); if (ed.focus) ed.focus(); else (ed.page || ed.scroll).focus(); },
   };
+}
+
+/* who has it open (Round 33, as the office's page shows it): with someone else, the number of
+   people; your own other tabs count, so it shows when you have it open twice; the list on hover */
+function presence() {
+  const NS = 'http://www.w3.org/2000/svg', svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const [t, a] of [['circle', { cx: 5.5, cy: 5, r: 2.6 }], ['path', { d: 'M0.5 14c0-3 2.2-5 5-5s5 2 5 5z' }], ['circle', { cx: 11.5, cy: 5.5, r: 2.2 }],
+    ['path', { d: 'M11.2 9.2c2.5 0 4.3 1.8 4.3 4.8h-3.6c0-1.9-0.3-3.5-1.4-4.7z' }]]) {
+    const n = document.createElementNS(NS, t);
+    for (const [k, v] of Object.entries(a)) n.setAttribute(k, v);
+    svg.appendChild(n);
+  }
+  const n = h('span', { text: '' }), list = h('div', { class: 'body' });
+  const el = h('span', { class: 'present', tabindex: '0', hidden: true }, svg, n, h('div', { class: 'win present-list' }, h('div', { class: 'titlebar', text: tx('open now') }), list));
+  const clock = ms => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const set = who => {
+    const people = Array.isArray(who) ? who : [];
+    if (window.editTest) window.editTest.who = people;
+    const tabs = people.reduce((k, w) => k + (w.windows || 1), 0);
+    el.hidden = tabs < 2;
+    if (el.hidden) return;
+    n.textContent = people.length > 1 ? String(people.length) : '×' + tabs;
+    const where = t => (t.place && t.place.text) || '';
+    list.replaceChildren(...people.map(w => h('div', { class: 'who' },
+      h('span', {}, h('b', { text: w.user }), w.me ? h('span', { class: 'dim', text: ' (' + tx('you') + ')' }) : null),
+      h('span', { class: 'dim', text: tx(w.view ? 'looking since {t}' : 'editing since {t}', { t: clock(w.since) }) + (w.windows > 1 ? ', ' + txn(w.windows, '{n} window', '{n} windows') : '') }),
+      ...(w.tabs || []).filter(t => where(t) || w.windows > 1).map(t => h('span', { class: 'tab' + (t.here ? ' here' : ''),
+        text: (t.here ? tx('this tab') : w.me ? tx('another tab') : t.view ? tx('looking') : tx('editing')) + (where(t) ? ': ' + where(t) : '') })))));
+    el.title = people.map(w => w.user + (w.me ? ' (' + tx('you') + ')' : '') + (w.windows > 1 ? ' ×' + w.windows : '')).join(', ');
+  };
+  return { el, set };
 }
 
 /* ---- the sheet page: ods, saving by itself the same way (merged by cell) ---- */

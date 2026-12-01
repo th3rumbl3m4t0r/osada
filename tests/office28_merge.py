@@ -135,6 +135,8 @@ def case(b, title, path, theirs, mine, probe, want, in_file=()):
         check(f"{title}: their change made", False, etag)
         return
     n0 = len(b.js("window.officeTest.merges") or [])
+    # typing here just now: mine waits for a pause, theirs is in first (as the case says)
+    b.js("window.officeTest.touch && window.officeTest.touch()")
     r = ev(b, f"(() => {{ {mine}; doc.setModified(true); return 1; }})()")
     st = put_theirs(b, path, etag)
     check(f"{title}: their save, mine made here meanwhile", r == 1 and st == 200, (r, st))

@@ -98,6 +98,16 @@ static FILES: &[(&str, &[u8], &str)] = &[
     asset!("wiki.css", CSS),
     asset!("tree.js", JS),
     asset!("tree.css", CSS),
+    // Round 31: the live stream's worker; the pages of a PDF (PDF.js, Apache 2.0: pdfjs-LICENSE)
+    asset!("live.js", JS),
+    asset!("pdfview.js", JS),
+    asset!("pdfview.css", CSS),
+    asset!("officeview.js", JS),
+    asset!("officeview.css", CSS),
+    asset!("officebar.js", JS),
+    asset!("officebar.css", CSS),
+    asset!("pdf.min.mjs", JS),
+    asset!("pdf.worker.min.mjs", JS),
 ];
 
 const TEXTS: &str = include_str!("../../static1/texts.js");

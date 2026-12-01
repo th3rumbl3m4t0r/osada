@@ -29,3 +29,20 @@
   .rich-wrap { padding: 4px; }
   .rich-page { padding: 12px; }
 }
+
+/* Round 33: LibreOffice's page (Writer at 100 %, measured): A4 width, 2 cm margins, a shadow, on
+   osada's background as LibreOffice's is; black on white whatever the theme, as the file prints */
+.rich-wrap.office { background: var(--bg); padding: 45px 12px; }
+.rich-wrap.office .rich-page { width: 21cm; max-width: 100%; min-height: 29.7cm; padding: 2cm; background: #fff; color: #000; border: 0;
+  box-shadow: 0 0 0 1px #686766, 0 1px 6px rgba(0, 0, 0, .35); line-height: normal; }
+.rich-wrap.office .rich-page h1 { font-size: 24pt; }
+.rich-wrap.office .rich-page h2 { font-size: 18pt; }
+.rich-wrap.office .rich-page h3 { font-size: 14pt; }
+.rich-wrap.office .rich-page a { color: #000080; }
+.rich-wrap.office .rich-table td { border-color: #000; }
+.rich-wrap.office .rich-page blockquote { margin: 0 0 0 1.27cm; }
+@media (max-width: 760px) {
+  .rich-wrap.office { padding: 8px 4px; }
+  .rich-wrap.office .rich-page { padding: 1cm 12px; min-height: 0; }
+}
+.rich-wrap.office .rich-page pre { margin: 0; font-family: 'Courier New', monospace; }

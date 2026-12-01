@@ -308,9 +308,24 @@ function dataUrl(type, bytes) {
 
 const Rich = { esc, hex2, safeUrl, cssFont, toRgb, toPt, firstFamily, html, flat, dataBytes, dataUrl };
 
+/* Round 33: osada's toolbar (officebar.js) over the editor, LibreOffice's commands mapped to the
+   browser's: those with one, the rest by the editor's own ways (size, colours, table, link) */
+const DOC_EXEC = {
+  '.uno:Undo': 'undo', '.uno:Redo': 'redo', '.uno:Bold': 'bold', '.uno:Italic': 'italic', '.uno:Underline': 'underline',
+  '.uno:Strikeout': 'strikeThrough', '.uno:SuperScript': 'superscript', '.uno:SubScript': 'subscript', '.uno:ResetAttributes': 'removeFormat',
+  '.uno:LeftPara': 'justifyLeft', '.uno:CenterPara': 'justifyCenter', '.uno:RightPara': 'justifyRight', '.uno:JustifyPara': 'justifyFull',
+  '.uno:DefaultBullet': 'insertUnorderedList', '.uno:DefaultNumbering': 'insertOrderedList', '.uno:DecrementIndent': 'outdent', '.uno:IncrementIndent': 'indent',
+};
+const DOC_TOGGLES = ['.uno:Bold', '.uno:Italic', '.uno:Underline', '.uno:Strikeout', '.uno:SuperScript', '.uno:SubScript',
+  '.uno:LeftPara', '.uno:CenterPara', '.uno:RightPara', '.uno:JustifyPara', '.uno:DefaultBullet', '.uno:DefaultNumbering'];
+const DOC_CMDS = Object.keys(DOC_EXEC).concat(['.uno:StyleApply', '.uno:CharFontName', '.uno:FontHeight', '.uno:Color', '.uno:CharBackColor',
+  '.uno:InsertTable', '.uno:HyperlinkDialog', '.uno:InsertGraphic']);
+// LibreOffice's paragraph styles, as the page's blocks
+const DOC_STYLES = [['Default Paragraph Style', 'p'], ['Heading 1', 'h1'], ['Heading 2', 'h2'], ['Heading 3', 'h3'], ['Block Quotation', 'blockquote'], ['Preformatted Text', 'pre']];
+
 /* The editor: toolbar + a contenteditable "paper". doc = {html, font, lost}; opts = {readonly,
    onChange(dirty), format: {write(page, base) -> the file (or a promise of it), images: the
-   picture types it keeps}} */
+   picture types it keeps}, office: the part officebar (Round 33: its toolbar, LibreOffice's page)} */
 class DocEditor {
   constructor(host, doc, opts) {
     this.opts = opts || {};
@@ -351,7 +366,8 @@ class DocEditor {
       localStorage.setItem('osada.paper', this.paper.checked ? '1' : '0');
       this.wrap.classList.toggle('paper', this.paper.checked);
     });
-    const bar = h('div', { class: 'toolbar rich-bar' },
+    const office = this.opts.office;
+    const bar = office ? h('div', {}) : h('div', { class: 'toolbar rich-bar' },
       ro ? null : [
         b(tx('undo'), tx('undo (ctrl+z)'), cmd('undo')), b(tx('redo'), tx('redo (ctrl+y)'), cmd('redo')), h('span', { class: 'sep' }),
         blockSel, this.bb, this.bi, this.bu, this.bs,
@@ -371,8 +387,22 @@ class DocEditor {
     this.page.style.fontFamily = cssFont(this.font) + ', sans-serif';
     this.page.style.fontSize = this.size + 'pt';
     this.page.innerHTML = doc.html || '<p><br></p>';
-    this.wrap = h('div', { class: 'rich-wrap' + (this.paper.checked ? ' paper' : '') }, this.page);
+    this.wrap = h('div', { class: 'rich-wrap' + (office ? ' office' : this.paper.checked ? ' paper' : '') }, this.page);
     clear(host).append(bar, this.wrap);
+    if (office) {
+      this.bar = new office.OfficeBar(bar, {
+        kind: 'text', readOnly: ro, only: DOC_CMDS, acts: ['picture'],
+        extra: [[{ act: 'rule', i: 'rule', t: 'horizontal line' }]],
+        run: (c, args) => this.command(c, args),
+        act: a => { if (a === 'picture') this.image(); else if (a === 'rule') cmd('insertHorizontalRule')(); },
+        focus: () => this.page.focus(),
+      });
+      this.bar.fonts(office.FONTS);
+      this.bar.styles(DOC_STYLES.map(([display]) => ({ display })));
+      this.bar.set('.uno:CharFontName', true, { Name: this.font });
+      this.bar.set('.uno:FontHeight', true, { Height: this.size });
+      this.bar.set('.uno:StyleApply', true, { StyleName: DOC_STYLES[0][0] });
+    }
     host.classList.add('rich-host');
     try {
       document.execCommand('defaultParagraphSeparator', false, 'p');
@@ -397,7 +427,25 @@ class DocEditor {
 
   get images() { return (this.opts.format && this.opts.format.images) || ['image/png', 'image/jpeg']; }
 
-  destroy() { document.removeEventListener('selectionchange', this.onSel); }
+  destroy() { document.removeEventListener('selectionchange', this.onSel); if (this.bar) this.bar.destroy(); }
+
+  /* a command of osada's toolbar (LibreOffice's name, its arguments as [name, value, type]) */
+  command(c, args) {
+    const arg = n => { const a = (args || []).find(x => x[0] === n); return a ? a[1] : undefined; };
+    const hex = n => '#' + ((n >>> 0) & 0xffffff).toString(16).padStart(6, '0');
+    this.page.focus();
+    if (DOC_EXEC[c]) document.execCommand(DOC_EXEC[c], false, null);
+    else if (c === '.uno:StyleApply') { const st = DOC_STYLES.find(x => x[0] === arg('Style')); if (st) document.execCommand('formatBlock', false, st[1]); }
+    else if (c === '.uno:CharFontName') { const f = arg('CharFontName.FamilyName'); if (f) document.execCommand('fontName', false, f); }
+    else if (c === '.uno:FontHeight') { const n = +arg('FontHeight.Height'); if (n > 0) this.fontSize(n); }
+    else if (c === '.uno:Color') { const v = arg('Color'); if (v < 0) this.autoColor(); else document.execCommand('foreColor', false, hex(v)); }
+    else if (c === '.uno:CharBackColor') { const v = arg('CharBackColor'); document.execCommand('hiliteColor', false, v < 0 ? 'transparent' : hex(v)); }
+    else if (c === '.uno:InsertTable') { this.table(); return; }
+    else if (c === '.uno:HyperlinkDialog') { this.link(); return; }
+    else return;
+    this.touch();
+    this.states();
+  }
 
   touch() {
     this.rev = (this.rev || 0) + 1;   // a change: what was being saved meanwhile is not all of it
@@ -408,8 +456,24 @@ class DocEditor {
   markSaved() { this.dirty = false; if (this.opts.onChange) this.opts.onChange(false); }
 
   states() {
-    if (!this.page.contains(document.getSelection().anchorNode)) return;
+    const sel = document.getSelection();
+    if (!this.page.contains(sel.anchorNode)) return;
     const q = c => { try { return document.queryCommandState(c); } catch (e) { return false; } };
+    if (this.bar) {
+      const en = c => { try { return document.queryCommandEnabled(c); } catch (e) { return true; } };
+      for (const c of DOC_TOGGLES) this.bar.set(c, true, q(DOC_EXEC[c]));
+      this.bar.set('.uno:Undo', en('undo'));
+      this.bar.set('.uno:Redo', en('redo'));
+      // the paragraph's style, the font and its size where the cursor is
+      const n = sel.anchorNode, e = n.nodeType === 1 ? n : n.parentElement;
+      const blk = e && e !== this.page ? e.closest('h1, h2, h3, h4, h5, h6, blockquote, pre, p, li') : null;
+      const st = DOC_STYLES.find(x => blk && this.page.contains(blk) && x[1] === blk.tagName.toLowerCase());
+      this.bar.set('.uno:StyleApply', true, { StyleName: st ? st[0] : DOC_STYLES[0][0] });
+      const cs = getComputedStyle(e || this.page);
+      this.bar.set('.uno:CharFontName', true, { Name: firstFamily(cs.fontFamily) || this.font });
+      this.bar.set('.uno:FontHeight', true, { Height: Math.round(parseFloat(cs.fontSize) * 0.75 * 2) / 2 });
+      return;
+    }
     this.bb.classList.toggle('on', q('bold'));
     this.bi.classList.toggle('on', q('italic'));
     this.bu.classList.toggle('on', q('underline'));

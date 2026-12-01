@@ -116,6 +116,12 @@ impl Web {
                 }
             }
         }
+        // Round 34: the office's page may run LibreOffice's threads inside a frame of osada's file
+        // page (Document-Isolation-Policy isolates the page itself, whatever holds it)
+        let dip = HeaderName::from_static("document-isolation-policy");
+        if site.office && !res.headers().contains_key(&dip) {
+            res.headers_mut().insert(dip, HeaderValue::from_static("isolate-and-credentialless"));
+        }
         res
     }
 
@@ -220,6 +226,12 @@ impl Web {
             file = file.join("index.html");
         }
         let mut status = StatusCode::OK;
+        // a file inside an Emscripten package (Round 33: LibreOffice's fonts, from the office's engine)
+        if !tokio::fs::metadata(&file).await.is_ok_and(|m| m.is_file()) {
+            if let Some((pkg, at, len)) = packaged(&root, &rel).await {
+                return send_part(&pkg, &file, (at, len), req.headers(), req.method() == Method::HEAD).await;
+            }
+        }
         if !tokio::fs::metadata(&file).await.is_ok_and(|m| m.is_file()) {
             if spa {
                 file = root.join("index.html");
@@ -395,19 +407,49 @@ fn accepts(req: &HeaderMap, enc: &str) -> bool {
     })
 }
 
+/// `<root>/<pkg>.data/<path>`: the file `/<path>` of the Emscripten package `<pkg>.data`, where
+/// `<pkg>.data.js.metadata` places it -> (the package, offset, length). None: not one.
+async fn packaged(root: &Path, rel: &Path) -> Option<(PathBuf, u64, u64)> {
+    let comps: Vec<_> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    let i = comps.iter().position(|c| c.ends_with(".data"))?;
+    if i + 1 >= comps.len() {
+        return None;
+    }
+    let pkg = root.join(comps[..=i].iter().collect::<PathBuf>());
+    let inner = format!("/{}", comps[i + 1..].join("/"));
+    let meta = tokio::fs::read(root.join(comps[..i].iter().collect::<PathBuf>()).join(format!("{}.js.metadata", comps[i]))).await.ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&meta).ok()?;
+    let f = v.get("files")?.as_array()?.iter().find(|f| f.get("filename").and_then(|n| n.as_str()) == Some(inner.as_str()))?;
+    let (start, end) = (f.get("start")?.as_u64()?, f.get("end")?.as_u64()?);
+    // the package itself is in the root (as any file served)
+    let (Ok(c), Ok(r)) = (tokio::fs::canonicalize(&pkg).await, tokio::fs::canonicalize(root).await) else { return None };
+    let len = tokio::fs::metadata(&c).await.ok()?.len();
+    (c.starts_with(&r) && end >= start && end <= len).then_some((c, start, end - start))
+}
+
 async fn send_file(file: &Path, status: StatusCode, req: &HeaderMap, head: bool) -> Response {
     send_file_as(file, file, None, status, req, head).await
 }
 
+/// A part of `file` (at, length), sent as the file `typed`.
+async fn send_part(file: &Path, typed: &Path, part: (u64, u64), req: &HeaderMap, head: bool) -> Response {
+    send_window(file, typed, None, Some(part), StatusCode::OK, req, head).await
+}
+
 /// `file` sent as `typed` (its type from that name); `enc`: the content coding `file` has.
 async fn send_file_as(file: &Path, typed: &Path, enc: Option<&str>, status: StatusCode, req: &HeaderMap, head: bool) -> Response {
+    send_window(file, typed, enc, None, status, req, head).await
+}
+
+async fn send_window(file: &Path, typed: &Path, enc: Option<&str>, part: Option<(u64, u64)>, status: StatusCode, req: &HeaderMap, head: bool) -> Response {
     let Ok(mut f) = tokio::fs::File::open(file).await else { return plain(StatusCode::NOT_FOUND, "not found") };
     let Ok(meta) = f.metadata().await else { return plain(StatusCode::NOT_FOUND, "not found") };
-    let size = meta.len();
+    let (base, size) = part.unwrap_or((0, meta.len()));
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-    let etag = match enc {
-        Some(e) => format!("\"{mtime:x}-{size:x}-{e}\""),
-        None => format!("\"{mtime:x}-{size:x}\""),
+    let etag = match (enc, part) {
+        (Some(e), _) => format!("\"{mtime:x}-{size:x}-{e}\""),
+        (None, Some((at, _))) => format!("\"{mtime:x}-{size:x}-@{at:x}\""),
+        (None, None) => format!("\"{mtime:x}-{size:x}\""),
     };
     let ctype = mime_guess::from_path(typed).first_or_octet_stream();
     let ctype = if ctype.type_() == "text" || ctype.essence_str() == "application/javascript" { format!("{}; charset=utf-8", ctype.essence_str()) } else { ctype.essence_str().to_string() };
@@ -444,7 +486,7 @@ async fn send_file_as(file: &Path, typed: &Path, enc: Option<&str>, status: Stat
     if head {
         return b.body(Body::empty()).expect("a response");
     }
-    if start > 0 && f.seek(SeekFrom::Start(start)).await.is_err() {
+    if base + start > 0 && f.seek(SeekFrom::Start(base + start)).await.is_err() {
         return plain(StatusCode::INTERNAL_SERVER_ERROR, "cannot read the file");
     }
     b.body(Body::from_stream(ReaderStream::new(f.take(len)))).expect("a response")
@@ -565,6 +607,33 @@ mod tests {
         own.headers.insert("Cross-Origin-Embedder-Policy".into(), "require-corp".into());
         let r = web.serve("site", &own, get("/"), &v).await;
         assert_eq!(r.headers()["cross-origin-embedder-policy"], "require-corp");
+        assert!(r.headers().get("document-isolation-policy").is_none());
+        // the office's site: isolated wherever it is held (Round 34)
+        own.office = true;
+        let r = web.serve("site", &own, get("/"), &v).await;
+        assert_eq!(r.headers()["document-isolation-policy"], "isolate-and-credentialless");
+        // a file inside an Emscripten package (Round 33): by its name, ranges and ETag as a file's
+        std::fs::write(root.join("pkg.data"), "aaaaFONTDATAzzz").unwrap();
+        std::fs::write(root.join("pkg.data.br"), "BROTLI").unwrap();
+        std::fs::write(root.join("pkg.data.js.metadata"), r#"{"files":[{"filename":"/share/fonts/A-Regular.ttf","start":4,"end":12},{"filename":"/bad","start":4,"end":99}]}"#).unwrap();
+        let r = web.files("site", false, None, with("gzip, br")).await;
+        assert_eq!(r.headers()[header::CONTENT_ENCODING], "br");
+        let r = web.files("site", false, None, get("/pkg.data/share/fonts/A-Regular.ttf")).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()[header::CONTENT_TYPE], "font/ttf");
+        assert!(r.headers().get(header::CONTENT_ENCODING).is_none());
+        let tag = r.headers()[header::ETAG].to_str().unwrap().to_string();
+        assert_eq!(axum::body::to_bytes(r.into_body(), 100).await.unwrap(), "FONTDATA");
+        let part = Request::builder().uri("/pkg.data/share/fonts/A-Regular.ttf").header(header::RANGE, "bytes=2-").body(Body::empty()).unwrap();
+        let r = web.files("site", false, None, part).await;
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(r.headers()[header::CONTENT_RANGE], "bytes 2-7/8");
+        assert_eq!(axum::body::to_bytes(r.into_body(), 100).await.unwrap(), "NTDATA");
+        let again = Request::builder().uri("/pkg.data/share/fonts/A-Regular.ttf").header(header::IF_NONE_MATCH, &tag).body(Body::empty()).unwrap();
+        assert_eq!(web.files("site", false, None, again).await.status(), StatusCode::NOT_MODIFIED);
+        for none in ["/pkg.data/share/fonts/B.ttf", "/pkg.data/bad", "/other.data/share/fonts/A-Regular.ttf"] {
+            assert_eq!(web.files("site", false, None, get(none)).await.status(), StatusCode::NOT_FOUND, "{none}");
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

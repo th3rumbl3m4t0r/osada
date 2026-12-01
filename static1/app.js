@@ -8,7 +8,9 @@ const S = { me: null, page: null, url: '', seq: 0 };
 /* ---- urls: /files/<loc>/<path>, /view/…, /edit/…; paths are /a/b ---- */
 function encP(p) { const e = encPath(p); return e ? '/' + e : ''; }
 /* the office suite (Round 18): what it opens, and its page for a file; back: here */
-function officeKind(name) { return !!S.me.office && /^(doc|sheet|slides|rtf|csv)$/.test(kindOf(name)); }
+// Round 31: one viewer per kind of file. rtf and csv stay with the light editors; documents,
+// spreadsheets and presentations are LibreOffice's
+function officeKind(name) { return !!S.me.office && /^(doc|sheet|slides)$/.test(kindOf(name)); }
 function officeUrl(loc, path, write, back) {
   return S.me.office + '?' + new URLSearchParams({ loc, path, ...(write ? {} : { ro: '1' }), back: back || location.pathname + location.search });
 }
@@ -16,10 +18,43 @@ function officeUrl(loc, path, write, back) {
    with Basic and VBA, saving by itself and taking in what others save), unless this browser is set
    to the quick editors (settings); csv and plain text stay in the quick editors */
 function officeEdits(name) {
-  return !!(S.me && S.me.office) && !offline() && localStorage.getItem('osada.editor') !== 'quick' && /^(doc|sheet|slides|rtf)$/.test(kindOf(name));
+  return !!(S.me && S.me.office) && !offline() && localStorage.getItem('osada.editor') !== 'quick' && /^(doc|sheet|slides)$/.test(kindOf(name));
 }
 /* what "edit" does for a file: the office for those, else the quick editors' (util.js) */
 function canEditIn(name) { return officeEdits(name) ? 'office' : editorOf(name); }
+/* a person's own settings (Round 33, /api/me/prefs): kept with the account, so they follow the
+   person from browser to browser; null goes back to osada's default */
+function setPref(name, value) {
+  return api('PUT', '/api/me/prefs', { name, value }).then(() => { if (S.me) S.me.prefs = Object.assign({}, S.me.prefs, { [name]: value }); });
+}
+/* the width a csv's columns open with: "fit" (to what is in them) or centimetres, LibreOffice's
+   2.26 cm by default; on the csv editor's toolbar and in the settings */
+const COL_WIDTHS = ['fit', 1.5, 2, 2.26, 2.5, 3, 4, 5, 6];
+function colWidthSelect(cur, onPick, cls) {
+  if (cur === undefined || cur === null) cur = 2.26;
+  const s = h('select', { class: cls || null, title: tx('default column width'), 'aria-label': tx('default column width') });
+  const fill = v => {
+    const nums = COL_WIDTHS.slice(1).concat(typeof v === 'number' && !COL_WIDTHS.includes(v) ? [v] : []).sort((a, b) => a - b);
+    s.replaceChildren(...['fit'].concat(nums).map(x => h('option', { value: String(x),
+      text: x === 'fit' ? tx('columns fit what is in them') : x === 2.26 ? tx("{cm} cm (LibreOffice's)", { cm: x.toLocaleString() }) : tx('{cm} cm', { cm: x.toLocaleString() }) })),
+    h('option', { value: 'other', text: tx('other width…') }));
+    s.value = String(v);
+  };
+  fill(cur);
+  s.addEventListener('change', async () => {
+    let v = s.value;
+    if (v === 'other') {
+      const a = await ask(tx('default column width'), tx('centimetres'), String(cur === 'fit' ? 2.26 : cur), tx('set'));
+      const n = a === null ? NaN : parseFloat(String(a).replace(',', '.'));
+      if (!(n >= 0.3 && n <= 30)) { if (a !== null) toast(tx('a width from 0.3 to 30 cm'), 'err'); fill(cur); return; }
+      v = Math.round(n * 100) / 100;
+    } else if (v !== 'fit') v = +v;
+    cur = v;
+    fill(v);
+    onPick(v);
+  });
+  return s;
+}
 const U = {
   files: (loc, p) => '/files/' + loc + '/' + encPath(p),
   view: (loc, p) => '/view/' + loc + encP(p),
@@ -434,11 +469,13 @@ class FilesView {
   }
 
   page() {
+    // Round 34: views made behind the folder for its office files that have none (viewer.js)
+    const views = this.write ? viewsBehind(this.loc, this.path) : null;
     return {
       el: this.el, cls: 'fill', title: (this.loc === 'home' ? tx('home') : this.ls.root_name) + (this.path === '/' ? '' : this.path),
       key: e => this.key(e),
-      onUploaded: (loc, p) => { if (loc === this.loc && p.startsWith(this.path === '/' ? '/' : this.path + '/')) this.soon(); },
-      destroy: () => clearTimeout(this.timer),
+      onUploaded: (loc, p) => { if (loc === this.loc && p.startsWith(this.path === '/' ? '/' : this.path + '/')) { this.soon(); if (views) views.again(); } },
+      destroy: () => { clearTimeout(this.timer); if (views) views.stop(); },
       shown: () => { this.upd(); this.wrap.focus(); },
     };
   }
@@ -1016,12 +1053,24 @@ async function viewPage(loc, path) {
   }
   if (!ls.file) return { redirect: U.files(loc, path) };
   const name = ls.file.name, dir = parentPath(path), inFolder = splitPath(path).length > 0, write = ls.write && !offline();
+  const back = inFolder ? U.files(loc, dir) : '/shared';
+  // Round 36: a spreadsheet's or a text's page is the office itself; a browser that cannot hold
+  // LibreOffice in this page (Firefox, Safari) goes to the office's own page for it
+  if (officeFirst(name) && !(behindOk() && dipLikely())) {
+    location.replace(officeUrl(loc, path, false, back) + '&via=view' + (write ? '&w=1' : ''));
+    return { el: h('div', { class: 'viewer-note dim', text: tx('opening the office…') }), title: name };
+  }
   let siblings = null;
   if (inFolder) {
     try { siblings = (await api('GET', U.ls(loc, dir))).entries.filter(e => !e.dir).map(e => e.name); } catch (e) { /* no prev / next */ }
   }
   const v = viewer({
     name, raw: U.raw(loc, path), siblings,
+    // Round 31: the office's ready-made view, else the office itself (read only there; edit from it)
+    rendition: S.me.office && officeKind(name) ? U.raw(loc, path).replace(/^\/api\/raw\//, '/api/rendition/') : null,
+    office: S.me.office && officeKind(name) ? () => location.replace(officeUrl(loc, path, false, back) + '&via=view' + (write ? '&w=1' : '')) : null,
+    // Round 34: the office's page held behind the view (officeview.js)
+    frameUrl: S.me.office && officeKind(name) && !offline() ? officeUrl(loc, path, false, back) + '&via=view' + (write ? '&w=1' : '') + '&embed=1' : null,
     rawOf: n => U.raw(loc, joinPath(dir, n)),
     // something taken out of the file (an attachment), kept next to it
     save: write ? async (n, bytes) => {
@@ -1053,7 +1102,8 @@ async function viewPage(loc, path) {
     },
   });
   const go = n => { if (n) navigate(U.view(loc, joinPath(dir, n)), true); };
-  const back = inFolder ? U.files(loc, dir) : '/shared';
+  // edit: in LibreOffice behind the view where it is (Round 34), else the editor's page
+  const edit = () => { if (!(canEdit === 'office' && v.edit())) navigate(U.edit(loc, path)); };
   // spreadsheets and documents not edited here are edited as an .ods / .odt made from them
   const canEdit = write && canEditIn(name), conv = write && !canEdit ? { sheet: 'ods', doc: 'odt', slides: 'odp' }[kindOf(name)] : null;
   const quick = write && canEdit === 'office' && editorOf(name);
@@ -1068,7 +1118,7 @@ async function viewPage(loc, path) {
     h('div', { class: 'titlebar' }, h('span', { class: 'grip', text: '::' }),
       inFolder ? crumbs(loc, ls.root_name, path, false) : h('span', { class: 'crumbs' }, h('span', { class: 'here', text: name })),
       h('span', { class: 'spacer' }), nav,
-      canEdit ? btn(tx('edit'), canEdit === 'office' ? tx('edit in the office: LibreOffice in the browser, saving by itself (e)') : tx('edit (e)'), () => navigate(U.edit(loc, path))) : null,
+      canEdit ? btn(tx('edit'), canEdit === 'office' ? tx('edit in the office: LibreOffice in the browser, saving by itself (e)') : tx('edit (e)'), edit) : null,
       quick ? btn(tx('quick edit'), tx('edit in the quick editor (saves by itself too)'), () => navigate(U.edit(loc, path) + '?quick=1')) : null,
       conv === 'ods' ? btn(tx('edit as .ods'), tx('spreadsheets are edited as .ods: make one from this next to it, and edit that'), () => withPart('edit', x => x.editAsOds(loc, path, name)).catch(fail)) : null,
       conv === 'odt' ? btn(tx('edit as .odt'), tx('documents are edited as .odt: make one from this next to it, and edit that'), () => withPart('edit', x => x.editAsOdt(loc, path, name)).catch(fail)) : null,
@@ -1084,8 +1134,13 @@ async function viewPage(loc, path) {
   return {
     el, cls: 'fill', title: name,
     status: tx('{size}, modified {time}', { size: fmtSize(ls.file.size), time: fmtTime(ls.file.mtime) }),
-    // home coming back does not stop a video
-    stay: kindOf(name) === 'video' || kindOf(name) === 'audio',
+    // home coming back does not stop a video, nor LibreOffice behind the view
+    stay: kindOf(name) === 'video' || kindOf(name) === 'audio' || officeKind(name),
+    // what LibreOffice behind the view has not saved yet (Round 34)
+    autosaves: true,
+    dirty: () => v.dirty(),
+    save: () => v.save(),
+    pop: () => v.pop(),
     destroy: () => v.destroy(),
     key: e => {
       if (isTyping(e) || e.ctrlKey || e.metaKey || e.altKey) return false;
@@ -1093,7 +1148,7 @@ async function viewPage(loc, path) {
       if (e.key === 'ArrowLeft' && !media && v.prev) { go(v.prev); return true; }
       if (e.key === 'ArrowRight' && !media && v.next) { go(v.next); return true; }
       if (e.key === 'Escape') { navigate(back); return true; }
-      if (e.key === 'e' && canEdit) { navigate(U.edit(loc, path)); return true; }
+      if (e.key === 'e' && canEdit) { edit(); return true; }
       return false;
     },
   };
@@ -1216,3 +1271,15 @@ window.addEventListener('beforeunload', e => {
 });
 // the texts of the language in use first (i18n.js)
 LANG_READY.then(route);
+
+/* Round 32: someone mentioned you in a comment (comments.rs, live.js): said in the tab you are
+   looking at, with the file a click away (and by mail, when they have a mailbox here) */
+if (window.osadaLive) window.osadaLive.on(m => {
+  if (!m || m.event !== 'mention' || document.visibilityState !== 'visible') return;
+  const d = m.data || {};
+  toast(tx('{who} mentioned you in {file}: {text}', { who: d.name || d.by || '', file: d.file || '', text: String(d.text || '').slice(0, 160) }), 'warn');
+  const body = $('#toast .body');
+  if (body && typeof d.url === 'string' && d.url.startsWith('/view/')) body.appendChild(h('div', {}, h('a', { href: d.url, text: tx('open it'), onclick: e => { e.preventDefault(); $('#toast').hidden = true; navigate(d.url); } })));
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { const t = $('#toast'); if (t) t.hidden = true; }, 12000);
+});
