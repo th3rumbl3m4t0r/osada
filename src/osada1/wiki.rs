@@ -871,10 +871,61 @@ const GUIDE_PICS: &[(&str, &[u8])] = &[
     ("view.sk.png", include_bytes!("../../docs/wiki/osada/view.sk.png")),
 ];
 
+/// The guide's own addresses: `{home|words}`, `{public|words}`, `{apk|words}` in its texts are
+/// this instance's (`fill`), else the words.
+fn guide_addresses(app: &App) -> Vec<(&'static str, Option<String>)> {
+    let env = |k: &str| std::env::var(k).ok().map(|v| v.trim().trim_end_matches('/').to_string()).filter(|v| v.starts_with("http://") || v.starts_with("https://"));
+    // at home: OSADA_HOME_URL, else the sign-in issuer or the bound address when it is on a home network
+    let home_net = |host: &str| match host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v)) => v.is_private(),
+        Ok(std::net::IpAddr::V6(v)) => (v.segments()[0] & 0xfe00) == 0xfc00,
+        Err(_) => false,
+    };
+    let host_of = |u: &str| {
+        let a = u.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
+        if a.starts_with('[') { a.trim_start_matches('[').split(']').next().unwrap_or("").to_string() } else { a.split(':').next().unwrap_or("").to_string() }
+    };
+    let home = env("OSADA_HOME_URL")
+        .or_else(|| app.cfg.oidc_issuer.clone().filter(|u| u.starts_with("http://") && home_net(&host_of(u))))
+        .or_else(|| {
+            let (ip, port) = app.cfg.bind.rsplit_once(':')?;
+            home_net(ip).then(|| if port == "80" { format!("http://{ip}") } else { format!("http://{ip}:{port}") })
+        });
+    let public = app.cfg.public_url.clone().filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+    // the Android app's download (Obtainium): OSADA_APK_URL
+    let apk = std::env::var("OSADA_APK_URL").ok().map(|v| v.trim().to_string()).filter(|v| v.starts_with("http://") || v.starts_with("https://"));
+    vec![("home", home), ("public", public), ("apk", apk)]
+}
+
+/// `{key|words}` (or `{key}`) as `vals` has `key`: its value, else the words; other braces stay.
+fn fill(text: &str, vals: &[(&str, Option<String>)]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let Some(j) = tail.find('}') else {
+            out.push_str(tail);
+            return out;
+        };
+        let inner = &tail[1..j];
+        let (key, words) = inner.split_once('|').unwrap_or((inner, ""));
+        match vals.iter().find(|(k, _)| *k == key) {
+            Some((_, v)) => out.push_str(v.as_deref().unwrap_or(words)),
+            None => out.push_str(&tail[..=j]),
+        }
+        rest = &tail[j + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn guide(app: &App) -> anyhow::Result<()> {
     use sha2::Digest;
+    let addresses = guide_addresses(app);
+    let filled: Vec<(&str, String)> = GUIDE_TEXTS.iter().map(|(l, t)| (*l, fill(t, &addresses))).collect();
     let mut h = sha2::Sha256::new();
-    for (l, t) in GUIDE_TEXTS {
+    for (l, t) in &filled {
         h.update(l.as_bytes());
         h.update(t.as_bytes());
     }
@@ -887,7 +938,7 @@ pub fn guide(app: &App) -> anyhow::Result<()> {
         return Ok(());
     }
     let mut texts = Vec::new();
-    for (lang, s) in GUIDE_TEXTS {
+    for (lang, s) in &filled {
         texts.push(text_of(&format!("{lang}.md"), lang, s)?);
     }
     let pics = GUIDE_PICS.iter().map(|(n, b)| (n.to_string(), b.to_vec())).collect();
@@ -986,6 +1037,19 @@ fn import(app: &App, slug: &str, mut texts: Vec<(String, String, String)>, pics:
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn guide_addresses_filled() {
+        let v = vec![("home", Some("http://10.0.0.5".to_string())), ("public", None), ("apk", None)];
+        assert_eq!(fill("- At home: **{home|ask}**", &v), "- At home: **http://10.0.0.5**");
+        assert_eq!(fill("away: **{public|the address for outside}**; {apk}", &v), "away: **the address for outside**; ");
+        assert_eq!(fill("code {x} and { open", &v), "code {x} and { open");
+        for (l, t) in GUIDE_TEXTS {
+            let out = fill(t, &v);
+            assert!(!out.contains("{home") && !out.contains("{public") && !out.contains("{apk"), "{l}");
+            assert!(!out.contains("192.168.") && !out.contains("th3rumbl3"), "{l}");
+        }
+    }
+
     use super::*;
 
     #[test]

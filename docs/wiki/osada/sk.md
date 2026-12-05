@@ -4,8 +4,8 @@ osada je naše úložisko súborov doma: jeden malý server uchováva súbory v�
 
 ## Prihlásenie
 
-- Doma: **http://192.168.1.10**
-- Mimo domova: **https://shelf.example.org**, ale len zo sietí, ktoré admin vášmu účtu povolil (admin → používatelia → zvonku). Ak sa objaví, že účet odtiaľ nemožno použiť, povedzte.
+- Doma: **{home|adresa, ktorú vám dal admin}**
+- Mimo domova: **{public|adresa na prístup zvonku od admina}**, ale len zo sietí, ktoré admin vášmu účtu povolil (admin → používatelia → zvonku). Ak sa objaví, že účet odtiaľ nemožno použiť, povedzte.
 - Účty zakladá admin. Heslo si zmeníte v **nastaveniach**.
 - Voľba jazyka je vpravo hore (EN CZ SK HU FR AT). Po prihlásení sa zapamätá pre váš účet a platí aj v ďalších prehliadačoch.
 
@@ -55,7 +55,7 @@ Súbory Wordu, Excelu a PowerPointu sa upravujú ako kópia vedľa nich: vytvor�
 
 ## V telefóne
 
-Aplikácia pre Android je osada v aplikácii. Nainštalujte ju cez Obtainium z **http://192.168.1.10:88/** (doma); Obtainium ju udržiava aktuálnu. Na domácej Wi-Fi aplikácia používa domácu adresu, inde verejnú.
+Aplikácia pre Android je osada v aplikácii. Nainštalujte ju cez Obtainium z **{apk|adresy, ktorú vám dá admin}** (doma); Obtainium ju udržiava aktuálnu. Na domácej Wi-Fi aplikácia používa domácu adresu, inde verejnú.
 
 - **nastavenia → telefóny** spáruje telefón a kopíruje jeho priečinky (fotoaparát, snímky obrazovky a podobne) do vášho domova: každú hodinu a čoskoro po každej novej fotke.
 - **Zdieľať → osada** v akejkoľvek aplikácii uloží súbory do domova a vytvorí odkaz, ktorý môžete skopírovať alebo poslať e-mailom.
@@ -66,7 +66,7 @@ Aplikácia pre Android je osada v aplikácii. Nainštalujte ju cez Obtainium z *
 
 Keď server doma nie je dostupný (výpadok prúdu, internetu), osada sa aj tak otvorí z toho, čo si váš prehliadač alebo telefón uložil: priečinky, ktoré ste prezerali, súbory, ktoré ste otvorili, a táto wiki. Hovorí to pruh hore, nič nemožno zmeniť a čo zariadenie nikdy neotvorilo, je zašednuté. Verejné odkazy ďalej fungujú pre súbory, ktoré už verejný server vydal. Len čo domov znova odpovie, pruh zmizne a všetko funguje ako predtým.
 
-(V prehliadači to funguje cez https://shelf.example.org; obyčajná http adresa doma si nič uložiť nemôže. Aplikácia v telefóne si kópie drží v oboch prípadoch.)
+(V prehliadači to funguje cez {public|adresu na prístup zvonku}; obyčajná http adresa doma si nič uložiť nemôže. Aplikácia v telefóne si kópie drží v oboch prípadoch.)
 
 ## Wiki
 

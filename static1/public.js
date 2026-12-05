@@ -19,7 +19,7 @@
   OFF.changed = on => { if (!on) toast(tx('osada at home answers again')); };
 
   async function get(url) {
-    // with cookies: an SSL-inspecting proxy (Zscaler) keeps its own on this site and
+    // with cookies: an SSL-inspecting proxy (a company's) keeps its own on this site and
     // refuses requests without them (403 that never reaches osada); /s/ ignores ours
     let r;
     try { r = await fetch(url, { credentials: 'same-origin' }); } catch (e) { setOffline(true); throw new Error(tx('server unreachable')); }

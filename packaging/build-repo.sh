@@ -61,7 +61,11 @@ S=$WORK/osada-$VER
 mkdir -p "$S"
 install -m 755 "$BIN" "$S/osada"
 install -m 755 "$SRC/packaging/osada-setup" "$S/osada-setup"
-install -m 644 "$SRC/packaging/INSTALL.md" "$SRC/README.md" "$SRC/LICENSE" "$S/"
+install -m 644 "$SRC/packaging/INSTALL.md" "$SRC/LICENSE" "$S/"
+# the packages carry the user-facing README (packaging/README.md, the one published on GitHub),
+# not the working notes in README.md; a tree without it (GitHub's) has only the user-facing one
+README=$SRC/packaging/README.md; [ -f "$README" ] || README=$SRC/README.md
+install -m 644 "$README" "$S/README.md"
 # the webmail osada-setup mail installs in Stalwart (maildot's build, maildot-webmail-<version>-<hash>.zip)
 WEBMAIL=${OSADA_WEBMAIL:-$(ls "$CACHE"/dl/maildot-webmail-*.zip 2>/dev/null | sort -V | tail -1)}
 [ -s "$WEBMAIL" ] || { echo "OSADA_WEBMAIL: maildot's webmail zip (or one in $CACHE/dl)" >&2; exit 1; }

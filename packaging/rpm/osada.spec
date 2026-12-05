@@ -74,6 +74,15 @@ install -Dm644 -t %{buildroot}%{_datadir}/osada maildot-webmail-*.zip
 %{_datadir}/osada/maildot-webmail-*.zip
 
 %changelog
+* Sat Dec 05 2026 osada <packages@repo.th3rumbl3.com> - 0.3.16-1
+- no addresses of the instance it was made on: the guide in the wiki takes this instance's
+  (OSADA_PUBLIC_URL; at home OSADA_HOME_URL, else the sign-in issuer or the bound address on a home
+  network; the Android app's download OSADA_APK_URL), else says to ask the admin; the admin pages'
+  examples are example addresses; no menu of another host's apps
+- the webmail is maildot-webmail 0.4.1 (mail rules as cards) without any instance's addresses;
+  osada-setup mail makes this instance's copy, signing in at its osada
+- the README in the package is the user-facing one
+
 * Sat Dec 05 2026 osada <packages@repo.th3rumbl3.com> - 0.3.15-1
 - Stalwart's own logs, optional (admin → mail → mail logs): basic (sign-ins, failed ones, bans,
   changes in Stalwart's administration), mail (every message's way from its session through the

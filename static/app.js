@@ -1661,7 +1661,7 @@ function backupsBox() {
 // the roles a node has for files (T2), as node control's roles
 const FILE_ROLES = [['store', 'storage (all its data)', 'keeps data: the files, and also the directory, wiki, chat, links, mail, calendar and contacts of the OUs placed on it. Unticked: you are asked where what it keeps goes'],
   ['cache', 'cache', 'keeps copies of files fetched through it (an edge); sends one only after home said yes to the very request'],
-  ['public-cache', 'external cache', 'keeps public links, the pages and static files for when home is away (as edge1 was in 0.1)']];
+  ['public-cache', 'external cache', 'keeps public links, the pages and static files for when home is away (an edge in front of home)']];
 
 /// T2: every node with its roles for files and what it keeps; other storage; where the nightly backup goes.
 function filesWhere() {
@@ -1861,7 +1861,7 @@ function appsTab() {
     h('pre', { class: 'secret' }, `issuer:        ${o.issuer || '(not set)'}\nclient_id:     ${id}${secret ? '\nclient_secret: ' + secret : ''}`)), [h('button', { type: 'button', class: 'primary', onclick: () => { drawAdmin(); } }, 'done')]);
   const dialogFor = (o, c) => {
     const name = h('input', { value: c ? c.name : '', disabled: !!c, placeholder: 'e.g. tracker; it is the client_id' });
-    const uris = h('textarea', { rows: 3, spellcheck: false, placeholder: 'http://192.168.1.11/oauth2/callback' });
+    const uris = h('textarea', { rows: 3, spellcheck: false, placeholder: 'http://apps.lan/oauth2/callback' });
     uris.value = c ? c.redirect_uris.join('\n') : '';
     const who = h('input', { value: c ? c.users : '', placeholder: 'everyone' });
     let pub = false;
@@ -2176,9 +2176,9 @@ function webSites() {
     s.names ||= []; s.exposed_on ||= (fresh && edges()[0] ? [edges()[0]] : []); s.routes ||= []; s.front ||= 'tls';
     const c = s.content || { kind: 'static' };
     const area = (rows, value, ph) => { const t = h('textarea', { rows, spellcheck: false, placeholder: ph }); t.value = value; return t; };
-    const nameIn = h('input', { value: fresh ? '' : name, disabled: !fresh, placeholder: 'pplc', pattern: '[a-z][a-z0-9\\-]*' });
+    const nameIn = h('input', { value: fresh ? '' : name, disabled: !fresh, placeholder: 'mysite', pattern: '[a-z][a-z0-9\\-]*' });
     const title = h('input', { value: m.title || '' });
-    const names = area(2, s.names.join('\n'), 'pplc.example.net\nwww.pplc.example.net');
+    const names = area(2, s.names.join('\n'), 'example.org\nwww.example.org');
     let runs = m.node;
     const rp = nodePicker(hosts(m.node), m.node, row => { if (row) runs = row.name; });
     // its OU (D-U28): who manages it, where its files belong
@@ -2203,8 +2203,8 @@ function webSites() {
     const jCommand = area(3, (c.command || []).join('\n'), 'python3\nmorning.py\n/out/morning.html');
     const jSchedule = h('input', { value: c.schedule || '', placeholder: '4,24,44 * * * *', size: 24, id: 'job-schedule' });
     const jEnv = area(2, Object.entries(c.kind === 'job' ? c.env || {} : {}).map(([k, v]) => `${k}=${v}`).join('\n'), 'TZ=Europe/Berlin');
-    const jWrites = area(3, (c.writes || []).map(w => `${w.file} ${w.site}:${w.path}`).join('\n'), 'morning.html pplc:/morning.html');
-    const jHosts = area(2, Object.entries(c.kind === 'job' ? c.hosts || {} : {}).map(([k, v]) => `${k} ${v}`).join('\n'), 'db.example.org 192.168.1.12');
+    const jWrites = area(3, (c.writes || []).map(w => `${w.file} ${w.site}:${w.path}`).join('\n'), 'morning.html mysite:/morning.html');
+    const jHosts = area(2, Object.entries(c.kind === 'job' ? c.hosts || {} : {}).map(([k, v]) => `${k} ${v}`).join('\n'), 'db.example.org 192.0.2.10');
     const jTimeout = h('input', { type: 'number', min: 10, max: 86400, value: c.timeout || '', placeholder: '600', style: 'width:7em' });
     // Round 19: the node its outgoing connections exit by (every node can be one: nothing to deploy)
     let egress = c.egress || '';
@@ -2217,7 +2217,7 @@ function webSites() {
     const parts = {
       static: h('div', { class: 'stack' }, h('label', { class: 'row' }, check(spa, on => { spa = on; }), 'a path with no file gets index.html (single-page app)'),
         h('span', { class: 'lbl' }, 'its folder as a osada folder (optional): a user\'s name and a folder of theirs'), h('span', { class: 'row' }, linkUser, linkPath),
-        h('p', { class: 'dim' }, 'A linked site runs on the node with osada\'s files (home, home) and may be exposed on any edge: what is in that folder is the site, at once.')),
+        h('p', { class: 'dim' }, 'A linked site runs on the node with osada\'s files (home) and may be exposed on any edge: what is in that folder is the site, at once.')),
       container: h('div', { class: 'stack' }, h('span', { class: 'lbl' }, 'image'), image, h('span', { class: 'lbl' }, 'the port it answers on, inside'), port,
         h('span', { class: 'lbl' }, 'named volumes, one a line (name:/path, :ro to read only)'), vols, h('span', { class: 'lbl' }, 'environment, one a line (NAME=value)'), env,
         h('span', { class: 'lbl', id: 'site-folders' }, 'osada folders, one a line: a public link (its address), user:<name>/<folder> or group:<name>/<folder>, then the path inside; read only, rw at the end to write (what it writes belongs to the container\'s user)'), folders,
@@ -2827,7 +2827,7 @@ function nodesTab() {
       { key: 'storage', label: 'storage', type: 'number', value: r => r.i && r.i.storage ? pct(r.i.storage.size - r.i.storage.free, r.i.storage.size) : null,
         cell: r => !r.i ? h('span', { class: 'dim' }, '…') : r.i.error ? h('span', { class: 'bad', title: r.i.error }, 'no answer: ' + whyAway(r.id, info)) : !r.i.storage ? '—'
           : h('span', { class: pct(r.i.storage.size - r.i.storage.free, r.i.storage.size) > 85 ? 'warn' : null }, `${fmtBytes(r.i.storage.size - r.i.storage.free)} of ${fmtBytes(r.i.storage.size)}`) },
-      // a node that cannot read its load or memory (home's SELinux domain did not allow it) shows a dash
+      // a node that cannot read its load or memory (its SELinux domain did not allow it) shows a dash
       { key: 'cpu', label: 'CPU', type: 'number', value: r => r.i && r.i.load && r.i.load.length ? r.i.load[0] / (r.i.cpus || 1) : null,
         cell: r => !r.i || r.i.error ? '' : r.i.load && r.i.load.length ? h('span', { class: r.i.load[0] > r.i.cpus ? 'warn' : null }, `${r.i.load[0].toFixed(2)} / ${r.i.cpus}`) : h('span', { class: 'dim', title: 'the node could not read its load' }, '—') },
       { key: 'ram', label: 'RAM', type: 'number', value: r => r.i && r.i.mem && r.i.mem.total ? pct(r.i.mem.total - r.i.mem.available, r.i.mem.total) : null,
@@ -3924,7 +3924,7 @@ function certCard(name) {
 function nodeCard(id, i) {
   const d = admin.draft, n = d.nodes[id];
   const name = h('input', { value: n.name || '', placeholder: id, maxlength: 63 });
-  const addrs = h('textarea', { rows: 2, spellcheck: false, placeholder: '198.18.0.120\n2001:2:0:992::1' });
+  const addrs = h('textarea', { rows: 2, spellcheck: false, placeholder: '203.0.113.20\n2001:db8::20' });
   addrs.value = (n.addrs || []).join('\n');
   const link = h('input', { value: n.link || '', placeholder: '203.0.113.7:7441 (none: nobody dials it; it dials out)', spellcheck: false });
   const roles = new Set(n.roles);
@@ -4042,7 +4042,7 @@ function modulesTab() {
   const edit = m => {
     const title = h('input', { value: m.title });
     const host = h('input', { value: m.host || '', placeholder: 'apps.example.org' });
-    const upstream = h('input', { value: m.upstream || '', placeholder: 'http://192.168.1.11' });
+    const upstream = h('input', { value: m.upstream || '', placeholder: 'http://apps.lan' });
     let node = m.node;
     const p = nodePicker(nodeNames(), m.node, row => { if (row) node = row.name; });
     const proxy = m.kind === 'proxy';
@@ -4070,7 +4070,7 @@ function modulesTab() {
   const np = nodePicker(nodeNames(), null, row => { node = row ? row.name : null; });
   const proxyOnly = h('span', { class: 'row', hidden: true },
     h('input', { name: 'host', placeholder: 'its own name (apps.example.org)' }),
-    h('input', { name: 'upstream', placeholder: 'upstream (http://192.168.1.11)' }));
+    h('input', { name: 'upstream', placeholder: 'upstream (http://apps.lan)' }));
   const form = h('form', { class: 'row', onsubmit: e => {
     e.preventDefault();
     const f = new FormData(form);
@@ -4829,7 +4829,7 @@ function rulesWindows() {
     });
     const addr = h('input', { placeholder: '203.0.113.5' });
     let secs = 86400;
-    const never = h('textarea', { rows: 3, spellcheck: 'false', placeholder: '198.18.0.182\n198.51.100.0/24' });
+    const never = h('textarea', { rows: 3, spellcheck: 'false', placeholder: '203.0.113.7\n198.51.100.0/24' });
     never.value = (v.never_ban || []).join('\n');
     const nmsg = h('div', { class: 'msg' });
     bansBox.replaceChildren(bg.node,

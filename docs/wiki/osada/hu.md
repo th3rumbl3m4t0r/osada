@@ -4,8 +4,8 @@ A osada az otthoni fájltárolónk: egy kis szerver őrzi mindenki fájljait, é
 
 ## Belépés
 
-- Otthon: **http://192.168.1.10**
-- Otthonon kívül: **https://shelf.example.org**, de csak azokról a hálózatokról, amelyeket az admin engedélyezett a fiókjának (admin → felhasználók → kívülről). Ha azt írja, hogy a fiók onnan nem használható, szóljon.
+- Otthon: **{home|az a cím, amelyet az admin adott}**
+- Otthonon kívül: **{public|a kívülről elérhető cím, amelyet az admin adott}**, de csak azokról a hálózatokról, amelyeket az admin engedélyezett a fiókjának (admin → felhasználók → kívülről). Ha azt írja, hogy a fiók onnan nem használható, szóljon.
 - A fiókokat az admin hozza létre. A jelszót a **beállítások** között változtathatja meg.
 - A nyelvválasztó jobbra fent van (EN CZ SK HU FR AT). Bejelentkezve a választás a fiókjához kötődik, és más böngészőkben is érvényes.
 
@@ -55,7 +55,7 @@ A metahelyek között a **képek** egy rácsban mutat minden képet, ami az ön�
 
 ## A telefonon
 
-Az Android-alkalmazás a osada egy alkalmazásban. Telepítse az Obtainiummal a **http://192.168.1.10:88/** címről (otthon); az Obtainium naprakészen tartja. Az otthoni Wi-Fin az alkalmazás az otthoni címet használja, máshol a nyilvánosat.
+Az Android-alkalmazás a osada egy alkalmazásban. Telepítse az Obtainiummal innen: **{apk|az admintól kapott cím}** (otthon); az Obtainium naprakészen tartja. Az otthoni Wi-Fin az alkalmazás az otthoni címet használja, máshol a nyilvánosat.
 
 - A **beállítások → telefonok** párosítja a telefont, és a mappáit (kamera, képernyőképek és hasonlók) a saját mappájába másolja: óránként, és nem sokkal minden új kép után.
 - Bármelyik alkalmazásban a **Megosztás → osada** feltölti a fájlokat a saját mappájába, és linket készít, amelyet másolhat vagy elküldhet e-mailben.
@@ -66,7 +66,7 @@ Az Android-alkalmazás a osada egy alkalmazásban. Telepítse az Obtainiummal a 
 
 Ha az otthoni szerver nem érhető el (áramszünet, internetkimaradás), a osada akkor is megnyílik abból, amit a böngészője vagy a telefonja megőrzött: a mappákból, amelyeket nézett, a fájlokból, amelyeket megnyitott, és ebből a wikiből. Ezt egy sáv jelzi felül, semmit nem lehet megváltoztatni, és ami az eszközön sosem volt megnyitva, az szürke. A nyilvános linkek tovább működnek azokra a fájlokra, amelyeket a nyilvános szerver már kiadott. Amikor az otthoni szerver újra válaszol, a sáv eltűnik, és minden a régiként működik.
 
-(Böngészőben ez a https://shelf.example.org címen működik; az otthoni sima http-cím semmit sem tud megőrizni. A telefonos alkalmazás mindkét esetben megtartja a másolatait.)
+(Böngészőben ez a(z) {public|kívülről elérhető} címen működik; az otthoni sima http-cím semmit sem tud megőrizni. A telefonos alkalmazás mindkét esetben megtartja a másolatait.)
 
 ## A wiki
 

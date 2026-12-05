@@ -257,7 +257,7 @@ a.wiki-ref.missing, .wiki-ref.missing { color: var(--accent-opp); text-decoratio
 }
 /* inside osada 0.2: the shared header (portal, apps; admin and the user at the right) */
 #topbar #nav a.portal { font-weight: bold; }
-/* "// home" (Round 20): on the line of the links (their border and padding), nearer the portal than the apps */
+/* "// <node>" (Round 20): on the line of the links (their border and padding), nearer the portal than the apps */
 #topbar #nav .nodename { padding: 1px 15px 1px 7px; border: 1px solid transparent; }
 /* inside osada 0.2 the header stays one line: what does not fit is on the portal */
 body:not(.anon) #topbar #nav:has(a.portal) { flex-wrap: nowrap; white-space: nowrap; min-width: 0; }

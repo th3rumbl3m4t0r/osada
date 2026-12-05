@@ -4,8 +4,8 @@ osada ist unser Dateispeicher zu Hause: ein kleiner Server bewahrt die Dateien a
 
 ## Anmelden
 
-- Zu Hause: **http://192.168.1.10**
-- Unterwegs: **https://shelf.example.org**, aber nur aus den Netzwerken, die der Admin für Ihr Konto freigegeben hat (Admin → Benutzer → von außen). Fragen Sie nach, wenn es heißt, dass Ihr Konto von dort aus nicht verwendet werden kann.
+- Zu Hause: **{home|die Adresse, die Ihnen der Admin gegeben hat}**
+- Unterwegs: **{public|die Adresse für unterwegs, die Ihnen der Admin gegeben hat}**, aber nur aus den Netzwerken, die der Admin für Ihr Konto freigegeben hat (Admin → Benutzer → von außen). Fragen Sie nach, wenn es heißt, dass Ihr Konto von dort aus nicht verwendet werden kann.
 - Die Konten legt der Admin an. Ihr Passwort ändern Sie in den **Einstellungen**.
 - Die Sprachauswahl ist rechts oben (EN CZ SK HU FR AT). Sobald Sie angemeldet sind, wird Ihre Wahl für Ihr Konto gespeichert und gilt auch in anderen Browsern.
 
@@ -55,7 +55,7 @@ Word-, Excel- und PowerPoint-Dateien werden als Kopie daneben bearbeitet: **als 
 
 ## Am Telefon
 
-Die Android-App ist osada in einer App. Installieren Sie sie mit Obtainium von **http://192.168.1.10:88/** (zu Hause); Obtainium hält sie aktuell. Die App verwendet im WLAN zu Hause die Adresse zu Hause und überall sonst die öffentliche.
+Die Android-App ist osada in einer App. Installieren Sie sie mit Obtainium von **{apk|der Adresse, die Ihnen der Admin gibt}** (zu Hause); Obtainium hält sie aktuell. Die App verwendet im WLAN zu Hause die Adresse zu Hause und überall sonst die öffentliche.
 
 - **Einstellungen → Telefone** koppelt das Telefon und kopiert seine Ordner (Kamera, Bildschirmfotos und so weiter) in Ihren persönlichen Ordner: jede Stunde und bald nach jedem neuen Foto.
 - **Teilen → osada** in einer beliebigen App legt Dateien in Ihren persönlichen Ordner und erstellt einen Link, den Sie kopieren oder per E-Mail schicken können.
@@ -66,7 +66,7 @@ Die Android-App ist osada in einer App. Installieren Sie sie mit Obtainium von *
 
 Ist der Server zu Hause nicht erreichbar (Stromausfall, Internetausfall), öffnet sich osada trotzdem aus dem, was Ihr Browser oder Ihr Telefon gespeichert hat: die Ordner, die Sie angesehen haben, die Dateien, die Sie geöffnet haben, und dieses Wiki. Ein Balken oben sagt es, nichts lässt sich ändern, und was das Gerät nie geöffnet hat, ist ausgegraut. Öffentliche Links funktionieren weiter für Dateien, die der öffentliche Server schon ausgeliefert hat. Sobald der Server zu Hause wieder antwortet, verschwindet der Balken, und alles funktioniert wie vorher.
 
-(Im Browser funktioniert das über https://shelf.example.org; die einfache http-Adresse zu Hause kann nichts speichern. Die App am Telefon behält ihre Kopien in beiden Fällen.)
+(Im Browser funktioniert das über {public|die Adresse für unterwegs}; die einfache http-Adresse zu Hause kann nichts speichern. Die App am Telefon behält ihre Kopien in beiden Fällen.)
 
 ## Das Wiki
 

@@ -76,17 +76,11 @@
     });
   }
 
-  // the apps1 menu, one list for every page: an empty <nav data-x11-nav> gets it,
+  // a menu, one list for every page: an empty <nav data-x11-nav> gets it,
   // the page's own entry marked .on; links to another host are .ext (arrowed).
   // A page elsewhere can bring its own list: window.X11_CONFIG = { nav: [...] }
   // set before this script.
-  var NAV = (window.X11_CONFIG && window.X11_CONFIG.nav) || [
-    { name: 'git', href: '/git/' },
-    { name: 'tracker', href: '/tracker/' },
-    { name: 'headphones', href: '/headphones/' },
-    { name: 'table-app', href: '/table-app/' },
-    { name: 'table', href: 'http://192.168.1.12:88/', title: 'table, on another host: 192.168.1.12:88' }
-  ];
+  var NAV = (window.X11_CONFIG && window.X11_CONFIG.nav) || [];
 
   function nav(el) {
     if (el.children.length) return;

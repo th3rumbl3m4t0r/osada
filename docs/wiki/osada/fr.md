@@ -4,8 +4,8 @@ osada est notre stockage de fichiers à la maison : un petit serveur garde les f
 
 ## Se connecter
 
-- À la maison : **http://192.168.1.10**
-- Hors de la maison : **https://shelf.example.org**, mais seulement depuis les réseaux que l’admin a autorisés pour votre compte (admin → utilisateurs → extérieur). S’il indique que votre compte ne peut pas être utilisé depuis là où vous êtes, demandez.
+- À la maison : **{home|l’adresse que l’admin vous a donnée}**
+- Hors de la maison : **{public|l’adresse pour l’extérieur que l’admin vous a donnée}**, mais seulement depuis les réseaux que l’admin a autorisés pour votre compte (admin → utilisateurs → extérieur). S’il indique que votre compte ne peut pas être utilisé depuis là où vous êtes, demandez.
 - C’est l’admin qui crée les comptes. Changez votre mot de passe dans les **paramètres**.
 - Le choix de la langue est en haut à droite (EN CZ SK HU FR AT). Une fois connecté, il est gardé pour votre compte et vous suit dans les autres navigateurs.
 
@@ -55,7 +55,7 @@ Les fichiers Word, Excel et PowerPoint se modifient sous forme de copie à côt�
 
 ## Sur le téléphone
 
-L’application Android, c’est osada dans une application. Installez-la avec Obtainium depuis **http://192.168.1.10:88/** (à la maison) ; Obtainium la tient à jour. Sur le Wi-Fi de la maison, l’application utilise l’adresse de la maison, ailleurs l’adresse publique.
+L’application Android, c’est osada dans une application. Installez-la avec Obtainium depuis **{apk|l’adresse que l’admin vous donne}** (à la maison) ; Obtainium la tient à jour. Sur le Wi-Fi de la maison, l’application utilise l’adresse de la maison, ailleurs l’adresse publique.
 
 - **paramètres → téléphones** associe le téléphone et copie ses dossiers (appareil photo, captures d’écran, etc.) dans votre dossier personnel : toutes les heures, et peu après chaque nouvelle photo.
 - **Partager → osada**, dans n’importe quelle application, met les fichiers dans votre dossier personnel et crée un lien à copier ou à envoyer par courriel.
@@ -66,7 +66,7 @@ L’application Android, c’est osada dans une application. Installez-la avec O
 
 Quand le serveur de la maison est injoignable (coupure de courant, d’internet), osada s’ouvre quand même à partir de ce que votre navigateur ou votre téléphone a gardé : les dossiers que vous avez regardés, les fichiers que vous avez ouverts, et ce wiki. Une barre en haut le signale, rien ne peut être modifié, et ce que l’appareil n’a jamais ouvert est grisé. Les liens publics continuent de marcher pour les fichiers que le serveur public a déjà servis. Dès que la maison répond de nouveau, la barre disparaît et tout fonctionne comme avant.
 
-(Dans un navigateur, cela fonctionne par https://shelf.example.org ; l’adresse http simple de la maison ne peut rien garder. L’application du téléphone garde ses copies dans les deux cas.)
+(Dans un navigateur, cela fonctionne par {public|l’adresse pour l’extérieur} ; l’adresse http simple de la maison ne peut rien garder. L’application du téléphone garde ses copies dans les deux cas.)
 
 ## Le wiki
 

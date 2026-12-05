@@ -586,8 +586,40 @@ mail)
     wm=$(ls /usr/share/osada/maildot-webmail-*.zip "$HERE"/maildot-webmail-*.zip 2>/dev/null | sort -V | tail -1 || true)
     if [ -n "$wm" ]; then
         run install -d -o stalwart -g stalwart -m 755 /opt/stalwart/webapps
-        [ -e "/opt/stalwart/webapps/$(basename "$wm")" ] || run install -o stalwart -g stalwart -m 444 "$wm" /opt/stalwart/webapps/
-        WEBMAIL="file:///opt/stalwart/webapps/$(basename "$wm")"
+        if [ -n "$ISSUER" ]; then
+            # the package's page knows no instance: this one's copy signs in at its osada ($ISSUER),
+            # whose name is in its top left corner
+            own="/opt/stalwart/webapps/$(basename "$wm" .zip)-$(printf '%s' "$ISSUER" | sha256sum | cut -c1-8).zip"
+            if [ "$DRY" = 1 ]; then
+                echo "  would make $own (the webmail signing in at $ISSUER)"
+            elif [ ! -e "$own" ]; then
+                python3 -I - "$wm" "$own" "$ISSUER" <<'PYEOF' || { echo "osada-setup: making the webmail for $ISSUER failed" >&2; exit 1; }
+import os, re, sys, zipfile
+src, dst, issuer = sys.argv[1], sys.argv[2], sys.argv[3].rstrip("/")
+name = re.sub(r"^https?://", "", issuer).split("/")[0]
+vals = {"maildot-issuer": issuer, "maildot-portal": issuer + "/", "maildot-portal-name": name}
+with zipfile.ZipFile(src) as zi, zipfile.ZipFile(dst + ".tmp", "w", zipfile.ZIP_DEFLATED) as zo:
+    for it in zi.infolist():
+        data = zi.read(it)
+        if it.filename == "index.html":
+            html = data.decode("utf-8")
+            for k, v in vals.items():
+                tag = '<meta name="%s" content="%s">' % (k, v.replace("&", "&amp;").replace('"', "&quot;"))
+                html, n = re.subn(r'<meta name="%s" content="[^"]*">' % re.escape(k), lambda m: tag, html)
+                if not n:
+                    html = html.replace('<meta name="maildot-version"', tag + '\n<meta name="maildot-version"', 1)
+            data = html.encode("utf-8")
+        zo.writestr(it, data)
+os.replace(dst + ".tmp", dst)
+PYEOF
+                chown stalwart:stalwart "$own" && chmod 444 "$own"
+                echo "  + the webmail signing in at $ISSUER: $(basename "$own")"
+            fi
+            WEBMAIL="file://$own"
+        else
+            [ -e "/opt/stalwart/webapps/$(basename "$wm")" ] || run install -o stalwart -g stalwart -m 444 "$wm" /opt/stalwart/webapps/
+            WEBMAIL="file:///opt/stalwart/webapps/$(basename "$wm")"
+        fi
     else
         echo "  (no webmail: /usr/share/osada/maildot-webmail-*.zip is missing; mail apps work without it)"
     fi

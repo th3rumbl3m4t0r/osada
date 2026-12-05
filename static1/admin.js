@@ -181,7 +181,7 @@ function oidcWin(o, again) {
 /* add (c null) or edit a program; resolves to the server's answer, or null */
 function clientDialog(c) {
   const name = h('input', { type: 'text', value: c ? c.name : '', disabled: !!c, spellcheck: false, autocomplete: 'off', placeholder: tx('e.g. tracker; it is the client_id') });
-  const uris = h('textarea', { class: 'key', rows: 3, spellcheck: false, value: c ? c.redirect_uris.join('\n') : '', placeholder: 'http://192.168.1.11/oauth2/callback' });
+  const uris = h('textarea', { class: 'key', rows: 3, spellcheck: false, value: c ? c.redirect_uris.join('\n') : '', placeholder: 'http://apps.lan/oauth2/callback' });
   const who = h('input', { type: 'text', value: c ? c.users : '', spellcheck: false, autocomplete: 'off', placeholder: tx('everyone') });
   const pub = h('input', { type: 'checkbox' });
   let res = null;

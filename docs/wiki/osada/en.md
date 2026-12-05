@@ -4,8 +4,8 @@ osada is our file storage at home: one small server keeps everybody's files, and
 
 ## Getting in
 
-- At home: **http://192.168.1.10**
-- Away from home: **https://shelf.example.org**, but only from the networks the admin allowed for your account (admin → users → outside). Ask if it says your account cannot be used from where you are.
+- At home: **{home|the address the admin gave you}**
+- Away from home: **{public|the address for outside the admin gave you}**, but only from the networks the admin allowed for your account (admin → users → outside). Ask if it says your account cannot be used from where you are.
 - The admin makes the accounts. Change your password in **settings**.
 - The language picker is at the top right (EN CZ SK HU FR AT). Once you are logged in, your pick is kept for your account and follows you to other browsers.
 
@@ -55,7 +55,7 @@ Word, Excel and PowerPoint files are edited as a copy next to them: **edit as .o
 
 ## On the phone
 
-The Android app is osada in an app. Install it with Obtainium from **http://192.168.1.10:88/** (at home); Obtainium keeps it up to date. The app uses the home address on the home Wi-Fi and the public one everywhere else.
+The Android app is osada in an app. Install it with Obtainium from **{apk|the address the admin gives you}** (at home); Obtainium keeps it up to date. The app uses the home address on the home Wi-Fi and the public one everywhere else.
 
 - **settings → phones** pairs the phone and copies its folders (camera, screenshots and so on) into your home: every hour, and soon after a new picture.
 - **share → osada** in any app puts files into your home and makes a link you can copy or mail.
@@ -66,7 +66,7 @@ The Android app is osada in an app. Install it with Obtainium from **http://192.
 
 When the server at home cannot be reached (power, the internet line), osada still opens from what your browser or phone kept: the folders you looked at, the files you opened, and this wiki. A bar at the top says so, nothing can be changed, and what the device never opened is greyed out. Public links keep working for files the public server already handed out. When home answers again, the bar goes and everything works as before.
 
-(In a browser this works through https://shelf.example.org; the plain http address at home cannot keep anything. The phone app keeps its copies either way.)
+(In a browser this works through {public|the address for outside}; the plain http address at home cannot keep anything. The phone app keeps its copies either way.)
 
 ## The wiki
 

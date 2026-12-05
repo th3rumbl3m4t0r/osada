@@ -107,7 +107,7 @@ progress { width: 220px; accent-color: var(--accent); }
 
 /* the header (D-U13): portal at the left, the apps, admin and the user at the right */
 #topbar #nav a.portal { font-weight: bold; display: block; }
-/* "// home" (Round 20): on the line of the links (their border and padding), nearer the portal than the apps */
+/* "// <node>" (Round 20): on the line of the links (their border and padding), nearer the portal than the apps */
 #topbar #nav .nodename { padding: 1px 15px 1px 7px; border: 1px solid transparent; }
 #topbar #nav { flex-wrap: nowrap; white-space: nowrap; min-width: 0; }
 #topbar #nav a.admin { margin-left: 6px; }
