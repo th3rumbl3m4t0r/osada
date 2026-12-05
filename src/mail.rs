@@ -51,7 +51,7 @@ impl Stalwart {
     }
 
     /// One request of method calls; their answers, or the first error.
-    async fn call(&self, calls: Vec<(&str, Value)>) -> Result<Vec<Value>, String> {
+    pub(crate) async fn call(&self, calls: Vec<(&str, Value)>) -> Result<Vec<Value>, String> {
         let s = self.json(self.http.get(format!("{}/jmap/session", self.base))).await?;
         let acct = s["primaryAccounts"]["urn:stalwart:jmap"]
             .as_str()

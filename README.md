@@ -28,7 +28,9 @@ or anywhere, and **edges** with public addresses that answer https and relay to 
 - **Mail** through [Stalwart](https://stalw.art): `osada-setup mail` sets it up whole (the
   domain, Let's Encrypt, the webmail, sign-in through osada); osada keeps the domains and
   mailboxes, every account's UPN is an address of its mailbox, and each person makes the app
-  passwords for their mail programs on their account page.
+  passwords for their mail programs on their account page. Stalwart's own logs, if you want them,
+  with the others: sign-ins and its administration, every message's way from its session to the
+  mailbox, or which messages each session reads and changes.
 - **Sites**: static sites and containers (podman) with their own names and Let's Encrypt
   certificates, served by the edges.
 - **Federation** (protocol 1, `docs/FEDERATION.md`): instances that add each other share files

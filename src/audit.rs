@@ -210,6 +210,65 @@ pub struct MailSettings {
     pub quota: Option<u64>,
     #[serde(default)]
     pub auto: bool,
+    /// Stalwart's own logs (maillog.rs): off, basic, mail or trace, and how many days they stay;
+    /// changed on its own (admin → mail → mail logs, op mail_log), never by the form above.
+    #[serde(default, skip_serializing_if = "MailLog::is_off")]
+    pub log: MailLog,
+}
+
+/// How much of what Stalwart does the logs keep. Each level has the ones before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MailLogLevel {
+    /// Nothing (Stalwart posts nothing).
+    #[default]
+    Off,
+    /// Sign-ins (failed ones too), bans and changes made in Stalwart's administration: `mail_auth`.
+    Basic,
+    /// Every message's way, from its SMTP session through the queue to delivery or the mailbox:
+    /// `mail_msg`.
+    Mail,
+    /// Which mailboxes and messages each session opens, reads, changes, moves or deletes:
+    /// `mail_access`.
+    Trace,
+}
+
+impl MailLogLevel {
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Stalwart's own logs: their level and retention (days).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailLog {
+    #[serde(default)]
+    pub level: MailLogLevel,
+    #[serde(default = "mail_log_days")]
+    pub days: u32,
+}
+
+fn mail_log_days() -> u32 {
+    90
+}
+
+impl Default for MailLog {
+    fn default() -> Self {
+        MailLog { level: MailLogLevel::Off, days: mail_log_days() }
+    }
+}
+
+impl MailLog {
+    pub fn is_off(&self) -> bool {
+        *self == MailLog::default()
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if !(1..=3650).contains(&self.days) {
+            return Err("mail logs stay 1 to 3650 days".into());
+        }
+        Ok(())
+    }
 }
 
 /// A user name as a DNS label: lower case, letters, digits and `-` (as the old sync made them).

@@ -153,7 +153,13 @@ impl Node {
             Err(why) => return Answer::Refused { why },
         };
         match tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(sw.op(&op))) {
-            Ok(value) => Answer::Web { value },
+            Ok(mut value) => {
+                if op["op"] == "state" && value.is_object() {
+                    // Stalwart's logs on this node (maillog.rs)
+                    value["events"] = crate::maillog::status(data);
+                }
+                Answer::Web { value }
+            }
             Err(why) => Answer::Refused { why },
         }
     }
@@ -163,7 +169,7 @@ impl Node {
     /// domains cluster-manage (at the root).
     pub async fn mail(self: &Arc<Self>, actor: &Actor, op: Value) -> Result<Value, String> {
         match op["op"].as_str().unwrap_or("") {
-            "mailbox_set" | "mailbox_remove" | "mail_settings" | "upn_domain" | "reconcile" => return self.mail_manage(actor, op).await,
+            "mailbox_set" | "mailbox_remove" | "mail_settings" | "mail_log" | "upn_domain" | "reconcile" => return self.mail_manage(actor, op).await,
             o if o.starts_with("account_") => return Err("accounts follow osada's mailboxes: set or remove the mailbox".into()),
             _ => {}
         }
@@ -522,12 +528,27 @@ impl Node {
             }
             "mail_settings" => {
                 self.require(actor, Perm::ClusterManage, self.root_ou())?;
-                let mail: crate::audit::MailSettings = serde_json::from_value(op["settings"].clone()).map_err(|e| e.to_string())?;
+                let mut mail: crate::audit::MailSettings = serde_json::from_value(op["settings"].clone()).map_err(|e| e.to_string())?;
                 mail.check()?;
                 let mut s = self.cluster_state().settings;
+                // the mail logs are set on their own (mail_log)
+                mail.log = s.mail.log;
                 s.mail = mail.clone();
                 self.commit_anywhere(&actor.label(), crate::cluster::Command::Settings(s)).await?;
                 self.log_admin(actor, "mail_settings", json!({ "settings": mail }));
+                Ok(json!({}))
+            }
+            "mail_log" => {
+                // Stalwart's own logs (maillog.rs): their level and how long they stay
+                self.require(actor, Perm::ClusterManage, self.root_ou())?;
+                let mut s = self.cluster_state().settings;
+                let level: crate::audit::MailLogLevel = serde_json::from_value(op["level"].clone()).map_err(|_| "the level is off, basic, mail or trace".to_string())?;
+                let days = op["days"].as_u64().map_or(s.mail.log.days, |d| d.min(u64::from(u32::MAX)) as u32);
+                let log = crate::audit::MailLog { level, days };
+                log.check()?;
+                s.mail.log = log;
+                self.commit_anywhere(&actor.label(), crate::cluster::Command::Settings(s)).await?;
+                self.log_admin(actor, "mail_log", json!({ "level": level, "days": days }));
                 Ok(json!({}))
             }
             "upn_domain" => {
@@ -736,7 +757,7 @@ mod tests {
             assert!(!directory::valid_address(bad), "{bad}");
         }
         assert_eq!(label_of("Jan.Novák_2"), "jan-nov-k-2");
-        let s = MailSettings { template: "{user}@{user}.ca.example.org".into(), make_domains: true, quota: None, auto: true };
+        let s = MailSettings { template: "{user}@{user}.ca.example.org".into(), make_domains: true, quota: None, auto: true, log: Default::default() };
         assert!(s.check().is_ok());
         assert_eq!(s.address_for("JOE").unwrap(), "joe@joe.ca.example.org");
         assert!(MailSettings { template: "mail@example.org".into(), ..s.clone() }.check().is_err());

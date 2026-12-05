@@ -19,7 +19,7 @@ use crate::{
 };
 
 /// The logs every node sends.
-pub const SENT: [&str; 5] = ["auth", "admin", "http", "files", "actions"];
+pub const SENT: [&str; 8] = ["auth", "admin", "http", "files", "actions", "mail_auth", "mail_msg", "mail_access"];
 /// Lines in one batch at most.
 const BATCH: usize = 500;
 
@@ -57,6 +57,14 @@ fn level(v: Verbosity) -> u8 {
 }
 
 /// The settings' kind for a dataset sent by the nodes.
+impl Node {
+    /// Stalwart's logs (maillog.rs) on this node, when it runs a mail instance.
+    pub(crate) async fn mail_events_round(&self, data: &Path, level: crate::audit::MailLogLevel) {
+        let mine = self.cluster_state().placement.modules.values().any(|m| m.kind == crate::placement::ModuleKind::Data(crate::placement::Domain::Mail) && m.node == self.me);
+        crate::maillog::round(data, level, mine, &self.me.to_string()).await;
+    }
+}
+
 fn kind_of(log: &str) -> Option<LogKind> {
     Some(match log {
         "auth" => LogKind::Auth,
@@ -311,6 +319,9 @@ impl Node {
                 let dir = data.join("logs");
                 let settings = node.cluster_state().settings;
                 logstore::set_levels(level(settings.switches(LogKind::Http).verbosity), level(settings.switches(LogKind::Access).verbosity));
+                logstore::set_mail_level(settings.mail.log.level.as_u8());
+                // Stalwart's logs: its webhook as the settings say, when this node runs a mail instance
+                node.mail_events_round(&data, settings.mail.log.level).await;
                 if let Err(e) = logstore::outbox(&dir) {
                     if failures == 0 {
                         eprintln!("{}: the logs outbox: {e}", node.me);
@@ -398,15 +409,19 @@ impl Node {
                 if now.saturating_sub(last_prune) > 3_600_000 {
                     last_prune = now;
                     let days = |k: LogKind| settings.switches(k).retention.as_secs() / 86_400;
+                    let mail_days = u64::from(settings.mail.log.days);
                     if let Ok(o) = logstore::outbox(&dir) {
-                        for log in ["http", "files", "actions"] {
-                            let keep = kind_of(log).map(days).unwrap_or(30);
+                        for log in ["http", "files", "actions", "mail_auth", "mail_msg", "mail_access"] {
+                            let keep = kind_of(log).map(days).unwrap_or(mail_days);
                             o.prune(log, now.saturating_sub(keep * 86_400_000), sent.at.get(log).copied().unwrap_or(0));
                         }
                     }
                     if a == node.me {
                         if let Some(s) = node.log_store() {
                             let mut keep: BTreeMap<String, u64> = SENT.iter().filter_map(|l| kind_of(l).map(|k| (l.to_string(), days(k)))).collect();
+                            for log in ["mail_auth", "mail_msg", "mail_access"] {
+                                keep.insert(log.into(), mail_days);
+                            }
                             keep.insert("alerts".into(), 365);
                             keep.insert("bans".into(), 365);
                             // made again before each query that asks: never too old

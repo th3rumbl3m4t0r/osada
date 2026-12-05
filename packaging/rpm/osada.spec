@@ -74,6 +74,13 @@ install -Dm644 -t %{buildroot}%{_datadir}/osada maildot-webmail-*.zip
 %{_datadir}/osada/maildot-webmail-*.zip
 
 %changelog
+* Sat Dec 05 2026 osada <packages@repo.th3rumbl3.com> - 0.3.15-1
+- Stalwart's own logs, optional (admin → mail → mail logs): basic (sign-ins, failed ones, bans,
+  changes in Stalwart's administration), mail (every message's way from its session through the
+  queue to the mailbox, joined by the session), trace (which mailboxes and messages each session
+  reads, flags, moves or deletes); with the other logs (datasets mail_auth, mail_msg, mail_access),
+  kept for the days set; Stalwart posts them signed to the mail node, never passwords or mail
+
 * Tue Dec 01 2026 osada <packages@repo.th3rumbl3.com> - 0.3.14-1
 - the office: a file's page is the office on a computer; osada draws the file at once as
   LibreOffice will (spreadsheets as Calc's grid, texts as Writer's pages, presentations and

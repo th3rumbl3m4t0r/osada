@@ -2538,7 +2538,8 @@ function mailTab() {
       win('domains (click one for the DNS records it wants, to turn it off or remove it)', doms.node),
       win('mailboxes (click one to set its size, turn it off or remove it)', boxes.node,
         h('p', { class: 'dim' }, 'osada keeps the mailboxes: what you set here (or on a user\'s card) Stalwart is made to match within a minute. Stalwart\'s own accounts that no mailbox names are left alone until adopted. The size is Stalwart\'s disk quota; mail over it is refused. A disabled account\'s mailbox is off.')),
-      mailSettingsBox(r));
+      mailSettingsBox(r),
+      mailLogBox(r));
   }).catch(err => box.replaceChildren(win('mail', h('p', { class: 'bad' }, err.message))));
   return box;
 }
@@ -2546,7 +2547,7 @@ function mailTab() {
 let mailInstances = [];
 async function mailAct(body, what) {
   // the instance the tab shows (Round 18)
-  if (mailInstance && !body.instance && !/^mailbox_|^mail_settings$|^upn_domain$|^reconcile$/.test(body.op)) body = { ...body, instance: mailInstance };
+  if (mailInstance && !body.instance && !/^mailbox_|^mail_settings$|^mail_log$|^upn_domain$|^reconcile$/.test(body.op)) body = { ...body, instance: mailInstance };
   try { await api('POST', '/api/admin/mail/action', body); status(what, 'ok'); drawAdmin(); }
   catch (err) { status(err.message, 'bad'); }
 }
@@ -2680,6 +2681,45 @@ function mailSettingsBox(r) {
     h('div', { class: 'row' }, h('button', { type: 'button', class: 'primary', onclick: () => {
       const gb = Math.max(0, +size.value || 0);
       mailAct({ op: 'mail_settings', settings: { template: template.value.trim(), make_domains: make, quota: gb ? Math.round(gb * GiB) : null, auto } }, 'saved');
+    } }, 'save'))));
+}
+
+// Stalwart's own logs (maillog.rs): how much of what it does the logs keep, for every mail instance
+const MAIL_LOG_LEVELS = [
+  ['off', 'nothing'],
+  ['basic', 'basic: sign-ins and administration'],
+  ['mail', 'mail: and every message\'s way'],
+  ['trace', 'trace: and which messages are read'],
+];
+function mailLogBox(r) {
+  const l = (r.settings || {}).log || {};
+  let level = l.level || 'off';
+  const days = h('input', { type: 'number', min: 1, max: 3650, value: l.days || 90, style: 'width:6em' });
+  const ev = r.events;
+  const on = x => x && x !== 'off';
+  let state = null;
+  if (!ev) {
+    if (on(level)) state = h('p', { class: 'warn' }, 'The node of this mail instance has an older osada: it sends none of Stalwart\'s logs until it is updated.');
+  } else if (ev.ok === false) {
+    state = h('p', { class: 'bad' }, `Stalwart (${ev.level}): ${ev.error || 'not set yet'}`);
+  } else if (ev.level !== level) {
+    state = h('p', { class: 'dim' }, `Stalwart is being set to ${level} (within a few seconds; reload to see).`);
+  } else if (ev.listen_error) {
+    state = h('p', { class: 'bad' }, `osada cannot take Stalwart's posts: ${ev.listen_error}`);
+  } else if (on(ev.level)) {
+    state = h('p', { class: 'dim' }, `Stalwart sends ${ev.level}${ev.at ? ` (set ${when(ev.at)})` : ''}: ${ev.posts || 0} posts since osada started${ev.last_post ? `, the last ${when(ev.last_post)}` : ''}${ev.refused ? `; ${ev.refused} refused (not signed with the key)` : ''}.`);
+  }
+  return win('mail logs (Stalwart\'s own)', h('div', { class: 'stack' },
+    h('label', { class: 'row' }, 'keep ', select(MAIL_LOG_LEVELS, level, v => { level = v; }), ' for ', days, ' days'),
+    h('ul', { class: 'dim' },
+      h('li', {}, 'basic: sign-ins to mail, failed ones too, bans, and changes made in Stalwart\'s own administration (dataset mail_auth)'),
+      h('li', {}, 'mail: also every message\'s way, from the session it came in through the queue to the mailbox it went to, or why not (mail_msg: sid is that session, queue joins its delivery)'),
+      h('li', {}, 'trace: also which mailboxes and messages each session opens, reads, flags, copies, moves or deletes (mail_access; IMAP and POP3 tell the messages, for the webmail and maildot Stalwart tells only what was done)')),
+    h('p', { class: 'dim' }, 'They go with the other logs: admin → logs, e.g. dataset = mail_msg | where sid = "…". Each level sends more: trace on a busy server is a lot.'),
+    state,
+    h('div', { class: 'row' }, h('button', { type: 'button', class: 'primary', onclick: () => {
+      const d = Math.max(1, Math.min(3650, Math.round(+days.value || 90)));
+      mailAct({ op: 'mail_log', level, days: d }, `mail logs: ${level}, ${d} days`);
     } }, 'save'))));
 }
 

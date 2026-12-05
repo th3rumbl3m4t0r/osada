@@ -135,6 +135,64 @@ try:
     check("mail-a untouched", "anna@anna.example.org" in emails("mail-a"))
     r = api(b, "POST", "/api/admin/mail/action", {"op": "reconcile"})
     check("a reconcile over both, no errors", r[0] == 200 and not r[1].get("errors"), r)
+
+    # Stalwart's own logs (maillog.rs): basic on both instances, their lines at the logs authority
+    import base64, imaplib, ssl, urllib.request
+    cred = base64.b64encode(open(os.environ.get("T", "/root/t-sw") + "/cred", "rb").read().strip()).decode()
+
+    def sw(base, calls):
+        hdr = {"Authorization": "Basic " + cred}
+        s = json.load(urllib.request.urlopen(urllib.request.Request(base + "/jmap/session", headers=hdr)))
+        acct = s["primaryAccounts"]["urn:stalwart:jmap"]
+        body = {"using": ["urn:ietf:params:jmap:core", "urn:stalwart:jmap"], "methodCalls": [[m, {**a, "accountId": acct}, str(i)] for i, (m, a) in enumerate(calls)]}
+        req = urllib.request.Request(base + "/jmap/", data=json.dumps(body).encode(), headers={**hdr, "Content-Type": "application/json"})
+        return json.load(urllib.request.urlopen(req))["methodResponses"]
+
+    # Stalwart's reload looks Pyzor's server up: no DNS in the test's namespaces
+    for base in ("http://127.0.0.1:8080", "http://10.77.0.2:8080"):
+        sw(base, [["x:SpamPyzor/set", {"update": {"singleton": {"enable": False}}}]])
+    r = api(b, "POST", "/api/admin/mail/action", {"op": "mail_log", "level": "loud"})
+    check("a level that is none is refused", r[0] == 400, r)
+    r = api(b, "POST", "/api/admin/mail/action", {"op": "mail_log", "level": "basic", "days": 30})
+    check("mail logs: basic, 30 days", r[0] == 200, r)
+    st = state("mail-a")["result"]
+    check("kept with the mail settings", st["settings"].get("log") == {"level": "basic", "days": 30} and st["settings"]["template"] == "{user}@{user}.example.org", st["settings"])
+    for inst in ("mail-a", "mail-b"):
+        ev = until(lambda: (lambda e: e if e.get("ok") and e.get("level") == "basic" else None)(state(inst)["result"].get("events") or {}), 40)
+        check(f"{inst}'s Stalwart posts basic", ev, state(inst)["result"].get("events"))
+    hooks = sw("http://10.77.0.2:8080", [["x:WebHook/get", {}]])[0][1]["list"]
+    check("mail-b's webhook: signed, the basic events only", len(hooks) == 1 and hooks[0]["eventsPolicy"] == "include" and "auth.success" in hooks[0]["events"] and "imap.fetch" not in hooks[0]["events"], [(h["url"], h["eventsPolicy"], len(h["events"])) for h in hooks])
+    r = api(b, "POST", "/api/admin/mail/action", {"op": "mail_settings", "settings": {"template": "{user}@{user}.example.org", "make_domains": True, "quota": None, "auto": False}})
+    check("the mailbox settings saved again keep the mail logs", r[0] == 200 and state("mail-a")["result"]["settings"].get("log", {}).get("level") == "basic", state("mail-a")["result"]["settings"])
+    # a change in mail-b's Stalwart, a failed IMAP sign-in on mail-a's
+    r = api(b, "POST", "/api/admin/mail/action", {"op": "domain_add", "name": "logs.example.com", "instance": "mail-b"})
+    check("a domain on mail-b", r[0] == 200, r)
+    ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+    try:
+        imaplib.IMAP4_SSL("127.0.0.1", 993, ssl_context=ctx).login("nobody@example.net", "wrong password")
+    except Exception:
+        pass
+
+    def ql(q):
+        now = int(time.time() * 1000)
+        r = api(b, "POST", "/api/admin/logs/ql", {"q": q, "from": now - 3600_000, "to": now + 5000})
+        return r[1]["rows"] if r[0] == 200 else None
+    rows = until(lambda: ql('dataset = mail_auth | filter event = "admin" | filter method = "x:Domain/set" | fields _node, method'), 40)
+    check("mail-b's Stalwart change at the authority", rows and rows[0][0] == "mail-b", rows)
+    rows = until(lambda: ql('dataset = mail_auth | filter protocol = "imaps" | filter event != "sign_in" | fields _node, event, addr'), 40)
+    check("the failed IMAP sign-in at the authority", rows and rows[0][0] == "mail-a" and rows[0][2] == "127.0.0.1", rows)
+    check("no message lines at basic", ql("dataset = mail_msg | fields event") == [])
+    r = api(b, "GET", "/api/admin/logs/info")
+    check("the datasets are known", r[0] == 200 and all(d in r[1]["datasets"] for d in ("mail_auth", "mail_msg", "mail_access")), r[0])
+
+    # the mail tab: the box, its state
+    b.load("/admin/mail")
+    check("the mail logs box", b.wait("[...document.querySelectorAll('.titlebar')].some(t => t.textContent.startsWith('mail logs'))", 15), b.text())
+    check("it tells what Stalwart sends", b.wait("document.body.textContent.includes('Stalwart sends basic')", 10), b.text())
+    b.js("(() => { const s = [...document.querySelectorAll('select')].find(s => [...s.options].map(o => o.value).join() === 'off,basic,mail,trace'); s.value = 'off'; s.dispatchEvent(new Event('change')); [...document.querySelectorAll('button')].filter(x => x.textContent === 'save').pop().click(); })()")
+    check("off from the page", until(lambda: (state("mail-a")["result"]["settings"].get("log") or {"level": "off"}).get("level") == "off", 10), state("mail-a")["result"]["settings"])
+    for inst, base in (("mail-a", "http://127.0.0.1:8080"), ("mail-b", "http://10.77.0.2:8080")):
+        check(f"{inst}'s webhook gone", until(lambda: (state(inst)["result"].get("events") or {}).get("level") == "off" and not sw(base, [["x:WebHook/get", {}]])[0][1]["list"], 40), state(inst)["result"].get("events"))
 finally:
     b.close()
 sys.exit(check.done())

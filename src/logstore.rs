@@ -116,6 +116,60 @@ const DATASETS: &[(&str, &[(&str, ColType)])] = &[
     ),
     ("alerts", &[("rule", ColType::Text), ("severity", ColType::Text), ("key", ColType::Text), ("count", ColType::Int), ("note", ColType::Text), ("detail", ColType::Text)]),
     ("bans", &[("action", ColType::Text), ("addr", ColType::Text), ("rule", ColType::Text), ("until", ColType::Time), ("times", ColType::Int), ("by", ColType::Text)]),
+    // Stalwart's own (maillog.rs; `sid` is Stalwart's session, not osada's): sign-ins, bans and
+    // changes in its administration (basic)
+    (
+        "mail_auth",
+        &[
+            ("event", ColType::Text),
+            ("user", ColType::Text),
+            ("account", ColType::Int),
+            ("sid", ColType::Text),
+            ("protocol", ColType::Text),
+            ("addr", ColType::Text),
+            ("why", ColType::Text),
+            ("method", ColType::Text),
+        ],
+    ),
+    // every message's way (mail): `sid` the SMTP session it came in (its delivery's too, by
+    // `queue`), `span` the event's own
+    (
+        "mail_msg",
+        &[
+            ("event", ColType::Text),
+            ("status", ColType::Text),
+            ("sid", ColType::Text),
+            ("span", ColType::Text),
+            ("queue", ColType::Text),
+            ("from", ColType::Text),
+            ("to", ColType::Text),
+            ("user", ColType::Text),
+            ("account", ColType::Int),
+            ("doc", ColType::Int),
+            ("mailbox", ColType::Text),
+            ("size", ColType::Int),
+            ("code", ColType::Int),
+            ("remote", ColType::Text),
+            ("protocol", ColType::Text),
+            ("details", ColType::Text),
+        ],
+    ),
+    // what each session opened, read, changed (trace): `items` the messages' document ids
+    (
+        "mail_access",
+        &[
+            ("event", ColType::Text),
+            ("user", ColType::Text),
+            ("account", ColType::Int),
+            ("sid", ColType::Text),
+            ("protocol", ColType::Text),
+            ("client", ColType::Text),
+            ("mailbox", ColType::Text),
+            ("items", ColType::Text),
+            ("count", ColType::Int),
+            ("what", ColType::Text),
+        ],
+    ),
 ];
 
 /// Indexes besides `_time`'s.
@@ -133,6 +187,13 @@ const INDEXES: &[(&str, &str)] = &[
     ("actions", "ref"),
     ("actions", "user"),
     ("bans", "addr"),
+    ("mail_auth", "user"),
+    ("mail_auth", "addr"),
+    ("mail_msg", "sid"),
+    ("mail_msg", "queue"),
+    ("mail_msg", "user"),
+    ("mail_access", "user"),
+    ("mail_access", "sid"),
 ];
 
 /// Lines the chain of one session shows of each kind, at most.
@@ -663,6 +724,8 @@ impl Outbox {
 /// order without debug). The node sets them from the cluster's settings.
 static HTTP_LEVEL: AtomicU8 = AtomicU8::new(0);
 static FILES_LEVEL: AtomicU8 = AtomicU8::new(0);
+/// Stalwart's logs (maillog.rs): audit::MailLogLevel as a number, 0 off … 3 trace.
+static MAIL_LEVEL: AtomicU8 = AtomicU8::new(0);
 /// Lines dropped because the outbox could not keep up.
 pub static DROPPED: AtomicU64 = AtomicU64::new(0);
 static SINK: OnceLock<mpsc::SyncSender<(String, u64, Value)>> = OnceLock::new();
@@ -673,11 +736,17 @@ pub fn set_levels(http: u8, files: u8) {
     FILES_LEVEL.store(files, Ordering::Relaxed);
 }
 
-/// Whether `log` is written at `level` (http; files and actions at the files log's; others: no).
+pub fn set_mail_level(level: u8) {
+    MAIL_LEVEL.store(level, Ordering::Relaxed);
+}
+
+/// Whether `log` is written at `level` (http; files and actions at the files log's; mail_* at
+/// the mail logs' level; others: no).
 pub fn on(log: &str, level: u8) -> bool {
     let l = match log {
         "http" => HTTP_LEVEL.load(Ordering::Relaxed),
         "files" | "actions" => FILES_LEVEL.load(Ordering::Relaxed),
+        "mail_auth" | "mail_msg" | "mail_access" => MAIL_LEVEL.load(Ordering::Relaxed),
         _ => 0,
     };
     SINK.get().is_some() && l > 0 && l >= level
@@ -685,11 +754,16 @@ pub fn on(log: &str, level: u8) -> bool {
 
 /// A line of `log` (http, files) at `level`, if that log is written at it; never waits.
 pub fn record(log: &str, level: u8, event: Value) {
+    record_at(log, level, now_ms(), event)
+}
+
+/// A line that happened at `time` (ms; Stalwart's events come a little later).
+pub fn record_at(log: &str, level: u8, time: u64, event: Value) {
     if !on(log, level) {
         return;
     }
     if let Some(s) = SINK.get() {
-        if s.try_send((log.to_string(), now_ms(), event)).is_err() {
+        if s.try_send((log.to_string(), time, event)).is_err() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
         }
     }
