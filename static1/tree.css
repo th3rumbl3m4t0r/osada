@@ -30,5 +30,3 @@
 .ft-two .field { flex: 1; }
 .ft-picrow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .ft-preview { width: 40px; height: 40px; object-fit: cover; border: 1px solid var(--border); }
-.wiki-view.with-tree { max-width: 1500px; }
-.wiki-view.with-tree > .md-body, .wiki-view.with-tree > .wiki-meta { max-width: 900px; }

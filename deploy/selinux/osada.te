@@ -1,4 +1,4 @@
-policy_module(osada, 1.4)
+policy_module(osada, 1.5)
 
 # osada, its reverse ssh tunnel to the public edge, and the apk page (port 88),
 # each in a domain of its own; install.sh loads this and labels the files
@@ -11,6 +11,8 @@ policy_module(osada, 1.4)
 type osada_t;
 type osada_exec_t;
 init_daemon_domain(osada_t, osada_exec_t)
+# Round 49: the search reads a PDF in a child process of its own program (osada pdf-text)
+can_exec(osada_t, osada_exec_t)
 init_nnp_daemon_domain(osada_t)
 
 # OSADA_DATA: database, secret.key, user files, thumbnails, edge certificate

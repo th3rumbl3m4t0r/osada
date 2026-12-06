@@ -1,6 +1,6 @@
 [package]
 name = "osada"
-version = "0.3.24"
+version = "0.3.26"
 edition = "2024"
 rust-version = "1.89"
 authors = ["th3rumbl3m4t0r"]
@@ -27,6 +27,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 libc = "0.2"
+# the search reads PDFs' text itself (Round 49), in a child process: `osada pdf-text`
+pdf-extract = "0.12"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
 jpeg-decoder = { version = "0.3", default-features = false }

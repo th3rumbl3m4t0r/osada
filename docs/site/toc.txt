@@ -19,6 +19,7 @@ phone
 [Using osada]
 using/signing-in
 using/start-page
+using/themes
 using/files
   using/viewing
   using/editing

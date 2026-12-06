@@ -45,9 +45,12 @@ sees it in the share window.
 
 ## PDFs are not found by their text
 
-The node with the files needs `pdftotext`: `dnf install poppler-utils` (or `apt-get install
-poppler-utils`). New and changed PDFs are then read; a PDF indexed before it was there is read
-when it next changes.
+Since 0.3.25 osada reads PDFs itself, and after the upgrade it reads every file again once. A PDF
+that is still found only by its name has no text osada can read: a scan, or a PDF whose text is
+drawn as pictures. Installing `pdftotext` (`dnf install poppler-utils` or `apt-get install
+poppler-utils`) helps with some of these PDFs; others need their text recognised (OCR) first. On a
+node confined by SELinux, osada needs to start itself (`can_exec`) for this, which the module from
+0.3.25 on allows.
 
 ## SELinux
 

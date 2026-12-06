@@ -17,7 +17,7 @@ use crate::osada1::{
     db::{self, now},
     edge::{self, Remote},
     error::{AppError, Res},
-    apptab, quota, tls, App,
+    apptab, quota, themes, tls, App,
 };
 
 pub fn routes() -> Router<Arc<App>> {
@@ -358,6 +358,8 @@ async fn me(State(app): State<Arc<App>>, remote: Option<Extension<Remote>>, head
         "id": user.id, "username": user.username, "upn": upn_of(&app, &user.username), "admin": user.admin, "lang": lang,
         // the person's own settings (Round 33), by name
         "prefs": prefs_of(&app, user.id)?,
+        // the look (Round 49): the skin, its base and a theme's sheet
+        "skin": themes::skin_of(&app, &user, skin_pref(&app, user.id).as_deref()),
         "host": app.cfg.host, "version": env!("CARGO_PKG_VERSION"),
         // the node serving this page, as node control names it (T14)
         "node_name": app.bridge.as_ref().and_then(|b| b.node_name()),
@@ -401,14 +403,24 @@ async fn set_lang(State(app): State<Arc<App>>, user: User, Json(req): Json<LangR
 }
 
 /// A person's own settings (Round 33): their names, and what each takes.
-const PREFS: &[&str] = &["csv_col_width"];
+const PREFS: &[&str] = &["csv_col_width", "skin", "skin_mode", "sidebar"];
 
 fn pref_ok(name: &str, v: &Value) -> bool {
     match name {
         // a csv's default column width: "fit" (to what is in them), or centimetres
         "csv_col_width" => v.as_str() == Some("fit") || v.as_f64().is_some_and(|cm| (0.3..=30.0).contains(&cm)),
+        // Round 49: night, day, or as the device is (the modern look); the left menu open or narrow
+        "skin_mode" => matches!(v.as_str(), Some("night" | "day" | "auto")),
+        "sidebar" => matches!(v.as_str(), Some("wide" | "narrow")),
         _ => false,
     }
+}
+
+fn skin_pref(app: &App, user: i64) -> Option<String> {
+    app.db
+        .with(|c| c.query_row("SELECT value FROM user_prefs WHERE user_id = ?1 AND name = 'skin'", [user], |r| r.get::<_, String>(0)))
+        .ok()
+        .and_then(|v| serde_json::from_str::<String>(&v).ok())
 }
 
 fn prefs_of(app: &App, user: i64) -> Res<Value> {
@@ -435,7 +447,9 @@ async fn set_pref(State(app): State<Arc<App>>, user: User, Json(req): Json<PrefR
     if req.value.is_null() {
         app.db.with(|c| c.execute("DELETE FROM user_prefs WHERE user_id = ?1 AND name = ?2", params![user.id, req.name]))?;
     } else {
-        if !pref_ok(&req.name, &req.value) {
+        // the look (Round 49): x11, modern or a theme this person may use (themes.rs)
+        let skin = req.name == "skin" && req.value.as_str().is_some_and(|v| themes::skin_ok(&app, &user, v));
+        if !skin && !pref_ok(&req.name, &req.value) {
             return Err(AppError::bad("not a value of this setting"));
         }
         app.db.with(|c| {

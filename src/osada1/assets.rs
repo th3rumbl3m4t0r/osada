@@ -34,6 +34,9 @@ static FILES: &[(&str, &[u8], &str)] = &[
     asset!("x11.css", CSS),
     asset!("x11.js", JS),
     asset!("app.css", CSS),
+    // the looks (Round 49): the modern one, and themes people make (themes.rs)
+    asset!("skin.css", CSS),
+    asset!("skin.js", JS),
     asset!("util.js", JS),
     asset!("viewer.js", JS),
     asset!("app.js", JS),

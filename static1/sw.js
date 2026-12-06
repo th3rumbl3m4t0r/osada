@@ -56,8 +56,9 @@ function classify(req, url) {
   const p = url.pathname;
   // osada 0.2's pages and API (sign-in, account, admin portal) and sites at /web/ are never kept on a device.
   // Round 31: nor the live stream (passed through here it went on after its page had gone, holding
-  // one of the browser's six connections each time) and the office's ready-made views
-  if (/^\/(signin|account|admin|static2|web)(\/|$)|^\/api\/(signin|signout|account|admin|live|rendition)(\/|$)/.test(p)) return null;
+  // one of the browser's six connections each time) and the office's ready-made views.
+  // Round 49b: nor chat (osada 0.2's; its long poll /api/chat/wait did the same, page after page)
+  if (/^\/(signin|account|admin|static2|web)(\/|$)|^\/api\/(signin|signout|account|admin|live|rendition|chat)(\/|$)/.test(p)) return null;
   if (p === '/api/kept') return 'kept';
   if (p.startsWith('/static/')) return url.searchParams.has('v') ? 'static' : null;
   const pub = /^\/s\/[^/]+\/(ls|info|md|raw)(\/|$)/.exec(p);

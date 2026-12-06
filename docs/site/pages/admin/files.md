@@ -48,5 +48,7 @@ includes it.
 ## The search index
 
 Every files node keeps a search index of what it holds (`<data>/search.db`), updated as files change
-and checked every 15 minutes. PDF text needs `pdftotext` (`poppler-utils`) on that node. See
+and checked every 15 minutes. osada reads PDFs' text itself, each in a short-lived process of its
+own (`osada pdf-text`, at most 30 s and 1 GiB per file), and falls back to `pdftotext` when it is
+installed. See
 [search](/using/search).

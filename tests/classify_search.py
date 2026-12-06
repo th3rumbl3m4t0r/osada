@@ -58,6 +58,23 @@ XLSM = office({'xl/workbook.xml': '<workbook><sheets><sheet name="Plan" sheetId=
 ODT = office({'mimetype': 'application/vnd.oasis.opendocument.text', 'content.xml': '<office:document-content><office:body><office:text><text:p>Dear neighbour, the fence</text:p></office:text></office:body></office:document-content>'})
 
 
+def pdf(text):
+    """A one-page PDF with the text in Helvetica (Round 49: osada reads it itself)."""
+    stream = b'BT /F1 12 Tf 72 720 Td (' + text.encode() + b') Tj ET'
+    objs = [b'<< /Type /Catalog /Pages 2 0 R >>', b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+            b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+            b'<< /Length %d >>\nstream\n' % len(stream) + stream + b'\nendstream',
+            b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>']
+    out, offs = bytearray(b'%PDF-1.4\n'), []
+    for i, o in enumerate(objs, 1):
+        offs.append(len(out))
+        out += b'%d 0 obj\n' % i + o + b'\nendobj\n'
+    x = len(out)
+    out += b'xref\n0 %d\n0000000000 65535 f \n' % (len(objs) + 1) + b''.join(b'%010d 00000 n \n' % o for o in offs)
+    out += b'trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n' % (len(objs) + 1, x)
+    return bytes(out)
+
+
 def q(params):
     return '/api/search?' + urllib.parse.urlencode(params)
 
@@ -98,7 +115,7 @@ try:
     bob, carol, anon = people['bob'], people['carol'], client()
     for d in ('docs', 'pub', 'team'):
         a('POST', '/api/mkdir', {'loc': 'home', 'path': d})
-    files = {'docs/report.docx': DOCX, 'docs/plan.xlsm': XLSM, 'letter.odt': ODT, 'notes.txt': b'hello invoice   4711 from the notes',
+    files = {'docs/report.docx': DOCX, 'docs/plan.xlsm': XLSM, 'letter.odt': ODT, 'manual.pdf': pdf('the quarterly zeppelin manual'), 'notes.txt': b'hello invoice   4711 from the notes',
              'pub/open.txt': b'open to all', 'pub/secret.txt': b'the secret recipe', 'pub/later.txt': b'later', 'team/x.txt': b'team text'}
     for p, body in files.items():
         s, _ = a('PUT', '/api/raw/home/' + p, body)
@@ -206,6 +223,8 @@ try:
     ok([x['name'] for x in h] == ['plan.xlsm'], f'and its numbers ({h})')
     h = hits(a, q='neighbour', how='text')
     ok([x['name'] for x in h] == ['letter.odt'], f'an OpenDocument text ({h})')
+    h = hits(a, q='zeppelin', how='text')
+    ok([x['name'] for x in h] == ['manual.pdf'] and 'zeppelin' in (h[0]['snippet'] or ''), f'a PDF by a word in it, read by osada itself ({h})')
     h = hits(a, q='invoice\\s+\\d{4}', how='regex')
     ok([x['name'] for x in h] == ['notes.txt'] and 'invoice 4711' in h[0]['snippet'], f'a regular expression over the contents ({h})')
     h = hits(a, q='INVOICE', how='regex', case='1')

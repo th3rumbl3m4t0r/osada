@@ -19,7 +19,8 @@ body { display: flex; flex-direction: column; overflow: hidden; }
 #up-status { color: var(--accent); }
 p { margin: 0 0 8px; }
 
-.stack { display: flex; flex-direction: column; gap: 10px; max-width: 1100px; margin: 0 auto; }
+/* the pages use the whole width, in every look (Round 49b) */
+.stack { display: flex; flex-direction: column; gap: 10px; }
 .win.narrow { max-width: 520px; margin: 40px auto; }
 
 /* titlebars carry names: keep their case */
@@ -41,7 +42,7 @@ p { margin: 0 0 8px; }
 .field { display: flex; flex-direction: column; gap: 3px; min-width: 0; margin-bottom: 8px; }
 .field input, .field select, .field textarea { width: 100%; }
 .form2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px; }
-.form3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 12px; max-width: 760px; }
+.form3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 12px; }
 .span2 { grid-column: 1 / -1; }
 .chk { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; white-space: nowrap; text-transform: none; }
 .chk.block { display: flex; white-space: normal; margin: 4px 0; }
@@ -189,7 +190,7 @@ pre.mono { white-space: pre-wrap; word-break: break-all; background: var(--panel
 .viewer-csv, .viewer-sheet, .viewer-rtf, .viewer-doc, .viewer-slides, .viewer-mail, .viewer-pub,
 .viewer-archive, .viewer-img, .viewer-book, .viewer-cal, .viewer-font, .viewer-iwork { flex-direction: column; align-items: stretch; justify-content: stretch; overflow: hidden; }
 .viewer-csv > .csv-host, .viewer-sheet > .csv-host, .viewer > .rich-view, .viewer > .slides-view, .viewer > .mail-view, .viewer > .part-view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.viewer-md .md-body { max-width: 880px; margin: 0 auto; padding: 16px 22px; }
+.viewer-md .md-body { padding: 16px 22px; }
 .text-view { margin: 0; padding: 10px 12px; white-space: pre-wrap; word-break: break-word; font-size: 12px; tab-size: 4; }
 .viewer-note { padding: 20px; text-align: center; }
 
@@ -283,3 +284,37 @@ body:not(.anon) #topbar #nav:has(a.portal) { flex-wrap: nowrap; white-space: now
 /* the words found: the accent's tint under full-strength, bold text (readable night and day) */
 .search-hits mark, .snip mark { background: var(--accent-soft); color: var(--fg); font-weight: bold; padding: 0 1px; box-shadow: inset 0 -1px 0 var(--accent); }
 .search-info { margin-left: 8px; text-transform: none; letter-spacing: 0; }
+
+/* ---- settings: the look (Round 49): a card for each, with a small picture of it ---- */
+.look-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; }
+.look-card { display: flex; flex-direction: column; align-items: stretch; gap: 4px; padding: 8px; text-align: left; text-transform: none; white-space: normal; height: auto; }
+.look-card.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.look-name { font-weight: bold; }
+.look-about { font-size: 11px; line-height: 1.35; }
+.look-pic { position: relative; display: block; height: 64px; background: var(--bg); border: 1px solid var(--border); overflow: hidden; }
+.look-pic i, .look-pic b { position: absolute; display: block; background: var(--panel-2); }
+/* x11: a line of menus at the top, square windows */
+.look-x11 i { left: 0; right: 0; top: 0; height: 9px; background: var(--panel); border-bottom: 1px solid var(--accent); }
+.look-x11 b:nth-of-type(1) { left: 6px; top: 15px; width: 40%; height: 42px; border: 1px solid var(--border); }
+.look-x11 b:nth-of-type(2) { left: calc(40% + 12px); top: 15px; right: 6px; height: 18px; border: 1px solid var(--border); }
+.look-x11 b:nth-of-type(3) { left: calc(40% + 12px); top: 39px; right: 6px; height: 18px; border: 1px solid var(--border); }
+/* modern: a menu at the left, rounded cards */
+.look-modern i { left: 0; top: 0; bottom: 0; width: 22%; background: var(--panel); border-right: 1px solid var(--border);
+  background-image: radial-gradient(circle, var(--accent) 2px, transparent 2.5px), radial-gradient(circle, var(--fg-dim) 1.6px, transparent 2px), radial-gradient(circle, var(--fg-dim) 1.6px, transparent 2px);
+  background-repeat: no-repeat; background-size: 10px 10px; background-position: 6px 8px, 6px 22px, 6px 34px; }
+.look-modern b { border-radius: 6px; box-shadow: 0 1px 3px rgba(0, 0, 0, .2); }
+.look-modern b:nth-of-type(1) { left: calc(22% + 8px); top: 8px; right: 8px; height: 22px; }
+.look-modern b:nth-of-type(2) { left: calc(22% + 8px); top: 36px; width: calc(39% - 12px); height: 20px; }
+.look-modern b:nth-of-type(3) { right: 8px; top: 36px; width: calc(39% - 12px); height: 20px; }
+.look-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 12px; }
+.theme-css { width: 100%; min-height: 300px; font-size: 12px; tab-size: 2; }
+html.skin-modern .look-card { padding: 10px; border-radius: var(--radius); }
+html.skin-modern .look-pic { border-radius: var(--radius-s); }
+html.skin-modern .look-card:hover { transform: translateY(-1px); box-shadow: var(--shadow); }
+html.skin-modern .look-card.on { box-shadow: 0 0 0 2px var(--accent); }
+html.skin-modern .seg button { border-radius: 0; }
+html.skin-modern .seg button:first-child { border-radius: var(--radius-s) 0 0 var(--radius-s); }
+html.skin-modern .seg button:last-child { border-radius: 0 var(--radius-s) var(--radius-s) 0; }
+/* a theme being written: the page shows through, the dialog at the side */
+.dlg-back.dlg-light { background: rgba(0, 0, 0, .12); justify-content: flex-end; padding: 10px; }
+.dlg-back.dlg-light .dlg { max-height: calc(100vh - 20px); }

@@ -39,8 +39,9 @@ The search keeps an **index** of names and of the text in files:
 - Word, Excel (also with macros, `.xlsm`) and PowerPoint, OpenDocument texts, spreadsheets,
   presentations and drawings, RTF;
 - plain text, Markdown, HTML, CSV, code, calendars, contacts, mail files;
-- PDF, when the server has `pdftotext` (the package `poppler-utils`, which osada's package
-  recommends).
+- PDF: osada reads their text itself (since 0.3.25). A PDF it cannot read, such as a scan with no
+  text in it, is found by its name only; if the server has `pdftotext` (the package
+  `poppler-utils`), osada tries that too.
 
 Text is read from office files and PDFs up to 64 MB and from plain text up to 8 MB, and up to 2 MB
 of text is kept from each. A change shows in the

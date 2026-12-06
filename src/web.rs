@@ -47,10 +47,13 @@ use crate::{
     rbac::Subject,
 };
 
-const FILES: [(&str, &str, &str); 7] = [
+const FILES: [(&str, &str, &str); 9] = [
     ("x11.css", "text/css; charset=utf-8", include_str!("../static/x11.css")),
     ("x11.js", "text/javascript; charset=utf-8", include_str!("../static/x11.js")),
     ("app.css", "text/css; charset=utf-8", include_str!("../static/app.css")),
+    // the looks (Round 49): the same files as osada's files pages (static1/skin.*)
+    ("skin.css", "text/css; charset=utf-8", include_str!("../static1/skin.css")),
+    ("skin.js", "text/javascript; charset=utf-8", include_str!("../static1/skin.js")),
     ("app.js", "text/javascript; charset=utf-8", include_str!("../static/app.js")),
     ("grid.js", "text/javascript; charset=utf-8", include_str!("../static/grid.js")),
     ("calendar.js", "text/javascript; charset=utf-8", include_str!("../static/calendar.js")),

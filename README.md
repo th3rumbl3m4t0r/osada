@@ -18,7 +18,7 @@ or anywhere, and **edges** with public addresses that answer https and relay to 
   `class` column.
 - **Search** (`/search`) over every file a person may open (their own, their groups', what is
   shared with them by name or with everyone): by name, by words in the file (Word, Excel with
-  or without macros, PowerPoint, OpenDocument, RTF, PDF with poppler-utils, plain text; accents
+  or without macros, PowerPoint, OpenDocument, RTF, PDF (read by osada itself), plain text; accents
   ignored, "phrases", -word) or by a regular expression. A full-text index (SQLite FTS5) takes a
   change in within seconds.
 - **Editors that save by themselves** and take in what others save meanwhile (a three-way
@@ -38,6 +38,12 @@ or anywhere, and **edges** with public addresses that answer https and relay to 
 - **Calendar**: month, week, day and agenda; calendars shared, coloured and shown beside yours;
   repeating events, reminders, invitations and answers, everyone's availability and the next
   time all are free. **Status** (available, busy, away, …) from working hours and the calendar.
+- **Looks and themes**, each person's own and kept with their account: *x11* (one line of menus
+  at the top, monospaced, no motion) or *modern* (a menu at the left with an icon for everything,
+  narrowed to its icons by the arrow at its top, admin's tabs under admin, night / day / as the
+  device, soft corners and motion; plain JavaScript). Anyone can write a **theme**, a style sheet
+  over either look (previewed on the page while written), and share it with everyone on the
+  instance; themes load nothing from elsewhere and run no scripts.
 - **Wiki** in several languages, with a built-in guide (`docs/wiki/osada`).
 - **Documentation**: https://wiki.th3rumbl3.com, from installation to the API, built from
   `docs/site` (`python3 docs/site/build.py`, the Python standard library only).

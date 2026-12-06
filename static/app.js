@@ -196,6 +196,8 @@ async function route() {
   }
   mine = null;
   if (me && FILES) { try { mine = await api('GET', '/api/me'); } catch (e) { mine = null; } }
+  // the account's look (Round 49, static1/skin.js)
+  if (mine && window.OsadaSkin) window.OsadaSkin.fromMe(mine);
   topbar();
   $app.replaceChildren();
   if (!me) return signInPage();
@@ -258,7 +260,7 @@ function topbar() {
   $who.append(
     h('a', { href: '/account', 'data-go': true, class: 'navlink' + (at === '/account' ? ' on' : ''), title: `signed in at node ${me.node_name || me.node}` }, me.user.name),
     FILES ? h('a', { href: '/settings', class: 'navlink' }, 'settings') : null,
-    h('button', { type: 'button', onclick: async () => { await api('POST', '/api/signout').catch(() => {}); go('/signin', true); } }, 'sign out'),
+    h('button', { type: 'button', onclick: async () => { await api('POST', '/api/signout').catch(() => {}); try { localStorage.removeItem('osada.admin-tabs'); sessionStorage.removeItem('osada.sb-ghost'); } catch (e) { /* private mode */ } go('/signin', true); } }, 'sign out'),
   );
   fitNav($nav, $who);
   chatBadges();
@@ -269,7 +271,8 @@ function topbar() {
 function fitNav(nav, who) {
   const apps = [...nav.querySelectorAll('a.app')];
   for (const a of apps) a.hidden = false;
-  if (!who.children.length) return;
+  // the modern look's menu at the left has room for all (skin.js)
+  if (!who.children.length || document.documentElement.classList.contains('skin-modern')) return;
   const room = () => {
     const last = [...nav.children].filter(x => !x.hidden).pop();
     return !last || last.getBoundingClientRect().right + 20 <= who.getBoundingClientRect().left;
@@ -278,6 +281,7 @@ function fitNav(nav, who) {
 }
 
 window.addEventListener('resize', () => requestAnimationFrame(() => fitNav($nav, $who)));
+document.addEventListener('osada-skin', () => fitNav($nav, $who));
 
 // ---- the portal: what this account may use (D-U12) -------------------------
 
@@ -1248,6 +1252,11 @@ function drawAdmin() {
     h('button', { type: 'button', onclick: () => reloadAdmin() }, 'reload'));
   admin.barHost = h('div', {});
   const problems = ov.problems.length ? h('p', { class: 'bad' }, 'Node control has problems: ' + ov.problems.join('; ')) : null;
+  // the modern look shows them in its menu, under admin, on every page (static1/skin.js)
+  try {
+    const keep = JSON.stringify(tabs.map(t => [t, t === 'idp' ? 'IdP' : t === 'apps' ? 'sign-in for apps' : t]));
+    if (localStorage.getItem('osada.admin-tabs') !== keep) { localStorage.setItem('osada.admin-tabs', keep); document.dispatchEvent(new Event('osada-admin-tabs')); }
+  } catch (e) { /* private mode */ }
   const nav = h('div', { class: 'tabs' }, tabs.map(t => h('a', { href: `/admin/${t}`, 'data-go': true, class: (t === tab || (t === 'users' && tab === 'groups') || (t === 'idp' && tab === 'ous') || (t === 'query' && tab === 'chain')) ? 'on' : null, 'data-tab': t },
     t === 'idp' ? 'IdP' : t === 'apps' ? 'sign-in for apps' : t)));
   let body;
@@ -4640,6 +4649,23 @@ function goQuery(q, range) {
   go('/admin/query?run=1');
 }
 
+/// A second sideways scrollbar above a wide table (the query's results, Round 49b), moving with
+/// the one under it; there only while the table is wider than its place.
+function topScroll(sc) {
+  if (!sc) return null;
+  const inner = h('div', { class: 'topscroll-in' });
+  const top = h('div', { class: 'topscroll', 'aria-hidden': 'true' }, inner);
+  const size = () => { inner.style.width = sc.scrollWidth + 'px'; top.hidden = sc.scrollWidth <= sc.clientWidth + 1; };
+  top.addEventListener('scroll', () => { if (sc.scrollLeft !== top.scrollLeft) sc.scrollLeft = top.scrollLeft; });
+  sc.addEventListener('scroll', () => { if (top.scrollLeft !== sc.scrollLeft) top.scrollLeft = sc.scrollLeft; });
+  const ro = new ResizeObserver(size);
+  ro.observe(sc);
+  if (sc.firstElementChild) ro.observe(sc.firstElementChild);
+  sc.before(top);
+  size();
+  return top;
+}
+
 /// What the logs are made of: each dataset, how much it holds, its fields.
 function datasetsBox() {
   const box = h('div', {}, h('p', { class: 'dim' }, 'loading…'));
@@ -5280,6 +5306,7 @@ function logQuery() {
         }))],
       });
       out.replaceChildren(r.kind === 'timechart' ? (qlBars(cols, r.rows) || '') : '', g.node);
+      topScroll(g.node.querySelector('.gridscroll'));
     } catch (e) {
       msg.className = 'msg bad'; msg.textContent = e.message;
     }

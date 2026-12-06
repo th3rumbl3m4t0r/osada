@@ -40,6 +40,7 @@ pub mod sizes;
 pub mod stores;
 pub mod sync;
 pub mod texts;
+pub mod themes;
 pub mod tls;
 pub mod users;
 pub mod versions;
@@ -259,7 +260,7 @@ fn user_change(method: &Method, path: &str) -> Option<(&'static str, &'static st
     if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
         return None;
     }
-    const AREAS: [(&str, &str, &str, bool); 10] = [
+    const AREAS: [(&str, &str, &str, bool); 11] = [
         ("/api/keys", "files", "api_key_changed", true),
         ("/api/devices", "files", "device_changed", true),
         ("/api/sync/me", "files", "device_unpaired", false),
@@ -270,6 +271,7 @@ fn user_change(method: &Method, path: &str) -> Option<(&'static str, &'static st
         ("/api/federated", "files", "federated_dropped", false),
         ("/api/fedshares", "files", "federated_share_revoked", false),
         ("/api/me/lang", "account", "language_changed", true),
+        ("/api/themes", "account", "theme_changed", false),
     ];
     AREAS.iter().find(|(p, ..)| path == *p || path.starts_with(&format!("{p}/"))).map(|x| (x.1, x.2, x.3))
 }
@@ -443,6 +445,7 @@ pub async fn run(mut app: App, extra: Option<Extra>) -> anyhow::Result<()> {
         .merge(apppw::routes())
         .merge(apptab::routes())
         .merge(wiki::routes())
+        .merge(themes::routes())
         .merge(public::routes())
         .merge(assets::routes());
     if let Some(extra) = extra {

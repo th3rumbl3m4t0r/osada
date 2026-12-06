@@ -162,6 +162,8 @@ function navigate(url, replace) {
 
 async function loadMe() {
   try { S.me = await api('GET', '/api/me'); } catch (e) { if (e.status === 401) S.me = null; else throw e; }
+  // the account's look (Round 49, skin.js)
+  if (S.me && window.OsadaSkin) OsadaSkin.fromMe(S.me);
   // the account's language, once picked, wins over this browser's
   if (S.me && S.me.lang && S.me.lang !== LANG) await setLang(S.me.lang);
   paintTop();
@@ -283,7 +285,8 @@ function paintTop() {
 function fitNav(nav, who) {
   const apps = [...nav.querySelectorAll('a.app')];
   for (const a of apps) a.hidden = false;
-  if (!who.children.length) return;
+  // the modern look's menu at the left has room for all (skin.js)
+  if (!who.children.length || document.documentElement.classList.contains('skin-modern')) return;
   const room = () => {
     const last = [...nav.children].filter(x => !x.hidden).pop();
     return !last || last.getBoundingClientRect().right + 20 <= who.getBoundingClientRect().left;
@@ -291,6 +294,7 @@ function fitNav(nav, who) {
   for (let i = apps.length - 1; i >= 0 && !room(); i--) apps[i].hidden = true;
 }
 window.addEventListener('resize', () => requestAnimationFrame(() => { if (S.me && S.me.apps) fitNav($('#nav'), $('#who')); }));
+document.addEventListener('osada-skin', () => { if (S.me && S.me.apps) fitNav($('#nav'), $('#who')); });
 
 function markNav() {
   const seg = location.pathname.split('/')[1];
@@ -301,6 +305,7 @@ function markNav() {
 async function logout() {
   if (S.page && S.page.dirty && S.page.dirty() && !(await confirmBox(tx('unsaved changes'), tx('log out and lose the changes?'), tx('log out'), true))) return;
   try { await api('POST', '/api/logout'); } catch (e) { /* gone anyway */ }
+  try { localStorage.removeItem('osada.admin-tabs'); sessionStorage.removeItem('osada.sb-ghost'); } catch (e) { /* private mode */ }
   S.me = null;
   closePage();
   paintTop();

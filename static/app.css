@@ -2,7 +2,8 @@
 
 html, body { height: 100%; }
 body { display: flex; flex-direction: column; margin: 0; }
-main { flex: 1; padding: 10px; display: flex; flex-direction: column; gap: 10px; max-width: 1400px; width: 100%; box-sizing: border-box; margin: 0 auto; }
+/* the whole width, in every look (Round 49b) */
+main { flex: 1; padding: 10px; display: flex; flex-direction: column; gap: 10px; width: 100%; box-sizing: border-box; }
 .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 10px; align-items: start; }
 .win > .body > * + * { margin-top: 8px; }
 .win.signin { max-width: 380px; margin: 40px auto; }
@@ -159,7 +160,6 @@ dl.ql-datasets dd { font-size: 12px; }
 
 
 /* chat (D-U42): rooms at the left, the open room at the right */
-main:has(> .chat) { max-width: none; }
 .chat { display: grid; grid-template-columns: minmax(200px, 300px) 1fr; gap: 10px; height: calc(100vh - 78px); min-height: 360px; }
 .chat > .win { display: flex; flex-direction: column; min-height: 0; margin: 0; }
 .chat > .win > .body { flex: 1; display: flex; flex-direction: column; min-height: 0; }
@@ -370,3 +370,14 @@ a.chainlink { color: var(--accent); }
 .chain-graph { border: 1px solid var(--border); height: 480px; background: var(--bg); }
 .chain-lower { margin-top: 10px; }
 .chain-lower .tabs a { cursor: pointer; }
+
+/* the query's results (Round 49b): the whole width, a sideways scrollbar above them as well as
+   under them, both bigger than the page's */
+#ql-out .gridscroll, .topscroll { overflow-x: auto; scrollbar-color: auto; }
+.topscroll { overflow-y: hidden; height: 18px; margin-bottom: 2px; }
+.topscroll[hidden] { display: none; }
+.topscroll-in { height: 1px; }
+#ql-out .gridscroll::-webkit-scrollbar, .topscroll::-webkit-scrollbar { height: 16px; }
+#ql-out .gridscroll::-webkit-scrollbar-track, .topscroll::-webkit-scrollbar-track { background: var(--panel-2); }
+#ql-out .gridscroll::-webkit-scrollbar-thumb, .topscroll::-webkit-scrollbar-thumb { background: var(--border); border: 3px solid var(--panel-2); }
+#ql-out .gridscroll::-webkit-scrollbar-thumb:hover, .topscroll::-webkit-scrollbar-thumb:hover { background: var(--accent); }

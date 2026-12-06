@@ -41,7 +41,7 @@ has the same program and `./osada-setup`, which puts the program at `/usr/local/
 
 | package | what |
 |---|---|
-| `osada` | the program (`/usr/bin/osada`) and `osada-setup`, which makes a node: the first one, an edge, another node, certificates. It recommends `poppler-utils`, so the search reads the text of PDF files |
+| `osada` | the program (`/usr/bin/osada`) and `osada-setup`, which makes a node: the first one, an edge, another node, certificates. |
 | `osada-mail` | mail: pulls in `stalwart` and what `osada-setup mail` needs |
 | `stalwart` | Stalwart, the mail and groupware server, as released upstream (AGPL-3.0), in `/opt/stalwart` |
 | `osada-desktop` | the [desktop app](/desktop/), EL 9 and EL 10, for the people rather than the servers |

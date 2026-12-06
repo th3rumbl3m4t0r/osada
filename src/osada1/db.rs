@@ -343,6 +343,8 @@ impl Db {
                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, name TEXT NOT NULL, value TEXT NOT NULL,
                PRIMARY KEY (user_id, name));",
         )?;
+        // Round 49: the themes people make (themes.rs)
+        crate::osada1::themes::migrate(&c)?;
         // Round 40: desktop / WebDAV passwords (dav.rs); osada 0.2's own table
         c.execute_batch(
             "CREATE TABLE IF NOT EXISTS dav_passwords (

@@ -6,7 +6,8 @@
 //! lost; never copied to other nodes): every file and folder of the homes and groups' folders
 //! kept on this node (`files`), and the text that can be read out of them (`body`, FTS5): office
 //! files (Word, Excel and PowerPoint's OOXML, macros or not; OpenDocument, flat ones too), RTF,
-//! plain text of every common kind, HTML and XML; PDF when pdftotext is installed. A change made
+//! plain text of every common kind, HTML and XML; PDF (Round 49: osada reads it itself with the
+//! pdf-extract crate, in a child process, `osada pdf-text`; pdftotext when that cannot). A change made
 //! through osada is taken in seconds later (`touch`); a walk through every storage every 15
 //! minutes takes in the rest (sftp mounts are not searched).
 //!
@@ -41,7 +42,8 @@ use crate::osada1::{
 };
 
 /// What the index holds is read out by this version of the code: another one reads it all again.
-const EXTRACT_VERSION: i64 = 1;
+/// 2 (Round 49): PDFs are read without pdftotext, so everything is read once more
+const EXTRACT_VERSION: i64 = 2;
 const FULL_EVERY: Duration = Duration::from_secs(15 * 60);
 /// Kept of a file's text at most (bytes).
 const TEXT_MAX: usize = 2 << 20;
@@ -260,7 +262,7 @@ async fn put(store: &str, b: &dyn Backend, p: &RelPath, e: &crate::osada1::vfs::
 async fn read_text(b: &dyn Backend, p: &RelPath, name: &str, size: u64) -> (&'static str, Option<String>) {
     let ext = ext_of(name);
     let office = is_office(&ext);
-    let pdf = ext == "pdf" && pdftotext().is_some();
+    let pdf = ext == "pdf";
     let max = if office || pdf { OFFICE_MAX } else { PLAIN_MAX };
     if !(office || pdf || plain_kind(&ext)) || size > max {
         return ("none", None);
@@ -795,7 +797,95 @@ fn pdftotext() -> Option<&'static str> {
     ["/usr/bin/pdftotext", "/usr/local/bin/pdftotext"].into_iter().find(|p| std::path::Path::new(p).exists())
 }
 
+/// How long one PDF may take, in the child and in all.
+const PDF_SECS: u64 = 30;
+
+/// A PDF's text: read by this program itself (pdf-extract) in a child process (`osada pdf-text`,
+/// [`pdf_text_child`]), so a PDF that makes the reader panic, loop or eat memory costs that child
+/// only; pdftotext, when it is installed, for the PDFs pdf-extract cannot read.
 async fn pdf_text(data: &[u8]) -> Option<String> {
+    if let Some(t) = pdf_text_self(data).await {
+        return Some(t);
+    }
+    pdf_text_poppler(data).await
+}
+
+async fn pdf_text_self(data: &[u8]) -> Option<String> {
+    use tokio::io::AsyncWriteExt;
+    // the running program, even when its file was replaced since it started
+    let mut cmd = tokio::process::Command::new("/proc/self/exe");
+    cmd.arg("pdf-text")
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::warn!("search: osada pdf-text: {err}");
+            return None;
+        }
+    };
+    let mut stdin = child.stdin.take()?;
+    let data = data.to_vec();
+    let feed = tokio::spawn(async move {
+        let _ = stdin.write_all(&data).await;
+    });
+    let o = tokio::time::timeout(Duration::from_secs(PDF_SECS + 5), child.wait_with_output()).await.ok()?.ok()?;
+    feed.abort();
+    if !o.status.success() {
+        return None;
+    }
+    let t = squeeze(&String::from_utf8_lossy(&o.stdout));
+    (!t.is_empty()).then_some(t)
+}
+
+/// `osada pdf-text`: a PDF on stdin, its text on stdout (exit 1 when there is none). At most
+/// 1 GiB of memory and 30 s of processor time.
+pub fn pdf_text_child() -> i32 {
+    use std::io::Write;
+    // a PDF the reader cannot take may make it panic: no message for that
+    std::panic::set_hook(Box::new(|_| {}));
+    unsafe {
+        let mem = libc::rlimit { rlim_cur: 1 << 30, rlim_max: 1 << 30 };
+        libc::setrlimit(libc::RLIMIT_AS, &mem);
+        let cpu = libc::rlimit { rlim_cur: PDF_SECS, rlim_max: PDF_SECS + 2 };
+        libc::setrlimit(libc::RLIMIT_CPU, &cpu);
+    }
+    let mut data = Vec::new();
+    if std::io::stdin().take(OFFICE_MAX).read_to_end(&mut data).is_err() {
+        return 1;
+    }
+    match pdf_extract_text(&data) {
+        Some(t) => {
+            let mut o = std::io::stdout().lock();
+            if o.write_all(t.as_bytes()).and_then(|_| o.flush()).is_err() {
+                return 1;
+            }
+            0
+        }
+        None => 1,
+    }
+}
+
+/// pdf-extract over a PDF in memory; None when it fails, panics or finds no text.
+pub fn pdf_extract_text(data: &[u8]) -> Option<String> {
+    let r = std::panic::catch_unwind(|| pdf_extract::extract_text_from_mem(data));
+    let t = squeeze(&r.ok()?.ok()?);
+    (!t.is_empty()).then(|| {
+        let mut t = t;
+        if t.len() > TEXT_MAX {
+            let mut cut = TEXT_MAX;
+            while !t.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            t.truncate(cut);
+        }
+        t
+    })
+}
+
+async fn pdf_text_poppler(data: &[u8]) -> Option<String> {
     let bin = pdftotext()?;
     let dir = std::env::temp_dir().join(format!("osada-pdf-{}", crate::osada1::crypto::random_token(8)));
     tokio::fs::create_dir(&dir).await.ok()?;
@@ -804,7 +894,7 @@ async fn pdf_text(data: &[u8]) -> Option<String> {
         tokio::fs::write(&f, data).await.ok()?;
         let mut cmd = tokio::process::Command::new(bin);
         cmd.arg("-q").arg("-enc").arg("UTF-8").arg(&f).arg("-").kill_on_drop(true).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        let o = tokio::time::timeout(Duration::from_secs(30), cmd.output()).await.ok()?.ok()?;
+        let o = tokio::time::timeout(Duration::from_secs(PDF_SECS), cmd.output()).await.ok()?.ok()?;
         o.status.success().then(|| squeeze(&String::from_utf8_lossy(&o.stdout)))
     }
     .await;
@@ -1076,7 +1166,7 @@ async fn search(State(app): State<Arc<App>>, user: User, Query(q): Query<SearchQ
             }));
         }
         let (n, texts): (i64, i64) = c.query_row("SELECT count(*), count(*) FILTER (WHERE state = 'text') FROM files", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap_or((0, 0));
-        Ok(json!({ "hits": list, "more": more, "partial": partial, "indexed": n, "with_text": texts, "pdf": pdftotext().is_some(), "ms": started.elapsed().as_millis() as u64 }))
+        Ok(json!({ "hits": list, "more": more, "partial": partial, "indexed": n, "with_text": texts, "pdf": true, "ms": started.elapsed().as_millis() as u64 }))
     })
     .await
     .map_err(|e| AppError::bad(e.to_string()))??;

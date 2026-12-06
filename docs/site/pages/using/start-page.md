@@ -22,5 +22,6 @@ messages show on the chat tile, in the header and in the page's title.
 ## The header
 
 Every page has the same header: `osada // <instance>` at the left, the parts of osada, and at the
-right your name, the language, night or day and the accent. Hovering `osada // <instance>` shows
+right your name, the language, night or day and the accent. In the **modern** look the header is a
+menu down the left side, with an icon for each part (see [the look and themes](/using/themes)). Hovering `osada // <instance>` shows
 the node you are connected to and, when an edge relays, the node that answers.

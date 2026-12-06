@@ -134,6 +134,8 @@ fn main() -> ExitCode {
         Some("web-agent") => web_agent(rest),
         Some("web") => web_cmd(rest),
         Some("pieces-open") => pieces_open(rest),
+        // the search's PDF reader, run by the server for one file (Round 49)
+        Some("pdf-text") => return ExitCode::from(osada::osada1::search::pdf_text_child() as u8),
         Some(other) => Err(usage(format!("unknown command {other:?}"))),
     };
     match res {

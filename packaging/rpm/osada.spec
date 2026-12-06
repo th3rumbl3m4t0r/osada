@@ -22,8 +22,9 @@ Requires:       curl
 # not Recommends: a firewalld pulled in is enabled by the preset and would start, closed, at
 # the next boot on a VM that had none
 Suggests:       firewalld
-# the search reads PDFs' text with pdftotext when it is there (Round 47)
-Recommends:     poppler-utils
+# the search reads PDFs' text itself (pdf-extract, Round 49); pdftotext, when it is there, for
+# the PDFs it cannot read
+Suggests:       poppler-utils
 Suggests:       podman
 
 %description
@@ -76,6 +77,23 @@ install -Dm644 -t %{buildroot}%{_datadir}/osada maildot-webmail-*.zip
 %{_datadir}/osada/maildot-webmail-*.zip
 
 %changelog
+* Sun Dec 06 2026 osada <packages@repo.th3rumbl3.com> - 0.3.26-1
+- every page uses the whole width of the window, in both looks (settings, shared, links, the
+  wiki, the start page, admin); the log query's results too, with a sideways scrollbar above
+  them as well as under them, both bigger
+- the modern look no longer flickers between pages: the menu keeps its place and icons while a
+  page loads, admin's tabs no longer open again, pages no longer fade in
+- pages no longer stop answering after many moves between the start page, chat and the files:
+  chat's long poll went through the offline cache and held a connection after its page had gone
+
+* Sun Dec 06 2026 osada <packages@repo.th3rumbl3.com> - 0.3.25-1
+- looks: x11 (as before, the default) or modern, a menu at the left with an icon for everything,
+  narrowed to its icons by the arrow at its top, admin's tabs under admin, night / day / as the
+  device, soft corners and motion; chosen in settings → look and kept with the account
+- themes: anyone can write a style sheet of their own over x11 or modern (settings → look → new
+  theme, shown on the page while written) and share it with everyone on the instance
+- the search reads PDFs' text itself (no poppler-utils needed); every file is read again once
+
 * Sun Dec 06 2026 osada <packages@repo.th3rumbl3.com> - 0.3.24-1
 - the search: the words found are marked in the accent's tint with full-strength bold text
   (the yellow made them hard to read, at night above all)
