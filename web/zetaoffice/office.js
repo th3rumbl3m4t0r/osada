@@ -147,13 +147,23 @@ function lookXcu() {
     Object.entries(colours).map(([k, v]) => item(`/org.openoffice.Office.UI/ColorScheme/ColorSchemes/org.openoffice.Office.UI:ColorScheme['${scheme}']/${k}`, 'Color', v)).join('') +
     '\n</oor:items>\n';
 }
+/* Round 40: osada desktop keeps LibreOffice's files on the computer. When its copy is the one this
+   site has (SHA256SUMS), they come from there (osada-engine://), not over the network; else from here */
+let engineBase = '';
+const ENGINE_FILES = /^soffice\.(js|wasm|data|data\.js\.metadata|worker\.js)$/;
+function desktopEngine() {
+  const d = window.OsadaDesktop;
+  if (!d || typeof d.engine !== 'function') return Promise.resolve('');
+  return fetch('SHA256SUMS', { credentials: 'same-origin', cache: 'no-cache' }).then(r => (r.ok ? r.text() : ''))
+    .then(sums => (sums ? d.engine(here('./'), sums) : '')).then(b => b || '', () => '');
+}
 var Module = {
   canvas,
   preRun: [() => {
     try { FS.mkdirTree('/instdir/user'); FS.writeFile('/instdir/user/registrymodifications.xcu', lookXcu()); } catch (e) { console.warn('office: its look', e); }
   }],
   uno_scripts: [here('./zeta.js'), here('./office_merge.js'), here('./office_comments.js'), here('./office_thread.js')],
-  locateFile: p => here(p),
+  locateFile: p => (engineBase && ENGINE_FILES.test(p) ? engineBase + p : here(p)),
   // LibreOffice stopped (a crash in WebAssembly): say so, answer what waits, keep the page as it is
   onAbort: what => {
     if (dead) return;
@@ -203,7 +213,7 @@ function present(who) {
   box.title = list.map(w => w.user + (w.me ? ' (you)' : '') + (w.windows > 1 ? ` ×${w.windows}` : '')).join(', ');
   box.hidden = false;
 }
-const opened = () => (local ? Promise.resolve() : call('POST', '/api/edit/open', { loc, path, view: readOnly, conn: live.conn }).then(r => { if (!edit.stopped) { edit.id = r.id; present(r.who); } }).catch(() => {}));
+const opened = () => (local ? Promise.resolve() : call('POST', '/api/edit/open', { loc, path, view: readOnly, conn: live.conn }).then(r => { if (!edit.stopped) { edit.id = r.id; present(r.who); if (r.lock) lockedBy(r.lock); } }).catch(() => {}));
 function closed() {
   if (!edit.id) return;
   const body = JSON.stringify({ id: edit.id });
@@ -247,6 +257,18 @@ function liveOn(m) {
   else if (m.event === 'comments') { if (!d.applied && !d.back) commentsDue = true; }
   // Round 35: cells someone else changed, at once
   else if (m.event === 'cells') cellsIn(d);
+  // Round 40: somebody opened it in a program (WebDAV's lock): read only here until it is closed there
+  else if (m.event === 'lock') lockedBy(d.lock);
+}
+function lockedBy(l) {
+  if (l) {
+    held = 'ro';
+    readOnly = true;
+    show();
+    say(`${l.mine ? 'you have' : l.user + ' has'} it open in ${l.app}: read only here until it is closed there`, 'bad');
+  } else if (held === 'ro') {
+    say('closed in the program: open it again here to edit', 'dim');
+  }
 }
 if (!local && window.osadaLive) window.osadaLive.on(liveOn);
 
@@ -374,6 +396,8 @@ async function save() {
     }
     show();
     if (w.status === 403) { held = 'ro'; readOnly = true; show(); throw new Error(`${name}: you may not change it in osada`); }
+    // Round 40: open in a program meanwhile
+    if (w.status === 423) { held = 'ro'; readOnly = true; show(); throw new Error(`${name}: not saved: ${w.error}`); }
     if (w.status !== 412 || tries >= 2) throw new Error(`${name}: not saved: ${w.error}`);
     await incoming('changed elsewhere meanwhile: your edits went on top of that version');
   }
@@ -1124,7 +1148,7 @@ async function openOther(m) {
 const tlog = (...e) => { if (window.officeTest) window.officeTest.log.push(JSON.stringify([Date.now() % 100000, ...e], (k, v) => (typeof v === 'bigint' ? String(v) : v))); };
 let testing = location.hash === '#test';
 try { if (sessionStorage.getItem('office.test') === '1') testing = true; } catch (e) { /* not a test */ }
-if (testing) window.officeTest = { get look() { return look; }, lookGone, cellsOut: [], cellsIn: [], clashes: [], ask, saveNow, present, becomeEditor, get readOnly() { return readOnly; }, get editId() { return edit.id; }, get file() { return pathArg; }, merges: [], renditions: [], comments: [], log: [], live, takeComments, states: {}, get bar() { return bar; }, sidePanel, sideRefresh, get commentsIn() { return commentsIn.slice(); }, touch: () => { lastInput = Date.now(); }, get state() { return { modified, saving, held, etag, ready, revealed, macros: macrosAsked, kind: docKind }; } };
+if (testing) window.officeTest = { get look() { return look; }, lookGone, cellsOut: [], cellsIn: [], clashes: [], ask, saveNow, present, becomeEditor, get readOnly() { return readOnly; }, get editId() { return edit.id; }, get file() { return pathArg; }, get engine() { return engineBase; }, merges: [], renditions: [], comments: [], log: [], live, takeComments, states: {}, get bar() { return bar; }, sidePanel, sideRefresh, get commentsIn() { return commentsIn.slice(); }, touch: () => { lastInput = Date.now(); }, get state() { return { modified, saving, held, etag, ready, revealed, macros: macrosAsked, kind: docKind }; } };
 
 $('saveas').onclick = () => saveAsDialog();
 // the owner's share (lost from the header in Round 28: LibreOffice's own Share still came here)
@@ -1502,10 +1526,14 @@ if (!window.crossOriginIsolated) {
     s.onerror = () => stopLoading('LibreOffice\'s files are not on this site (soffice.js)', 'bad');
     document.body.appendChild(s);
   };
-  fetch('soffice.js', { credentials: 'same-origin' }).then(r => (r.ok ? r.blob() : Promise.reject(new Error(r.status)))).then(blob => {
+  desktopEngine().then(base => {
+    engineBase = base;
+    if (base) tlog('engine from osada desktop', base);
+    return fetch(base ? base + 'soffice.js' : 'soffice.js', { credentials: 'same-origin' });
+  }).then(r => (r.ok ? r.blob() : Promise.reject(new Error(r.status)))).then(blob => {
     Module.mainScriptUrlOrBlob = blob;
     begin(URL.createObjectURL(blob));
-  }, () => begin('soffice.js'));
+  }, () => { engineBase = ''; begin('soffice.js'); });
 }
 
 }

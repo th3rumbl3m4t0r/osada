@@ -635,6 +635,9 @@ impl Node {
         if old.session_days != s.session_days {
             changes.push(format!("sessions: {} days", s.session_days));
         }
+        if old.classified != s.classified {
+            changes.push(format!("every open logged: restricted files {}, confidential files {}", if s.classified.restricted { "yes" } else { "no" }, if s.classified.confidential { "yes" } else { "no" }));
+        }
         self.commit_anywhere(&actor.label(), Command::Settings(s)).await?;
         self.log_admin(actor, "settings_changed", json!({ "changes": changes }));
         Ok(())

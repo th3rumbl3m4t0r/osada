@@ -28,7 +28,7 @@ use crate::osada1::{
     edge::{self, Remote},
     error::{AppError, Res},
     files::{self, Target},
-    http_util, quota,
+    http_util, locks, quota,
     vfs::{ByteStream, Entry, FsError, RelPath},
     App,
 };
@@ -212,7 +212,7 @@ async fn list(
 async fn download(State(app): State<Arc<App>>, key: Key, Path(p): Path<HashMap<String, String>>, headers: HeaderMap) -> Res<Response> {
     let t = key.target(&app, sub(&p)).await?;
     let (e, r) = t.backend.open(&t.path).await?;
-    files::note(3, "read", &key.owner.username, t.owner, t.mount, &t.path, None, Some(e.size), "api");
+    files::note(3, "read", &key.owner.username, t.owner, t.mount, t.group.as_deref(), &t.path, None, Some(e.size), "api");
     Ok(http_util::serve(e, r, &headers, &t.name(&t.path), false, false, None).await)
 }
 
@@ -239,6 +239,8 @@ async fn upload(
     if t.path == t.root {
         return Err(AppError::bad("no file name"));
     }
+    // a file somebody has open in a program (Round 40, locks.rs)
+    locks::web_check(&files::store_of(&t), &t.path.to_string(), false)?;
     let cur = match t.backend.stat(&t.path).await {
         Ok(e) => Some(e),
         Err(FsError::NotFound) => None,
@@ -277,7 +279,7 @@ async fn upload(
         e = t.backend.stat(&t.path).await?;
     }
     app.sizes.touch(&files::store_id(t.owner, t.mount), &t.path);
-    files::note(1, if cur.is_some() { "write" } else { "create" }, &key.owner.username, t.owner, t.mount, &t.path, None, Some(e.size), "api");
+    files::note(1, if cur.is_some() { "write" } else { "create" }, &key.owner.username, t.owner, t.mount, t.group.as_deref(), &t.path, None, Some(e.size), "api");
     let status = if cur.is_some() { StatusCode::OK } else { StatusCode::CREATED };
     Ok((status, Json(entry_json(&e, &t.rel()))).into_response())
 }
@@ -303,6 +305,7 @@ async fn remove(
         return Err(AppError::bad("the key's own folder cannot be deleted"));
     }
     let e = t.backend.stat(&t.path).await?;
+    locks::web_check(&files::store_of(&t), &t.path.to_string(), true)?;
     if let Some(want) = header_str(&headers, header::IF_MATCH) {
         if e.is_dir || (want != "*" && e.etag() != want) {
             return Err(precondition("the file changed (If-Match)"));
@@ -314,7 +317,7 @@ async fn remove(
     }
     files::remove_item(&app, &t, &t.path).await?;
     files::changed(&app, &t);
-    files::note(1, "delete", &key.owner.username, t.owner, t.mount, &t.path, None, None, "api");
+    files::note(1, "delete", &key.owner.username, t.owner, t.mount, t.group.as_deref(), &t.path, None, None, "api");
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -336,7 +339,7 @@ async fn mkdir(State(app): State<Arc<App>>, key: Key, Path(p): Path<HashMap<Stri
         t.backend.mkdir(&t.path).await?;
     }
     app.sizes.touch(&files::store_id(t.owner, t.mount), &t.path);
-    files::note(1, "mkdir", &key.owner.username, t.owner, t.mount, &t.path, None, None, "api");
+    files::note(1, "mkdir", &key.owner.username, t.owner, t.mount, t.group.as_deref(), &t.path, None, None, "api");
     let e = t.backend.stat(&t.path).await?;
     Ok((StatusCode::CREATED, Json(entry_json(&e, &t.rel()))).into_response())
 }
@@ -352,9 +355,13 @@ async fn mv(State(app): State<Arc<App>>, key: Key, Json(req): Json<MoveReq>) -> 
     key.need_write()?;
     let t = key.target(&app, "").await?;
     let (from, to) = (t.at(&req.from)?, t.at(&req.to)?);
+    let store = files::store_of(&t);
+    locks::web_check(&store, &from.to_string(), true)?;
+    locks::web_check(&store, &to.to_string(), true)?;
     files::move_item(&app, &t, &from, &to).await?;
+    locks::forget(&store, &from.to_string());
     files::changed(&app, &t);
-    files::note(1, "move", &key.owner.username, t.owner, t.mount, &from, Some(&to), None, "api");
+    files::note(1, "move", &key.owner.username, t.owner, t.mount, t.group.as_deref(), &from, Some(&to), None, "api");
     let e = t.backend.stat(&to).await?;
     Ok(Json(entry_json(&e, &to.strip_prefix(&t.root).unwrap_or_default())))
 }

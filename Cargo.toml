@@ -1,6 +1,6 @@
 [package]
 name = "osada"
-version = "0.3.16"
+version = "0.3.24"
 edition = "2024"
 rust-version = "1.89"
 authors = ["th3rumbl3m4t0r"]

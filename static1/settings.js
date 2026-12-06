@@ -88,9 +88,50 @@ function phonesWin(devices, again) {
   return { el: win(tx('phones'), body), destroy: () => { clearInterval(poll); window.osadaAppEvent = null; } };
 }
 
+/* ---- settings: the desktop app and WebDAV (Round 40) ----
+   A password each for a program or computer that reaches the files over WebDAV (GNOME Files,
+   Dolphin, Windows, macOS, LibreOffice) and for osada desktop, which makes its own when it is paired.
+   Shown once; removing one ends it at once and nothing else. */
+function davWin(dav, again) {
+  const host = location.host;
+  const addr = { files: 'davs://' + dav.user + '@' + host + dav.dav, web: location.protocol + '//' + host + dav.dav };
+  const rows = dav.passwords.map(p => h('tr', {},
+    h('td', { text: p.name }),
+    h('td', { class: 'dim', text: tx('made {date}', { date: fmtDate(p.created) }) }),
+    h('td', { class: 'dim', text: p.last_used ? tx('used {time}', { time: fmtTime(p.last_used) }) : tx('never used') }),
+    h('td', { class: 'act' }, btn(tx('remove'), tx('what uses it is signed out at once'), async () => {
+      if (!(await confirmBox(tx('remove password'), tx('remove {name}? what uses it is signed out at once.', { name: p.name }), tx('remove'), true))) return;
+      api('DELETE', '/api/account/dav-passwords/' + p.id).then(again, fail);
+    }, 'danger'))));
+  const make = async () => {
+    const name = h('input', { type: 'text', class: 'wide', value: '', placeholder: tx('e.g. Files on my laptop') });
+    const v = await dialog({ title: tx('a password for a program'), body: [h('label', { class: 'lbl', text: tx('what it is for') }), name],
+      buttons: [{ label: tx('cancel'), value: null }, { label: tx('make'), primary: true, value: () => name.value.trim() || 'WebDAV' }] });
+    if (!v) return;
+    const r = await api('POST', '/api/account/dav-passwords', { name: v }).catch(fail);
+    if (!r) return;
+    const pw = h('input', { type: 'text', class: 'wide mono', value: r.password, readonly: true });
+    await dialog({ title: tx('the password for {name}', { name: r.name }), body: [
+      h('p', { text: tx('it is shown only now. give it to the program with your username, {user}.', { user: r.user }) }), pw,
+      h('div', { class: 'row' }, btn(tx('copy'), null, () => copyText(r.password).then(ok => toast(ok ? tx('copied') : tx('copy it by hand'))))),
+      h('p', { class: 'dim', text: tx('address for GNOME Files and Dolphin: {a}', { a: addr.files }) }),
+      h('p', { class: 'dim', text: tx('address for Windows, macOS and other programs: {a}', { a: addr.web }) })],
+      buttons: [{ label: tx('done'), primary: true, value: true }], select: el => el.select && el.select() });
+    again();
+  };
+  const desk = window.OsadaDesktop;
+  return win(tx('desktop app and WebDAV'), [
+    h('p', { class: 'dim', text: tx('your files in a file manager or a program, over WebDAV: {a} (Files, Dolphin) or {b}. sign in with your username and a password made here, never your osada password.', { a: addr.files, b: addr.web }) }),
+    desk ? h('p', { text: tx('this window is osada desktop: it made a password of its own when it was paired, and opens files as its settings say.') }) : null,
+    rows.length ? h('table', { class: 'x11' }, h('tbody', {}, rows)) : h('p', { class: 'dim', text: tx('no passwords yet.') }),
+    h('div', { class: 'row' }, btn(tx('make a password'), null, make, 'primary'),
+      desk && desk.settings ? btn(tx('osada desktop settings'), tx('where files open, on this computer'), () => desk.settings()) : null)]);
+}
+
 /* ---- settings: password, storage, phones, API keys ---- */
 async function settingsPage() {
-  const [mounts, devices, keys] = await Promise.all([api('GET', '/api/mounts'), api('GET', '/api/devices'), api('GET', '/api/keys')]);
+  const [mounts, devices, keys, dav] = await Promise.all([api('GET', '/api/mounts'), api('GET', '/api/devices'), api('GET', '/api/keys'),
+    api('GET', '/api/account/dav-passwords').catch(() => null)]);
   const old = h('input', { type: 'password', autocomplete: 'current-password' });
   const n1 = h('input', { type: 'password', autocomplete: 'new-password' });
   const n2 = h('input', { type: 'password', autocomplete: 'new-password' });
@@ -123,6 +164,7 @@ async function settingsPage() {
         : h('p', { class: 'dim', text: tx('none yet. storage shows up under places in the file list, only for you.') }),
       h('div', { class: 'row' }, btn(tx('add sftp storage'), null, () => mountDialog(null).then(v => { if (v) again(); }), 'primary'))]),
     phones.el,
+    dav ? davWin(dav, again) : null,
     // Round 28: where documents open, for this browser
     S.me.office ? win(tx('editing documents'), [
       h('div', {}, ...[['office', tx('in the office: LibreOffice in the browser, everything it has, macros too (needs a big screen and 2 GB of memory)')],

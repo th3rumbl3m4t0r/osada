@@ -7,7 +7,20 @@ or anywhere, and **edges** with public addresses that answer https and relay to 
 - **Files**: folders per user and per group, versions, sharing with people (by name or UPN,
   `name@your-domain`) and by public links, sync for the phone app, pictures, previews of many
   formats; homes and group folders on a node's disk or in a storage group (data and parity
-  pieces over the nodes, sealed at rest).
+  pieces over the nodes, sealed at rest). A file or folder can also be shared with **everyone**
+  on the instance. **WebDAV** at `/dav/` (with locks) for GNOME Files, LibreOffice and other
+  clients, signed in with app passwords made in the settings.
+- **Classification** of files and folders: *for internal use* (no public links), *restricted*
+  (named people only, here or on other instances), *confidential* (named people of this
+  instance only). A folder's level covers what is in it. Editors raise it; the owner or an
+  admin lowers it. It is checked when a share or link is made and on every use. Every open of a
+  restricted or confidential file can be logged, whatever the log level; the files log has a
+  `class` column.
+- **Search** (`/search`) over every file a person may open (their own, their groups', what is
+  shared with them by name or with everyone): by name, by words in the file (Word, Excel with
+  or without macros, PowerPoint, OpenDocument, RTF, PDF with poppler-utils, plain text; accents
+  ignored, "phrases", -word) or by a regular expression. A full-text index (SQLite FTS5) takes a
+  change in within seconds.
 - **Editors that save by themselves** and take in what others save meanwhile (a three-way
   merge): text, Markdown, CSV, rich text, and **the office**, LibreOffice compiled to
   WebAssembly with its whole interface, for documents, spreadsheets, presentations and drawings
@@ -19,8 +32,15 @@ or anywhere, and **edges** with public addresses that answer https and relay to 
   "edit" is instant. Cells typed in a spreadsheet show in the others' copies within half a second;
   two people changing one cell at once are told, in red. osada's own toolbar goes around it.
 - **A desktop app** for EL9 and EL10 (`osada-desktop`, Electron): your osada in a window of its
-  own, and the same office for files on the computer, saving by itself.
+  own, and the same office for files on the computer, saving by itself. A right click in the
+  files list opens a file in osada's office or in a program on the computer (read only, or to
+  edit). A file open in a program is locked, and osada's pages say who has it.
+- **Calendar**: month, week, day and agenda; calendars shared, coloured and shown beside yours;
+  repeating events, reminders, invitations and answers, everyone's availability and the next
+  time all are free. **Status** (available, busy, away, …) from working hours and the calendar.
 - **Wiki** in several languages, with a built-in guide (`docs/wiki/osada`).
+- **Documentation**: https://wiki.th3rumbl3.com, from installation to the API, built from
+  `docs/site` (`python3 docs/site/build.py`, the Python standard library only).
 - **Sign-in**: accounts, groups, organisational units and roles; TOTP and security keys; an
   OpenID Connect provider for other programs (webmail, mail clients, your own apps); sign-in
   from outside limited per account to networks you name; fail2ban-like bans on every edge.
@@ -95,6 +115,7 @@ for EL9, EL10 and Fedora, .debs and the apt repository, and their page).
 | `packaging/` | `osada-setup`, the RPM specs and the Debian packaging, the repository's build, INSTALL.md |
 | `deploy/selinux/` | an SELinux policy (not packaged yet) |
 | `docs/` | ARCHITECTURE.md (the design), API.md, OIDC.md, FEDERATION.md, the wiki guide |
+| `docs/site/` | the documentation site (Markdown pages, `toc.txt`, `build.py`, the theme) |
 | `tests/` | integration tests: throwaway nodes driven over HTTP and through a headless browser |
 
 ## Licence

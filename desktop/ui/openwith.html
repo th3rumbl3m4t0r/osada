@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<!-- osada desktop (Round 40): how to open a file of osada's here -->
+<html>
+<head>
+<meta charset="utf-8">
+<title>osada: open with</title>
+<link rel="icon" href="osada.svg" type="image/svg+xml">
+<link rel="stylesheet" href="static/x11.css">
+<link rel="stylesheet" href="app.css">
+<script src="static/x11.js"></script>
+</head>
+<body>
+<main>
+  <section class="win">
+    <div class="titlebar"><span class="grip">::</span> open <span id="name"></span></div>
+    <div class="body">
+      <div class="choice" id="c-osada"><label><input type="radio" name="how" value="osada"> in osada</label><div class="dim" id="d-osada"></div></div>
+      <div class="choice" id="c-program"><label><input type="radio" name="how" value="program"> in a program: <select id="app"></select></label><div class="dim" id="d-program">locked on osada while it is open; its saves go up at once</div></div>
+      <div class="choice" id="c-system"><label><input type="radio" name="how" value="system"> as the system does</label><div class="dim" id="d-system"></div></div>
+      <div class="row">
+        <label><input type="radio" name="keep" value=""> only now</label>
+        <label><input type="radio" name="keep" value="file"> always for this file</label>
+        <label><input type="radio" name="keep" value="type" checked> always for <span id="ext"></span> files</label>
+      </div>
+      <div class="dim">Change it later in osada desktop's settings.</div>
+      <div class="row"><span class="spacer" style="flex:1"></span><button id="cancel" type="button">cancel</button><button id="go" class="primary" type="button">open</button></div>
+    </div>
+  </section>
+</main>
+<script src="openwith.js"></script>
+</body>
+</html>

@@ -8,8 +8,13 @@ pub mod apppw;
 pub mod assets;
 pub mod auth;
 pub mod backup;
+pub mod classes;
+pub mod everyone;
+pub mod search;
 pub mod livebackup;
+pub mod locks;
 pub mod crypto;
+pub mod dav;
 pub mod db;
 pub mod edge;
 pub mod edits;
@@ -421,6 +426,9 @@ pub async fn run(mut app: App, extra: Option<Extra>) -> anyhow::Result<()> {
         .merge(renditions::routes())
         .merge(comments::routes())
         .merge(shares::routes())
+        .merge(classes::routes())
+        .merge(everyone::routes())
+        .merge(search::routes())
         .merge(federation::routes())
         .merge(mounts::routes())
         .merge(backup::routes())
@@ -429,6 +437,7 @@ pub async fn run(mut app: App, extra: Option<Extra>) -> anyhow::Result<()> {
         .merge(pictures::routes())
         .merge(sync::routes())
         .merge(api::routes())
+        .merge(dav::routes())
         .merge(oidc::routes())
         .merge(mail::routes())
         .merge(apppw::routes())
@@ -450,6 +459,9 @@ pub async fn run(mut app: App, extra: Option<Extra>) -> anyhow::Result<()> {
         .layer(middleware::from_fn_with_state(app.clone(), crate::spread::layer));
     // editors that went without a word are closed in the files log
     tokio::spawn(edits::sweep());
+    // Round 47: classifications known; the search's index kept (on every node, of what it holds)
+    classes::start(&app);
+    search::start(&app);
     tokio::spawn(renditions::sweep(app.cfg.data.clone()));
     // what only the leader of the files service does (all of it with one files node)
     crate::spread::spawn_leading(&app, "housekeeping", housekeeping);

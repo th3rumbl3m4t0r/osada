@@ -332,7 +332,8 @@ async fn me(State(app): State<Arc<App>>, remote: Option<Extension<Remote>>, head
     // the apps of the header and the portal (D-U12, D-U13): name, title, where, a line on what it is
     let mut apps = vec![
         json!({ "name": "files", "title": "files", "href": "/files/home/", "about": "Your files at home: open, edit and share them; pictures, earlier versions, your own SFTP storage." }),
-        json!({ "name": "shared", "title": "shared", "href": "/shared", "about": "What others share with you." }),
+        json!({ "name": "search", "title": "search", "href": "/search", "about": "Every file you may open, by name or what is in it: yours, shared with you, shared with everyone here." }),
+        json!({ "name": "shared", "title": "shared", "href": "/shared", "about": "What others share with you, and with everyone here." }),
         json!({ "name": "links", "title": "links", "href": "/links", "about": "Public links you made, for people without an account." }),
         json!({ "name": "wiki", "title": "wiki", "href": "/wiki", "about": "The wiki: pages everyone here writes together." }),
     ];

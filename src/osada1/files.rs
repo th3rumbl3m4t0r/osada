@@ -178,6 +178,11 @@ pub async fn resolve(app: &App, user: &User, loc: &str, sub: &str) -> Res<Target
             group: None,
         });
     }
+    // shared with everyone here (Round 47, everyone.rs)
+    if let Some(e) = loc.strip_prefix('e') {
+        let eid = e.parse::<i64>().map_err(|_| AppError::bad("bad location"))?;
+        return crate::osada1::everyone::resolve(app, user, eid, sub).await;
+    }
     if loc.starts_with('s') {
         let sid = id(loc)?;
         if sid < 0 {
@@ -282,9 +287,20 @@ async fn ls(State(app): State<Arc<App>>, user: User, Path(p): Path<HashMap<Strin
     if !me.is_dir {
         let mut e = me.json();
         e["name"] = json!(t.name(&t.path));
-        return Ok(Json(json!({ "file": e, "loc": base["loc"], "path": base["path"], "write": t.write, "root_name": t.root_name })));
+        let class = crate::osada1::classes::level(&store_of(&t), &t.path.to_string());
+        if class > 0 {
+            e["class"] = json!(crate::osada1::classes::name(class));
+        }
+        // open in a program (Round 40, locks.rs): read only here until it is closed there
+        let lock = crate::osada1::locks::blocking(&store_of(&t), &t.path.to_string(), false).into_iter().next();
+        if let Some(l) = &lock {
+            e["lock"] = l.json(user.id);
+        }
+        let write = t.write && lock.is_none();
+        return Ok(Json(json!({ "file": e, "loc": base["loc"], "path": base["path"], "write": write, "root_name": t.root_name })));
     }
     let entries = t.backend.list(&t.path).await?;
+    let (locked, all) = crate::osada1::locks::in_dir(&store_of(&t), &t.path.to_string());
     let (shared, linked) = if t.owner == user.id { marks(&app, &t, &t.path)? } else { Default::default() };
     let list: Vec<Value> = entries
         .iter()
@@ -292,10 +308,20 @@ async fn ls(State(app): State<Arc<App>>, user: User, Path(p): Path<HashMap<Strin
             let mut v = e.json();
             v["shared"] = json!(shared.contains(&e.name));
             v["linked"] = json!(linked.contains(&e.name));
+            if let Some(l) = locked.get(&e.name).or(all.as_ref()) {
+                v["lock"] = l.json(user.id);
+            }
             v
         })
         .collect();
+    // their classification (Round 47); shared with everyone, what is above "internal" is not there
+    let ceiling = if loc.starts_with('e') { crate::osada1::classes::BY_EVERYONE } else { crate::osada1::classes::BY_NAME };
+    let list = crate::osada1::classes::mark_list(&store_of(&t), &t.path.to_string(), list, ceiling);
     let mut out = base;
+    let class = crate::osada1::classes::level(&store_of(&t), &t.path.to_string());
+    if class > 0 {
+        out["class"] = json!(crate::osada1::classes::name(class));
+    }
     out["entries"] = json!(list);
     Ok(Json(out))
 }
@@ -357,7 +383,7 @@ async fn raw_get(
     let (e, r) = t.backend.open(&t.path).await?;
     // an editor reloading what it has open: part of its editing (edits.rs)
     if !crate::osada1::edits::within(&headers, &user, &store_of(&t), &t.path.to_string(), None) {
-        note(3, "read", &user.username, t.owner, t.mount, &t.path, None, Some(e.size), "web");
+        note(3, "read", &user.username, t.owner, t.mount, t.group.as_deref(), &t.path, None, Some(e.size), "web");
     }
     let probe = edge::probe(&app, &headers, &store_id(t.owner, t.mount), &t.path);
     Ok(http_util::serve(e, r, &headers, &t.name(&t.path), q.dl.is_some(), false, probe).await)
@@ -409,6 +435,8 @@ async fn raw_put(
     // version it had, were both taken (each checked If-Match before the other had written), and the
     // later one silently replaced the earlier one
     let _one = one_writer(format!("{}\u{1}{}", store_of(&t), t.path)).await;
+    // somebody has it open in a program (Round 40): osada's pages carry no lock token
+    crate::osada1::locks::web_check(&store_of(&t), &t.path.to_string(), false)?;
     let cur = t.backend.stat(&t.path).await;
     if cur.is_ok() && q.mode.as_deref() == Some("new") {
         return Err(AppError::conflict("already exists"));
@@ -439,10 +467,12 @@ async fn raw_put(
         w.stored();
     }
     app.sizes.touch(&store_id(t.owner, t.mount), &t.path);
+    // the search's index takes it in (an editor's saves have no files line of their own)
+    crate::osada1::search::touch(&store_of(&t), &t.path.to_string());
     // an editor's save: counted in its editing, one line when it closes (edits.rs)
     let store = store_of(&t);
     if !crate::osada1::edits::within(&headers, &user, &store, &t.path.to_string(), Some(e.size)) {
-        note(1, if cur.is_ok() { "write" } else { "create" }, &user.username, t.owner, t.mount, &t.path, None, Some(e.size), "web");
+        note(1, if cur.is_ok() { "write" } else { "create" }, &user.username, t.owner, t.mount, t.group.as_deref(), &t.path, None, Some(e.size), "web");
     }
     // everyone with it open hears at once (Round 31, live.rs)
     let by = headers.get("x-edit-id").and_then(|v| v.to_str().ok());
@@ -465,7 +495,7 @@ async fn mkdir(State(app): State<Arc<App>>, user: User, Json(req): Json<MkdirReq
     }
     t.backend.mkdir(&t.path).await?;
     app.sizes.touch(&store_id(t.owner, t.mount), &t.path);
-    note(1, "mkdir", &user.username, t.owner, t.mount, &t.path, None, None, "web");
+    note(1, "mkdir", &user.username, t.owner, t.mount, t.group.as_deref(), &t.path, None, None, "web");
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -482,8 +512,9 @@ async fn rm(State(app): State<Arc<App>>, user: User, Json(req): Json<RmReq>) -> 
     }
     for p in &req.paths {
         let at = t.at(p)?;
+        crate::osada1::locks::web_check(&store_of(&t), &at.to_string(), true)?;
         remove_item(&app, &t, &at).await?;
-        note(1, "delete", &user.username, t.owner, t.mount, &at, None, None, "web");
+        note(1, "delete", &user.username, t.owner, t.mount, t.group.as_deref(), &at, None, None, "web");
     }
     changed(&app, &t);
     Ok(Json(json!({ "ok": true })))
@@ -502,6 +533,10 @@ pub async fn remove_item(app: &App, t: &Target, path: &RelPath) -> Res<()> {
     }
     let s = path.to_string();
     app.db.with(|c| db::unshare(c, t.owner, t.mount, &s))?;
+    // its classification and share with everyone go with it (Round 47)
+    crate::osada1::classes::removed(app, &store_of(t), &s);
+    crate::osada1::everyone::moved(app, t, &s, None);
+    crate::osada1::search::touch(&store_of(t), &s);
     Ok(())
 }
 
@@ -520,24 +555,44 @@ pub async fn move_item(app: &App, t: &Target, from: &RelPath, to: &RelPath) -> R
     app.sizes.touch(&store, to);
     let (f, n) = (from.to_string(), to.to_string());
     app.db.with(|c| db::repath(c, t.owner, t.mount, &f, &n))?;
+    // and so do its classification and share with everyone (Round 47)
+    crate::osada1::classes::moved(app, &store_of(t), &f, &n);
+    crate::osada1::everyone::moved(app, t, &f, Some(&n));
     Ok(())
 }
 
 /// A line of the `files` log (D-U31): `op` on `path` in `owner`'s storage (or a mount of theirs)
 /// by `user`, through `how`. Level 1: changes; 2: what a public link gives out; 3: reads.
+/// Round 47: `group` for a group's folder; the line says the item's classification (`class`), and
+/// one of a restricted or confidential item is written whatever the log's level (log settings);
+/// a change is taken into the search's index.
 #[allow(clippy::too_many_arguments)]
-pub fn note(level: u8, op: &str, user: &str, owner: i64, mount: Option<i64>, path: &RelPath, to: Option<&RelPath>, bytes: Option<u64>, how: &str) {
-    if !crate::logstore::on("files", level) {
+pub fn note(level: u8, op: &str, user: &str, owner: i64, mount: Option<i64>, group: Option<&str>, path: &RelPath, to: Option<&RelPath>, bytes: Option<u64>, how: &str) {
+    let store = match group {
+        Some(g) => format!("g{g}"),
+        None => store_id(owner, mount),
+    };
+    if matches!(op, "write" | "create" | "delete" | "move" | "copy" | "mkdir") {
+        crate::osada1::search::touch(&store, &path.to_string());
+        if let Some(to) = to {
+            crate::osada1::search::touch(&store, &to.to_string());
+        }
+    }
+    let class = crate::osada1::classes::level(&store, &path.to_string()).max(to.map_or(0, |t| crate::osada1::classes::level(&store, &t.to_string())));
+    if !crate::logstore::on("files", level) && !crate::logstore::classified_always(class) {
         return;
     }
     let p = |x: &RelPath| format!("/{}", x.to_string().trim_start_matches('/'));
     // the session and address of the request it came with (Round 27)
     let r = crate::activity::current();
-    crate::logstore::record(
-        "files",
-        level,
-        json!({ "op": op, "user": user, "path": p(path), "to": to.map(p), "bytes": bytes, "how": how, "owner": owner, "mount": mount, "sid": r.sid, "client": r.client }),
-    );
+    let mut ev = json!({ "op": op, "user": user, "path": p(path), "to": to.map(p), "bytes": bytes, "how": how, "owner": owner, "mount": mount, "sid": r.sid, "client": r.client });
+    if class > 0 {
+        ev["class"] = json!(crate::osada1::classes::name(class));
+    }
+    if let Some(g) = group {
+        ev["group"] = json!(g);
+    }
+    crate::logstore::record_classified("files", level, ev, class);
 }
 
 /// After removes and moves: the pictures page lists homes only.
@@ -566,8 +621,11 @@ async fn mv(State(app): State<Arc<App>>, user: User, Json(req): Json<MvReq>) -> 
     }
     for m in &req.moves {
         let (from, to) = (t.at(&m.from)?, t.at(&m.to)?);
+        crate::osada1::locks::web_check(&store_of(&t), &from.to_string(), true)?;
+        crate::osada1::locks::web_check(&store_of(&t), &to.to_string(), true)?;
         move_item(&app, &t, &from, &to).await?;
-        note(1, "move", &user.username, t.owner, t.mount, &from, Some(&to), None, "web");
+        crate::osada1::locks::forget(&store_of(&t), &from.to_string());
+        note(1, "move", &user.username, t.owner, t.mount, t.group.as_deref(), &from, Some(&to), None, "web");
     }
     changed(&app, &t);
     Ok(Json(json!({ "ok": true })))

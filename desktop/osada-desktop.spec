@@ -10,19 +10,22 @@
 Name:           osada-desktop
 Version:        %{_osada_version}
 Release:        1%{?dist}
-Summary:        osada in a window of its own, and its office for files on this computer
+Summary:        osada on the desktop: its files in osada's office or your programs, locked while open
 License:        AGPL-3.0-only AND MPL-2.0 AND MIT AND BSD-3-Clause
 URL:            https://repo.th3rumbl3.com/
 ExclusiveArch:  x86_64
-Requires:       gtk3 nss alsa-lib mesa-libgbm libxkbcommon at-spi2-atk cups-libs libdrm libXcomposite libXdamage libXrandr xdg-utils
+Requires:       gtk3 nss alsa-lib mesa-libgbm libxkbcommon at-spi2-atk cups-libs libdrm libXcomposite libXdamage libXrandr xdg-utils glib2 shared-mime-info
+Recommends:     gvfs
 AutoReqProv:    no
 
 %description
 osada's desktop app: your osada (files, chat, the admin pages) in a window of its own, signed in
-once; documents, spreadsheets, presentations and drawings open in osada's office, LibreOffice in
-WebAssembly with Basic and VBA, saving by themselves. Files on this computer open in the same
-office ("open with osada office", or osada-desktop FILE): saved by themselves, and what changes
-them on disk meanwhile is taken in.
+once. Its files open on this computer the way you choose, per file type and per file: in osada
+(osada's office, LibreOffice with Basic and VBA, everyone in the file at once, its files kept on
+this computer instead of loaded over the network), in a program you pick, or as the system does.
+A file open in a program is locked on osada while it is open there, and each save goes up at
+once; someone else having it, you open it read only or a copy of it. osada in GNOME Files over
+WebDAV. Files on this computer open in the same office (osada-desktop FILE).
 
 %install
 mkdir -p %{buildroot}/opt/osada-desktop %{buildroot}%{_bindir} %{buildroot}%{_datadir}/applications %{buildroot}%{_datadir}/icons/hicolor/scalable/apps

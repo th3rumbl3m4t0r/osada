@@ -102,6 +102,11 @@ async fn target(app: &App, token: &str, sub: Option<&String>) -> Res<(Link, Arc<
         }
         None => files::owner_backend(app, &l.owner, l.mount).await?,
     };
+    // Round 47: nothing classified through a link, also one made before
+    let class = crate::osada1::classes::level(&l.store(), &path.to_string());
+    if class > crate::osada1::classes::BY_LINK {
+        return Err(AppError::new(StatusCode::FORBIDDEN, "this file is classified: it is not shared by link"));
+    }
     Ok((l, b, path))
 }
 
@@ -131,6 +136,7 @@ async fn ls(State(app): State<Arc<App>>, Path(p): Path<HashMap<String, String>>)
         return Ok(Json(json!({ "path": rel.to_string(), "root_name": name, "owner": l.owner, "file": e })));
     }
     let entries: Vec<Value> = b.list(&path).await?.iter().map(|e| e.json()).collect();
+    let entries = crate::osada1::classes::mark_list(&l.store(), &path.to_string(), entries, crate::osada1::classes::BY_LINK);
     Ok(Json(json!({ "path": rel.to_string(), "root_name": name, "owner": l.owner, "entries": entries })))
 }
 
@@ -156,7 +162,7 @@ async fn raw(
         } else {
             app.db.with(|c| c.execute("UPDATE links SET hits = hits + 1 WHERE id = ?1", [l.id])).ok();
         }
-        files::note(2, "link download", &format!("link {}", l.id), l.owner_id, l.mount, &path, None, Some(e.size), "public link");
+        files::note(2, "link download", &format!("link {}", l.id), l.owner_id, l.mount, l.group.as_deref(), &path, None, Some(e.size), "public link");
     }
     let probe = edge::probe(&app, &headers, &l.store(), &path);
     Ok(http_util::serve(e, r, &headers, path.name().unwrap_or("file"), q.dl.is_some(), true, probe).await)

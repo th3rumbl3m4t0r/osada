@@ -583,6 +583,42 @@ impl web::Hooks for Hooks {
             .unwrap_or_default()
     }
 
+    // a person's own settings (Round 44: status, working hours), in user_prefs by the account's `sub`
+    fn pref(&self, user: &str, name: &str) -> Option<String> {
+        self.0
+            .with(|c| {
+                let mut st = c.prepare("SELECT p.value FROM user_prefs p JOIN users u ON u.id = p.user_id WHERE u.sub = ?1 AND p.name = ?2")?;
+                let mut rows = st.query_map(rusqlite::params![user, name], |r| r.get::<_, String>(0))?;
+                rows.next().transpose()
+            })
+            .ok()
+            .flatten()
+    }
+
+    fn prefs_named(&self, name: &str) -> Vec<(String, String)> {
+        self.0
+            .with(|c| {
+                let mut st = c.prepare("SELECT u.sub, p.value FROM user_prefs p JOIN users u ON u.id = p.user_id WHERE p.name = ?1 AND u.sub IS NOT NULL")?;
+                let rows = st.query_map([name], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                rows.collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap_or_default()
+    }
+
+    fn set_pref(&self, user: &str, name: &str, value: Option<&str>) -> Result<(), String> {
+        let n = self
+            .0
+            .with(|c| match value {
+                Some(v) => c.execute(
+                    "INSERT INTO user_prefs (user_id, name, value) SELECT id, ?2, ?3 FROM users WHERE sub = ?1 ON CONFLICT (user_id, name) DO UPDATE SET value = excluded.value",
+                    rusqlite::params![user, name, v],
+                ),
+                None => c.execute("DELETE FROM user_prefs WHERE name = ?2 AND user_id IN (SELECT id FROM users WHERE sub = ?1)", rusqlite::params![user, name]).map(|_| 1),
+            })
+            .map_err(|e| e.msg)?;
+        if n == 0 { Err("your account is not on osada's home node yet; try again in a minute".into()) } else { Ok(()) }
+    }
+
     fn password_set(&self, user: &str, password: &str) {
         let (db, user, password) = (self.0.clone(), user.to_string(), password.to_string());
         tokio::task::spawn_blocking(move || {

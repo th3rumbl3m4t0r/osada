@@ -73,6 +73,7 @@ function shareDialog(loc, path, name) {
     const fed = r.federated.map(p => h('tr', { class: 'person fed' }, h('td', {}, h('b', { text: p.display || p.upn })), h('td', { class: 'mono', text: p.upn }),
       h('td', { class: 'dim', text: tx('on {instance}, view only', { instance: p.instance || '' }) }),
       h('td', { class: 'act' }, fedTaken.has(p.upn) ? h('span', { class: 'ok', text: tx('shared') })
+        : item && item.class && !item.class.federated ? h('span', { class: 'dim', text: tx('{level}: stays on this instance', { level: tx(CLASS_LABEL[item.class.class]) }) })
         : btn(tx('share'), tx('share with {user}: view only, through their instance', { user: p.upn }), () => api('POST', '/api/shares', { loc, path, user: p.upn, write: false }).then(() => { toast(tx('shared with {user}', { user: p.upn })); load(); search(); }, fail), 'primary'))));
     const parts = [head(tx('1. on this server')),
       local.length ? h('table', { class: 'x11' }, h('tbody', {}, local)) : h('div', { class: 'dim', text: tx('nobody here matches') }),
@@ -81,7 +82,8 @@ function shareDialog(loc, path, name) {
     if (r.email) {
       const e = r.email;
       parts.push(head(tx('3. public e-mail')));
-      if (!e.can_send) parts.push(h('div', { class: 'bad', text: tx('{address}: cannot mail a link to it: {why}', { address: e.address, why: tx(e.why_not || '') }) }));
+      if (item && item.class && !item.class.links) parts.push(h('div', { class: 'dim', text: tx('{level}: no public links', { level: tx(CLASS_LABEL[item.class.class]) }) }));
+      else if (!e.can_send) parts.push(h('div', { class: 'bad', text: tx('{address}: cannot mail a link to it: {why}', { address: e.address, why: tx(e.why_not || '') }) }));
       else {
         const days = h('input', { type: 'number', min: 1, max: 3650, placeholder: tx('never'), class: 'num' });
         const send = btn(tx('send link'), tx('a view-only link, mailed from your mailbox'), async () => {
@@ -139,12 +141,27 @@ function shareDialog(loc, path, name) {
         load();
       } catch (e) { fail(e); }
     }, 'primary');
+    // Round 47: its classification, what it keeps closed; shared with everyone here
+    const c = it.class || { class: '', links: true, everyone: true, federated: true };
+    const ev = it.everyone;
+    const evW = h('input', { type: 'checkbox', checked: !!(ev && ev.write), title: tx('can change, add and delete') });
+    if (ev) evW.addEventListener('change', () => api('POST', '/api/everyone', { loc, path, write: evW.checked }).then(load, fail));
+    const everyone = !c.everyone
+      ? h('div', { class: ev ? 'bad' : 'dim', text: (ev ? tx('shared with everyone, but its classification keeps it from them') + ' ' : '') + tx('{level}: named people only, not everyone', { level: tx(CLASS_LABEL[c.class]) }) },
+        ev ? btn(tx('stop'), tx('stop sharing with everyone'), () => api('DELETE', '/api/everyone/' + ev.id).then(load, fail)) : null)
+      : ev ? h('div', { class: 'row' }, h('span', { class: 'ok', text: tx('shared with everyone here') }), h('span', { class: 'dim', text: fmtDate(ev.created) }), h('label', { class: 'chk' }, evW, ' ' + tx('can edit')),
+          btn(tx('stop'), tx('stop sharing with everyone'), () => api('DELETE', '/api/everyone/' + ev.id).then(load, fail)))
+      : h('div', { class: 'row' }, h('label', { class: 'chk' }, evW, ' ' + tx('can edit')),
+          btn(tx('share with everyone'), tx('everyone with an account on this instance finds it in the search and opens it'), () => api('POST', '/api/everyone', { loc, path, write: evW.checked }).then(() => { toast(tx('shared with everyone here')); load(); }, fail), 'primary'));
     const parts = [
+      c.class ? h('div', { class: 'cls-note' }, classTag(c.class), ' ', h('span', { class: 'dim', text: tx(CLASS_RULE[c.class]) + (c.from ? ' · ' + tx('by its folder {folder}', { folder: c.from }) : '') })) : null,
       h('div', { class: 'lbl gap', text: tx('shared with') }),
       urows.length || frows.length || sent.length ? h('table', { class: 'x11 share-with' }, h('tbody', {}, urows, frows, sent)) : h('div', { class: 'dim', text: tx('not shared with anyone') }),
       h('div', { class: 'lbl gap', text: tx('links: anyone with the link can open it, no login') }),
       lrows.length ? h('table', { class: 'x11' }, h('tbody', {}, lrows)) : h('div', { class: 'dim', text: tx('no links') }),
-      h('div', { class: 'row' }, h('span', { class: 'dim', text: tx('expires after') }), days, h('span', { class: 'dim', text: tx('days') }), mk)];
+      c.links ? h('div', { class: 'row' }, h('span', { class: 'dim', text: tx('expires after') }), days, h('span', { class: 'dim', text: tx('days') }), mk)
+        : h('div', { class: lrows.length ? 'bad' : 'dim', text: tx('{level}: no public links', { level: tx(CLASS_LABEL[c.class]) }) + (lrows.length ? ' · ' + tx('the links above do not work') : '') }),
+      h('div', { class: 'lbl gap', text: tx('everyone on this instance (never other instances)') }), everyone];
     if (it.dir) {
       const krows = keyRows(allKeys.filter(k => k.loc === loc && k.path === it.path), load, false);
       const kname = h('input', { type: 'text', placeholder: tx('what uses it, e.g. backup script'), maxlength: 60 });

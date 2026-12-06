@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<!-- osada desktop (Round 40): its settings -->
+<html>
+<head>
+<meta charset="utf-8">
+<title>osada desktop: settings</title>
+<link rel="icon" href="osada.svg" type="image/svg+xml">
+<link rel="stylesheet" href="static/x11.css">
+<link rel="stylesheet" href="app.css">
+<script src="static/x11.js"></script>
+</head>
+<body>
+<header id="topbar"><div class="bar"><span class="brand">osada <small>// desktop settings</small></span><span class="spacer"></span><span data-x11-controls></span></div></header>
+<main>
+  <section class="win">
+    <div class="titlebar"><span class="grip">::</span> your osada</div>
+    <div class="body">
+      <form class="row" id="srv"><input id="url" type="text" spellcheck="false" placeholder="https://osada.example.org"><button type="submit">change</button></form>
+      <div id="who" class="dim"></div>
+      <div class="row"><button id="unpair" type="button">pair this computer again</button></div>
+    </div>
+  </section>
+  <section class="win">
+    <div class="titlebar"><span class="grip">::</span> where osada's files open, by type</div>
+    <div class="body">
+      <div class="dim"><b>in osada</b>: osada's office or page in a window here, everyone in the file at once. <b>in a program</b> or <b>as the system does</b>: locked on osada while it is open, every save going up at once; if someone else has it, you choose to open it read only or a copy. <b>ask each time</b>: which way, each time you open one. <b>default</b> (nothing set): documents, spreadsheets and presentations in osada's office, anything else on osada's page.</div>
+      <table class="list"><tbody id="types"></tbody></table>
+      <form class="row" id="addtype"><input id="newext" type="text" placeholder="another type, e.g. key" spellcheck="false" style="max-width:220px"><button type="submit">add</button></form>
+    </div>
+  </section>
+  <section class="win">
+    <div class="titlebar"><span class="grip">::</span> single files</div>
+    <div class="body"><table class="list"><tbody id="files"></tbody></table></div>
+  </section>
+  <section class="win">
+    <div class="titlebar"><span class="grip">::</span> this computer</div>
+    <div class="body">
+      <label class="chk"><input type="checkbox" id="filesOn"> osada in GNOME Files (WebDAV: <span id="furi"></span>)</label>
+      <div class="dim">Files opened from there are not locked on osada; to have that, open them from osada desktop.</div>
+      <label class="chk"><input type="checkbox" id="auto"> start with the session (osada in Files, and saves that are not up yet)</label>
+      <div id="msg" class="dim"></div>
+      <div id="ver" class="dim"></div>
+    </div>
+  </section>
+</main>
+<script src="settings.js"></script>
+</body>
+</html>

@@ -172,6 +172,7 @@ enabled=1
 gpgcheck=1
 repo_gpgcheck=1
 gpgkey=$SITE_URL/RPM-GPG-KEY-osada
+metadata_expire=1h
 EOR
 cat > "$SITE/osada-fedora.repo" <<EOR
 [osada]
@@ -181,6 +182,7 @@ enabled=1
 gpgcheck=1
 repo_gpgcheck=1
 gpgkey=$SITE_URL/RPM-GPG-KEY-osada
+metadata_expire=1h
 EOR
 cat > "$SITE/osada.sources" <<EOR
 Types: deb

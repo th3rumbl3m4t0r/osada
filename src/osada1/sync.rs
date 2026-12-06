@@ -179,6 +179,8 @@ async fn upload(
         }
         (Err(e), _) => return Err(e.into()),
     }
+    // a file somebody has open in a program (Round 40, locks.rs)
+    crate::osada1::locks::web_check(&files::store_id(dev.user.id, None), &path.to_string(), false)?;
     let replaces = b.stat(&path).await.map_or(0, |e| e.size);
     let w = quota::start(&app, dev.user.id, None, replaces, quota::length(&headers)).await?;
     files::mkdirs(b.as_ref(), &RelPath::root(), &parent).await?;
@@ -195,7 +197,7 @@ async fn upload(
         e = b.stat(&path).await?;
     }
     app.sizes.touch(&files::store_id(dev.user.id, None), &path);
-    files::note(1, "write", &dev.user.username, dev.user.id, None, &path, None, Some(e.size), "phone sync");
+    files::note(1, "write", &dev.user.username, dev.user.id, None, None, &path, None, Some(e.size), "phone sync");
     let etag = e.etag();
     app.db.with(|c| {
         c.execute(

@@ -139,6 +139,27 @@ pub struct Settings {
     /// The backups (Round 14: live; Round 17: nightly too); changed on their own (admin → files).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backups: Vec<LiveBackup>,
+    /// Round 47: every open of a restricted / confidential file logged, whatever the files log's level.
+    #[serde(default)]
+    pub classified: ClassifiedLog,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassifiedLog {
+    #[serde(default = "yes")]
+    pub restricted: bool,
+    #[serde(default = "yes")]
+    pub confidential: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for ClassifiedLog {
+    fn default() -> Self {
+        ClassifiedLog { restricted: true, confidential: true }
+    }
 }
 
 /// A backup (admin → files → backups), of one of two kinds:
@@ -368,7 +389,7 @@ impl Default for Settings {
                 (k, LogSetting { verbosity: s.verbosity, retention_days: (s.retention.as_secs() / DAY) as u32 })
             })
             .collect();
-        Settings { logs, session_days: 30, ship: Ship::default(), storages: BTreeMap::new(), rules: Vec::new(), rules_seeded: false, never_ban: Vec::new(), mail: MailSettings::default(), upn_domain: String::new(), backups: Vec::new() }
+        Settings { logs, session_days: 30, ship: Ship::default(), storages: BTreeMap::new(), rules: Vec::new(), rules_seeded: false, never_ban: Vec::new(), mail: MailSettings::default(), upn_domain: String::new(), backups: Vec::new(), classified: ClassifiedLog::default() }
     }
 }
 

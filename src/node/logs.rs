@@ -320,6 +320,7 @@ impl Node {
                 let settings = node.cluster_state().settings;
                 logstore::set_levels(level(settings.switches(LogKind::Http).verbosity), level(settings.switches(LogKind::Access).verbosity));
                 logstore::set_mail_level(settings.mail.log.level.as_u8());
+                logstore::set_classified(settings.classified.restricted, settings.classified.confidential);
                 // Stalwart's logs: its webhook as the settings say, when this node runs a mail instance
                 node.mail_events_round(&data, settings.mail.log.level).await;
                 if let Err(e) = logstore::outbox(&dir) {

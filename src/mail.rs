@@ -344,17 +344,40 @@ pub async fn jmap_as(token: &str, calls: &Value) -> Result<Value, String> {
     let acct = |cap: &str| s["primaryAccounts"][cap].as_str().map(str::to_string);
     let path = s["apiUrl"].as_str().and_then(|u| u.split("://").nth(1)).and_then(|r| r.split_once('/')).map_or("jmap/", |(_, p)| p).to_string();
     let mut mc = Vec::new();
+    // `x:session` (Round 44) is answered here: the accounts the person may use (theirs and those
+    // shared with them), each with what it has
+    let mut session = None;
     for c in calls.as_array().cloned().unwrap_or_default() {
         let (m, mut a, id) = (c[0].as_str().unwrap_or("").to_string(), c[1].clone(), c[2].clone());
-        let cap = if m.starts_with("Calendar") { "urn:ietf:params:jmap:calendars" } else if m.starts_with("ContactCard") || m.starts_with("AddressBook") { "urn:ietf:params:jmap:contacts" } else { "urn:ietf:params:jmap:mail" };
+        if m == "x:session" {
+            let accounts: serde_json::Map<String, Value> = s["accounts"].as_object().into_iter().flatten()
+                .map(|(k, v)| (k.clone(), json!({ "name": v["name"], "isPersonal": v["isPersonal"], "isReadOnly": v["isReadOnly"],
+                    "calendars": v["accountCapabilities"].get("urn:ietf:params:jmap:calendars").is_some() })))
+                .collect();
+            session = Some(json!(["x:session", { "accounts": accounts, "primary": acct("urn:ietf:params:jmap:calendars") }, id]));
+            continue;
+        }
+        let cap = if m.starts_with("Calendar") || m.starts_with("Principal") { "urn:ietf:params:jmap:calendars" } else if m.starts_with("ContactCard") || m.starts_with("AddressBook") { "urn:ietf:params:jmap:contacts" } else { "urn:ietf:params:jmap:mail" };
         if a.get("accountId").is_none() {
             a["accountId"] = json!(acct(cap).ok_or_else(|| e(format!("no account for {cap}")))?);
         }
         mc.push(json!([m, a, id]));
     }
-    let body = json!({ "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:calendars", "urn:ietf:params:jmap:contacts"], "methodCalls": mc });
-    let v = get(http.post(format!("{base}/{path}")).header("content-type", "application/json").body(body.to_string())).await?;
-    Ok(v["methodResponses"].clone())
+    // what the server has of these (principals: people and their availability, Round 44)
+    let using: Vec<&str> = ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:calendars", "urn:ietf:params:jmap:contacts", "urn:ietf:params:jmap:principals", "urn:ietf:params:jmap:principals:availability"]
+        .into_iter()
+        .filter(|c| *c == "urn:ietf:params:jmap:core" || !c.contains("principals") || s["capabilities"].get(*c).is_some())
+        .collect();
+    let mut out = Vec::new();
+    if !mc.is_empty() {
+        let body = json!({ "using": using, "methodCalls": mc });
+        let v = get(http.post(format!("{base}/{path}")).header("content-type", "application/json").body(body.to_string())).await?;
+        out = v["methodResponses"].as_array().cloned().unwrap_or_default();
+    }
+    if let Some(x) = session {
+        out.insert(0, x);
+    }
+    Ok(Value::Array(out))
 }
 
 /// An account's permissions: its own (`Inherit`), or no signing in (off; mail still comes in).

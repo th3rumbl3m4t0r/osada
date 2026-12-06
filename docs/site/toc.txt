@@ -1,0 +1,69 @@
+# The order of the wiki's pages (build.py): [caption] starts a part of the menu,
+# a page's path follows, two spaces deeper under its parent.
+index
+
+[Getting started]
+introduction
+installation/index
+  installation/requirements
+  installation/packages
+  installation/one-machine
+  installation/more-machines
+  installation/first-steps
+  installation/mail
+  installation/upgrading
+  installation/removing
+desktop/index
+phone
+
+[Using osada]
+using/signing-in
+using/start-page
+using/files
+  using/viewing
+  using/editing
+  using/office
+  using/pictures-versions
+  using/external-storage
+using/sharing
+  using/everyone
+  using/links
+  using/classification
+using/search
+using/wiki
+using/chat
+using/calendar
+using/contacts
+using/mail
+using/offline
+using/webdav
+using/other-programs
+
+[Administration]
+admin/index
+admin/nodes
+admin/certificates-dns
+admin/idp
+admin/files
+admin/backups
+admin/mail
+admin/web
+admin/federation
+admin/sign-in-for-apps
+admin/proxies
+admin/logs
+admin/query
+admin/modules
+admin/command-line
+admin/troubleshooting
+
+[Developer resources]
+dev/api
+dev/oidc
+dev/federation
+dev/architecture
+dev/building
+
+[Project]
+project/releases
+project/license

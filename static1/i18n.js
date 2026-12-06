@@ -27,6 +27,8 @@ const TEXT_RES = [
   [/^wrong username or password, or this account cannot be used from (.+)$/, 'wrong username or password, or this account cannot be used from {ip}', ['ip']],
   [/^(.+) cannot be used from (.+)$/, '{name} cannot be used from {ip}', ['name', 'ip']],
   [/^changed by (.+) since it was opened$/, 'changed by {name} since it was opened', ['name']],
+  // Round 40: a file open in a program (WebDAV's lock)
+  [/^locked: (.+) has it open in (.+)$/, '{name} has it open in {app}', ['name', 'app']],
 ];
 
 /* this browser's last pick, else the first of its languages osada has, else English */

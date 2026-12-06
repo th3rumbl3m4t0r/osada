@@ -144,6 +144,11 @@ fn line(op: &str, e: &Edit, why: Option<&str>) {
         "op": op, "user": e.user, "path": p, "how": if e.view { "viewer" } else { "editor" }, "owner": e.owner, "mount": e.mount,
         "sid": e.sid, "client": e.client,
     });
+    // Round 47: the item's classification; a classified one's opening written whatever the level
+    let class = crate::osada1::classes::level(&e.store, &e.path);
+    if class > 0 {
+        ev["class"] = json!(crate::osada1::classes::name(class));
+    }
     if op == "close" {
         ev["saves"] = json!(e.saves);
         ev["bytes"] = json!(e.bytes);
@@ -152,7 +157,7 @@ fn line(op: &str, e: &Edit, why: Option<&str>) {
             ev["why"] = json!(w);
         }
     }
-    crate::logstore::record("files", 1, ev);
+    crate::logstore::record_classified("files", 1, ev, class);
 }
 
 #[derive(Deserialize)]
@@ -194,7 +199,10 @@ async fn open(State(app): State<Arc<App>>, user: User, Json(req): Json<OpenReq>)
     m.insert(id.clone(), e);
     tell_who(&m, &store, &path);
     let who = who_of(&m, &id);
-    Ok(Json(json!({ "id": id, "who": who })))
+    drop(m);
+    // open in a program (Round 40): the editor stays read only while it is
+    let lock = crate::osada1::locks::blocking(&store, &path, false).first().map(|l| l.json(user.id));
+    Ok(Json(json!({ "id": id, "who": who, "lock": lock })))
 }
 
 /// Who has the file of edit `id` open (Round 29), the editor itself too: each person once, with
@@ -271,6 +279,44 @@ pub fn commented(store: &str, path: &str, what: &Value) {
 pub fn editing(id: &str, user_id: i64, store: &str, path: &str) -> bool {
     let m = EDITS.lock().unwrap_or_else(|e| e.into_inner());
     m.get(id).is_some_and(|e| e.user_id == user_id && !e.view && e.of(store, path))
+}
+
+/// Who has the file open in osada's pages now (Round 40: a lock is not given while somebody else
+/// edits it here, and the desktop app shows who has it before it opens it in a program): each
+/// person once, with since when (seconds) and whether only looking (all of their tabs only look).
+pub fn open_now(store: &str, path: &str) -> Vec<(i64, String, i64, bool)> {
+    let m = EDITS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = now_ms();
+    let mut by: Vec<(i64, String, i64, bool)> = Vec::new();
+    for e in m.values().filter(|e| e.of(store, path) && now.saturating_sub(e.last) <= IDLE_MS && e.orphan.is_none()) {
+        let since = (e.started / 1000) as i64;
+        let view = e.view || !e.write;
+        match by.iter_mut().find(|x| x.0 == e.user_id) {
+            Some(x) => {
+                x.2 = x.2.min(since);
+                x.3 &= view;
+            }
+            None => by.push((e.user_id, e.user.clone(), since, view)),
+        }
+    }
+    by.sort_by_key(|x| x.2);
+    by
+}
+
+/// The same as [`locks::Editor`]s: the ones editing, not only looking.
+pub fn editors(store: &str, path: &str) -> Vec<crate::osada1::locks::Editor> {
+    open_now(store, path).into_iter().filter(|x| !x.3).map(|(user_id, user, since, _)| crate::osada1::locks::Editor { user_id, user, since }).collect()
+}
+
+/// A lock was taken or ended on the file (Round 40): everyone with it open hears (`lock`; null when
+/// it ended), and their editor turns read only or back.
+pub fn lock_changed(store: &str, path: &str, lock: Option<&crate::osada1::locks::Lock>) {
+    let m = EDITS.lock().unwrap_or_else(|e| e.into_inner());
+    for (k, e) in m.iter().filter(|(_, e)| e.of(store, path)) {
+        if let Some(c) = &e.conn {
+            crate::osada1::live::send(c, e.user_id, "lock", &json!({ "edit": k, "lock": lock.map(|l| l.json(e.user_id)) }));
+        }
+    }
 }
 
 #[derive(Deserialize)]

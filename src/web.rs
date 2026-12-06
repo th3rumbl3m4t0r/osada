@@ -47,12 +47,13 @@ use crate::{
     rbac::Subject,
 };
 
-const FILES: [(&str, &str, &str); 6] = [
+const FILES: [(&str, &str, &str); 7] = [
     ("x11.css", "text/css; charset=utf-8", include_str!("../static/x11.css")),
     ("x11.js", "text/javascript; charset=utf-8", include_str!("../static/x11.js")),
     ("app.css", "text/css; charset=utf-8", include_str!("../static/app.css")),
     ("app.js", "text/javascript; charset=utf-8", include_str!("../static/app.js")),
     ("grid.js", "text/javascript; charset=utf-8", include_str!("../static/grid.js")),
+    ("calendar.js", "text/javascript; charset=utf-8", include_str!("../static/calendar.js")),
     // the node map (D-U34): Cytoscape.js 3.34.4, MIT (static/vendor/cytoscape-LICENSE), loaded when the map is shown
     ("cytoscape.js", "text/javascript; charset=utf-8", include_str!("../static/vendor/cytoscape-3.34.4.min.js")),
 ];
@@ -80,6 +81,18 @@ pub trait Hooks: Send + Sync {
     /// itself (Round 15).
     fn issuer(&self) -> Option<String> {
         None
+    }
+    /// A person's own setting (by user id), as JSON text (Round 44: status, working hours).
+    fn pref(&self, _user: &str, _name: &str) -> Option<String> {
+        None
+    }
+    /// Everyone's setting of this name: (user id, JSON text).
+    fn prefs_named(&self, _name: &str) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// Set (or with None take away) a person's own setting.
+    fn set_pref(&self, _user: &str, _name: &str, _value: Option<&str>) -> Result<(), String> {
+        Err("settings are kept by osada's home node".into())
     }
 }
 
@@ -239,7 +252,7 @@ fn routes(app: Arc<App>) -> Router<Arc<App>> {
     } else {
         Router::new()
     };
-    r
+    r.merge(cal::routes())
         .route("/", get(page))
         .route("/signin", get(page))
         .route("/account", get(page))
@@ -253,8 +266,6 @@ fn routes(app: Arc<App>) -> Router<Arc<App>> {
         .route("/web/{site}/", any(web_site))
         .route("/web/{site}/{*rest}", any(web_site))
         .route("/api/pim/contacts", get(pim_contacts))
-        .route("/api/pim/calendar", get(pim_calendar))
-        .route("/api/pim/calendar/event", post(pim_event))
         .route("/admin", get(page))
         .route("/admin/{*rest}", get(page))
         .route("/static2/{hash}/{name}", get(asset))
@@ -438,6 +449,10 @@ macro_rules! try_resp {
         }
     };
 }
+
+// the calendar, status and working hours (Round 44); after try_resp! so it can use it
+#[path = "web_cal.rs"]
+mod cal;
 
 /// What a refusal is: the node says "you have no … right" or "you cannot
 /// …" when the actor's roles do not allow it (403); anything else is a
@@ -1704,72 +1719,3 @@ struct Range {
     to: String,
 }
 
-/// The person's calendars and their events between `from` and `to` (UTC, RFC 3339), repeats
-/// expanded.
-async fn pim_calendar(State(app): State<Arc<App>>, headers: HeaderMap, axum::extract::Query(q): axum::extract::Query<Range>) -> Response {
-    let (_, _, u) = try_resp!(signed_in(&app, &headers));
-    crate::activity::record(3, "mail", "calendar_read", &u.name, "calendar", Value::Null, None);
-    if u.mailbox.is_none() {
-        return fail(StatusCode::NOT_FOUND, "you have no mailbox, so no calendar");
-    }
-    let iss = try_resp!(pim_issuer(&app));
-    let calls = json!([
-        ["Calendar/get", {}, "cals"],
-        ["CalendarEvent/query", { "filter": { "after": q.from, "before": q.to }, "expandRecurrences": true, "sort": [{ "property": "start", "isAscending": true }], "limit": 2000 }, "q"],
-        ["CalendarEvent/get", { "#ids": { "resultOf": "q", "name": "CalendarEvent/query", "path": "/ids" },
-            "properties": ["title", "start", "duration", "timeZone", "showWithoutTime", "calendarIds", "locations", "description", "recurrenceId", "baseEventId"] }, "ev"],
-    ]);
-    match app.node.mail_as(&u, &iss, calls).await {
-        Ok(v) => {
-            let r = responses(&v);
-            ok(json!({ "calendars": r.get("cals").map(|c| c["list"].clone()), "events": r.get("ev").map(|e| e["list"].clone()), "errors": v.as_array().map(|l| l.iter().filter(|x| x[0] == "error").cloned().collect::<Vec<_>>()) }))
-        }
-        Err(e) => fail(StatusCode::BAD_GATEWAY, e),
-    }
-}
-
-#[derive(Deserialize)]
-struct NewEvent {
-    calendar: String,
-    title: String,
-    /// local date-time, `2026-11-18T10:00:00`
-    start: String,
-    /// ISO 8601, `PT1H`, `P1D`
-    duration: String,
-    #[serde(default)]
-    time_zone: Option<String>,
-    #[serde(default)]
-    all_day: bool,
-    #[serde(default)]
-    location: String,
-    #[serde(default)]
-    description: String,
-}
-
-async fn pim_event(State(app): State<Arc<App>>, headers: HeaderMap, Json(b): Json<NewEvent>) -> Response {
-    try_resp!(csrf(&headers));
-    let (_, _, u) = try_resp!(signed_in(&app, &headers));
-    crate::activity::record(1, "mail", "calendar_event_made", &u.name, b.title.trim(), Value::Null, None);
-    let iss = try_resp!(pim_issuer(&app));
-    let mut ev = json!({ "calendarIds": { b.calendar.clone(): true }, "title": b.title.trim(), "start": b.start, "duration": b.duration, "showWithoutTime": b.all_day });
-    if let Some(tz) = b.time_zone.filter(|t| !t.is_empty() && !b.all_day) {
-        ev["timeZone"] = json!(tz);
-    }
-    if !b.location.trim().is_empty() {
-        ev["locations"] = json!({ "l1": { "name": b.location.trim() } });
-    }
-    if !b.description.trim().is_empty() {
-        ev["description"] = json!(b.description.trim());
-    }
-    match app.node.mail_as(&u, &iss, json!([["CalendarEvent/set", { "create": { "n": ev } }, "s"]])).await {
-        Ok(v) => {
-            let r = responses(&v);
-            match r.get("s") {
-                Some(s) if s["created"]["n"].is_object() => ok(json!({ "id": s["created"]["n"]["id"] })),
-                Some(s) => fail(StatusCode::BAD_REQUEST, format!("the mail server: {}", s["notCreated"]["n"])),
-                None => fail(StatusCode::BAD_GATEWAY, format!("the mail server: {v}")),
-            }
-        }
-        Err(e) => fail(StatusCode::BAD_GATEWAY, e),
-    }
-}

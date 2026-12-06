@@ -62,6 +62,8 @@ const DATASETS: &[(&str, &[(&str, ColType)])] = &[
         "files",
         &[
             ("op", ColType::Text),
+            // Round 47: the item's classification (internal, restricted, confidential; empty: none)
+            ("class", ColType::Text),
             ("user", ColType::Text),
             ("path", ColType::Text),
             ("to", ColType::Text),
@@ -183,6 +185,7 @@ const INDEXES: &[(&str, &str)] = &[
     ("admin", "sid"),
     ("files", "user"),
     ("files", "sid"),
+    ("files", "class"),
     ("actions", "sid"),
     ("actions", "ref"),
     ("actions", "user"),
@@ -734,6 +737,31 @@ static OUTBOX: OnceLock<std::sync::Arc<Outbox>> = OnceLock::new();
 pub fn set_levels(http: u8, files: u8) {
     HTTP_LEVEL.store(http, Ordering::Relaxed);
     FILES_LEVEL.store(files, Ordering::Relaxed);
+}
+
+/// Round 47: lines of restricted (bit 2) and confidential (bit 3) items written whatever the files
+/// log's level (log settings: "every open of …"); both until the settings say otherwise.
+static CLASSIFIED: AtomicU8 = AtomicU8::new(0b1100);
+
+pub fn set_classified(restricted: bool, confidential: bool) {
+    CLASSIFIED.store(((restricted as u8) << 2) | ((confidential as u8) << 3), Ordering::Relaxed);
+}
+
+/// Whether a line about an item of classification `class` (classes.rs) is written at any level.
+pub fn classified_always(class: u8) -> bool {
+    (2..=3).contains(&class) && CLASSIFIED.load(Ordering::Relaxed) & (1 << class) != 0 && SINK.get().is_some()
+}
+
+/// A line of `log` at `level`, or of a classified item that is written whatever the level.
+pub fn record_classified(log: &str, level: u8, event: Value, class: u8) {
+    if !on(log, level) && !classified_always(class) {
+        return;
+    }
+    if let Some(s) = SINK.get() {
+        if s.try_send((log.to_string(), now_ms(), event)).is_err() {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 pub fn set_mail_level(level: u8) {

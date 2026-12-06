@@ -1,5 +1,5 @@
 #!/bin/bash
-# osada desktop (Round 28): Electron with the app (desktop/), the office page (web/zetaoffice/) and
+# osada desktop (Round 28; Round 40: lib/, the app's windows): Electron with the app (desktop/), the office page (web/zetaoffice/) and
 # LibreOffice's files (ENGINE: a folder with soffice.js, .wasm, .data, .data.js.metadata), then an
 # RPM for Rocky 9 and one for Rocky 10 (rpmbuild in their containers, podman).
 #
@@ -24,11 +24,13 @@ mv "$D/electron" "$D/osada-desktop"
 rm -f "$D/resources/default_app.asar"
 A=$D/resources/app
 mkdir -p "$A/ui/static" "$A/office/static"
-cp "$HERE"/desktop/{main.js,preload-office.js,preload-start.js,package.json} "$A/"
-cp "$HERE"/desktop/ui/{start.html,start.js} "$A/ui/"
+cp "$HERE"/desktop/{main.js,preload-office.js,preload-start.js,preload-server.js,preload-app.js,package.json} "$A/"
+mkdir -p "$A/lib"
+cp "$HERE"/desktop/lib/*.js "$A/lib/"
+cp "$HERE"/desktop/ui/{start.html,start.js,files.html,files.js,settings.html,settings.js,openwith.html,openwith.js,app.css} "$A/ui/"
 cp "$HERE"/static1/favicon.svg "$A/ui/osada.svg"
 for d in ui office; do cp "$HERE"/static/{x11.css,x11.js} "$HERE"/static1/favicon.svg "$A/$d/static/"; done
-cp "$HERE"/web/zetaoffice/{index.html,office.js,office_thread.js,office_merge.js,zeta.js,zetajs-LICENSE} "$A/office/"
+cp "$HERE"/web/zetaoffice/{index.html,office.js,office_thread.js,office_merge.js,office_comments.js,office_look.js,zeta.js,zetajs-LICENSE} "$A/office/"
 cp "$ENGINE"/soffice.js "$ENGINE"/soffice.wasm "$ENGINE"/soffice.data "$ENGINE"/soffice.data.js.metadata "$A/office/"
 [ -f "$ENGINE/soffice.worker.js" ] && cp "$ENGINE/soffice.worker.js" "$A/office/" || true
 cp "$HERE"/LICENSE "$D/LICENSE.osada"

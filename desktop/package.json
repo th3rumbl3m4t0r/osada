@@ -1,8 +1,8 @@
 {
   "name": "osada-desktop",
   "productName": "osada",
-  "version": "0.1.0",
-  "description": "osada in a window of its own, and its office for files on this computer",
+  "version": "0.2.4",
+  "description": "osada on the desktop: its files in osada's office or your programs, locked while open",
   "main": "main.js",
   "license": "AGPL-3.0-only",
   "author": "osada"

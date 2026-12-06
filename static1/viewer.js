@@ -73,6 +73,8 @@ function officeView(host, src, keep) {
    session), not turned off in the settings. */
 function behindOk() {
   if (!S.me || !S.me.office || offline()) return false;
+  // Round 41: osada desktop opens the office in a window of its own (its LibreOffice from the app)
+  if (window.OsadaDesktop) return false;
   try { if (localStorage.getItem('osada.behind') === 'off' || sessionStorage.getItem('osada.frame') === 'no') return false; } catch (e) { return false; }
   if ((matchMedia('(pointer: coarse)').matches && !matchMedia('(any-pointer: fine)').matches) || matchMedia('(max-width: 760px)').matches) return false;
   return navigator.deviceMemory === undefined || navigator.deviceMemory >= 4;

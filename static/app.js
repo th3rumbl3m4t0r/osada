@@ -4,6 +4,7 @@
 // sorting, columns); everything picked from what users make is a picker.
 
 import { el as h, grid, modal, picker } from './grid.js';
+import { calendarPage as calendar2 } from './calendar.js';
 
 const $app = document.getElementById('app');
 const $nav = document.getElementById('nav');
@@ -869,81 +870,9 @@ function contactsPage() {
   search.focus();
 }
 
-let calMonth = null;
+// the calendar (Round 44): static/calendar.js
 function calendarPage() {
-  const now = new Date();
-  if (!calMonth) calMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-  const head = h('div', { class: 'row' });
-  const grid = h('div', { class: 'cal-grid', id: 'cal-grid' });
-  const day = h('div', { id: 'cal-day' });
-  const pane = h('section', { class: 'win' }, h('div', { class: 'titlebar' }, 'calendar'), h('div', { class: 'body' }, head, grid));
-  const side = h('section', { class: 'win' }, h('div', { class: 'titlebar' }, 'the day'), h('div', { class: 'body' }, day));
-  $app.append(h('div', { class: 'calendar' }, pane, side));
-  let data = { calendars: [], events: [] }, picked = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const ymd = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-  const startOf = () => { const s = new Date(calMonth); const wd = (s.getDay() + 6) % 7; s.setDate(s.getDate() - wd); return s; };
-  const color = id => { const c = (data.calendars || []).find(x => x.id === id); return (c && c.color) || 'var(--accent)'; };
-  const eventsOn = d => (data.events || []).filter(e => (e.start || '').slice(0, 10) === ymd(d));
-  const timeOf = e => e.showWithoutTime ? 'all day' : (e.start || '').slice(11, 16);
-  const drawDay = () => {
-    const list = eventsOn(picked);
-    day.replaceChildren(h('p', {}, h('b', {}, picked.toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }))),
-      ...(list.length ? list.map(e => h('div', { class: 'cal-event' }, h('span', { class: 'bar', style: `background:${color(Object.keys(e.calendarIds || {})[0])}` }),
-        h('span', { class: 't' }, timeOf(e)), ' ', h('b', {}, e.title || '(no title)'),
-        e.locations ? h('span', { class: 'dim' }, ' · ' + Object.values(e.locations).map(l => l.name).filter(Boolean).join(', ')) : null,
-        e.description ? h('div', { class: 'dim' }, e.description) : null)) : [h('p', { class: 'dim' }, 'nothing')]),
-      h('div', { class: 'row' }, h('button', { type: 'button', id: 'cal-new', onclick: () => newEvent(picked) }, 'new event')));
-  };
-  const drawGrid = () => {
-    head.replaceChildren(h('button', { type: 'button', onclick: () => { calMonth = new Date(calMonth.getFullYear(), calMonth.getMonth() - 1, 1); load(); } }, '<'),
-      h('button', { type: 'button', onclick: () => { calMonth = new Date(now.getFullYear(), now.getMonth(), 1); picked = new Date(now.getFullYear(), now.getMonth(), now.getDate()); load(); } }, 'today'),
-      h('button', { type: 'button', onclick: () => { calMonth = new Date(calMonth.getFullYear(), calMonth.getMonth() + 1, 1); load(); } }, '>'),
-      h('b', { id: 'cal-title' }, calMonth.toLocaleDateString([], { month: 'long', year: 'numeric' })),
-      h('span', { class: 'dim' }, (data.calendars || []).map(c => c.name).join(', ')));
-    const s = startOf(), cells = [];
-    for (const n of ['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su']) cells.push(h('div', { class: 'cal-wd' }, n));
-    for (let i = 0; i < 42; i++) {
-      const d = new Date(s); d.setDate(s.getDate() + i);
-      const evs = eventsOn(d);
-      cells.push(h('div', { class: 'cal-cell' + (d.getMonth() !== calMonth.getMonth() ? ' out' : '') + (ymd(d) === ymd(now) ? ' today' : '') + (ymd(d) === ymd(picked) ? ' on' : ''), 'data-day': ymd(d),
-        onclick: () => { picked = d; drawGrid(); drawDay(); } },
-        h('div', { class: 'cal-n' }, String(d.getDate())),
-        ...evs.slice(0, 3).map(e => h('div', { class: 'cal-chip', style: `border-left-color:${color(Object.keys(e.calendarIds || {})[0])}` }, e.title || '(no title)')),
-        evs.length > 3 ? h('div', { class: 'dim' }, `+${evs.length - 3}`) : null));
-    }
-    grid.replaceChildren(...cells);
-  };
-  const load = async () => {
-    const s = startOf(), e = new Date(s); e.setDate(s.getDate() + 42);
-    drawGrid();
-    try { data = await api('GET', `/api/pim/calendar?from=${encodeURIComponent(s.toISOString().slice(0, 19) + 'Z')}&to=${encodeURIComponent(e.toISOString().slice(0, 19) + 'Z')}`); }
-    catch (err) { day.replaceChildren(h('p', { class: 'bad' }, err.message)); return; }
-    drawGrid(); drawDay();
-  };
-  const newEvent = d => {
-    const cals = data.calendars || [];
-    if (!cals.length) { status('no calendar yet on the mail server', 'bad'); return; }
-    let cal = cals[0].id, allDay = false;
-    const title = h('input', { placeholder: 'title', style: 'width:100%' });
-    const date = h('input', { type: 'date', value: ymd(d) });
-    const time = h('input', { type: 'time', value: '10:00' });
-    const len = h('input', { type: 'number', min: 5, step: 5, value: 60, style: 'width:6em' });
-    const loc = h('input', { placeholder: 'where (optional)', style: 'width:100%' });
-    const notes = h('textarea', { rows: 3, placeholder: 'notes (optional)', style: 'width:100%' });
-    const m = modal('a new event', h('div', { class: 'stack' }, title,
-      h('div', { class: 'row' }, date, time, len, ' min', h('label', { class: 'row' }, check(false, v => { allDay = v; time.disabled = v; len.disabled = v; }), 'all day')),
-      h('div', { class: 'row' }, 'calendar ', select(cals.map(c => [c.id, c.name]), cal, v => { cal = v; })), loc, notes), [
-      h('button', { type: 'button', onclick: () => m.close() }, 'cancel'),
-      h('button', { type: 'button', class: 'primary', onclick: async () => {
-        if (!title.value.trim()) { title.focus(); return; }
-        const body = { calendar: cal, title: title.value, all_day: allDay, start: `${date.value}T${allDay ? '00:00' : time.value}:00`, duration: allDay ? 'P1D' : `PT${Math.max(5, +len.value || 60)}M`,
-          time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone, location: loc.value, description: notes.value };
-        try { await api('POST', '/api/pim/calendar/event', body); m.close(); status('saved', 'ok'); load(); } catch (e) { status(e.message, 'bad'); }
-      } }, 'save'),
-    ], { cls: 'pickmodal' });
-    title.focus();
-  };
-  load();
+  calendar2({ h, modal, api, status, select, check, win, confirmModal, $app, me });
 }
 
 // ---- sign in --------------------------------------------------------------
@@ -5426,7 +5355,13 @@ function logSettings() {
     h('label', { class: 'row', title: 'the files and actions log at "detailed": files opened, read and downloaded, chat rooms opened, besides every change' },
       check(s.logs.access && s.logs.access.verbosity === 'detailed', v => { if (s.logs.access) s.logs.access.verbosity = v ? 'detailed' : 'standard'; const sel = document.querySelector('select[data-log="access"]'); if (sel) sel.value = s.logs.access.verbosity; }, { id: 'every-action' }),
       'log every user action: also what is opened and read (files, chat rooms), not only what changes'),
-    h('p', { class: 'dim' }, 'Always logged: sign-ins and every administrative change (auth, admin); with the files and actions log on, every change of files, an editor\'s opening and closing of a file (not each save), shares and links, chat messages and files, sign-ins to other programs (OIDC) and mail sent. Every line carries the session and the address it came from.'),
+    // Round 47: classified files' every open, whatever the level above
+    (s.classified = s.classified || { restricted: true, confidential: true }, null),
+    h('label', { class: 'row', title: 'every open, read, download and edit of a restricted file goes to the files log, with its address and session, even with the files log at minimal or off' },
+      check(s.classified.restricted !== false, v => { s.classified.restricted = v; }, { id: 'log-restricted' }), 'log every open of a restricted file (whatever the level above)'),
+    h('label', { class: 'row', title: 'the same for confidential files' },
+      check(s.classified.confidential !== false, v => { s.classified.confidential = v; }, { id: 'log-confidential' }), 'log every open of a confidential file (whatever the level above)'),
+    h('p', { class: 'dim' }, 'Always logged: sign-ins and every administrative change (auth, admin); with the files and actions log on, every change of files, an editor\'s opening and closing of a file (not each save), shares and links, chat messages and files, sign-ins to other programs (OIDC) and mail sent. Every line carries the session and the address it came from. Files lines carry the file\'s classification (class: internal, restricted, confidential): in query, dataset = files | filter class = "confidential" shows where confidential files were opened from.'),
     shipSettings(s));
 }
 

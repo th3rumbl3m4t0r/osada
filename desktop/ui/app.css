@@ -1,0 +1,21 @@
+/* osada desktop's own windows (Round 40), on x11.css's colours */
+body { margin: 0; }
+main { max-width: 860px; margin: 18px auto; padding: 0 16px; }
+.win { margin-bottom: 16px; }
+.win .body { padding: 10px 12px; }
+.row { display: flex; gap: 8px; align-items: center; margin: 8px 0; flex-wrap: wrap; }
+.row input[type=text] { flex: 1; }
+.dim { color: var(--fg-dim); font-size: 13px; }
+.bad { color: var(--bad, #c33); }
+.ok { color: var(--ok, #2a7); }
+table.list { width: 100%; border-collapse: collapse; }
+table.list td, table.list th { padding: 5px 6px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; font-size: 13px; }
+table.list th { font-weight: 600; color: var(--fg-dim); }
+table.list td.act { text-align: right; white-space: nowrap; }
+table.list td.act button { margin-left: 4px; }
+.group td { padding-top: 12px; font-weight: 600; border-bottom: none; }
+select { max-width: 320px; }
+label.chk { display: block; margin: 6px 0; }
+.choice { border: 1px solid var(--border); border-radius: 4px; padding: 8px 10px; margin: 8px 0; }
+.choice.on { border-color: var(--accent); }
+.choice .dim { margin-left: 22px; }

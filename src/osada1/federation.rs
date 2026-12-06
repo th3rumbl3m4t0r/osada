@@ -573,7 +573,12 @@ async fn shared_target(app: &App, peer: &Peer, id: i64, headers: &HeaderMap, sub
         return Err(not());
     }
     let backend = files::owner_backend(app, &owner_name, mount).await.map_err(|e| refused(e.status, e.msg))?;
-    Ok(Target { backend, path: root.join(&sub), root_name: root.name().unwrap_or("shared").to_string(), root, write: false, owner, mount, group: None })
+    let t = Target { backend, path: root.join(&sub), root_name: root.name().unwrap_or("shared").to_string(), root, write: false, owner, mount, group: None };
+    // Round 47: a confidential item stays on this instance, also when it was shared before
+    if crate::osada1::classes::level(&files::store_of(&t), &t.path.to_string()) > crate::osada1::classes::BY_FEDERATION {
+        return Err(not());
+    }
+    Ok(t)
 }
 
 #[derive(Deserialize, Default)]
@@ -599,7 +604,8 @@ async fn s_ls(State(app): State<Arc<App>>, Path(id): Path<i64>, Query(q): Query<
             e["name"] = json!(t.name(&t.path));
             return Ok::<Value, AppError>(json!({ "file": e, "path": t.rel().to_string(), "root_name": t.root_name }));
         }
-        let mut list: Vec<Value> = t.backend.list(&t.path).await?.iter().map(|e| e.json()).collect();
+        let list: Vec<Value> = t.backend.list(&t.path).await?.iter().map(|e| e.json()).collect();
+        let mut list = crate::osada1::classes::mark_list(&files::store_of(&t), &t.path.to_string(), list, crate::osada1::classes::BY_FEDERATION);
         list.sort_by(|a, b| (!a["dir"].as_bool().unwrap_or(false), a["name"].as_str()).cmp(&(!b["dir"].as_bool().unwrap_or(false), b["name"].as_str())));
         Ok(json!({ "entries": list, "path": t.rel().to_string(), "root_name": t.root_name }))
     };
@@ -620,7 +626,7 @@ async fn s_raw(State(app): State<Arc<App>>, Path(id): Path<i64>, Query(q): Query
     };
     match t.backend.open(&t.path).await {
         Ok((e, r)) => {
-            files::note(3, "read", &format!("federation {}", peer.host()), t.owner, t.mount, &t.path, None, Some(e.size), "federation");
+            files::note(3, "read", &format!("federation {}", peer.host()), t.owner, t.mount, t.group.as_deref(), &t.path, None, Some(e.size), "federation");
             http_util::serve(e, r, &headers, &t.name(&t.path), q.dl.is_some(), false, None).await
         }
         Err(e) => {
@@ -638,6 +644,11 @@ pub async fn offer(app: &App, user: &User, t: &Target, is_dir: bool, to: &str) -
     let peer = peer_for(app, &to).await.ok_or_else(|| AppError::bad(format!("{to}: no federated instance has that domain")))?;
     if t.group.is_some() {
         return Err(AppError::bad("a group's folder is not shared with other instances (yet): share it from your own files"));
+    }
+    // Round 47: confidential stays here
+    let class = crate::osada1::classes::level(&files::store_of(t), &t.path.to_string());
+    if class > crate::osada1::classes::BY_FEDERATION {
+        return Err(AppError::bad(format!("a {} item stays on this instance: share it with people here", crate::osada1::classes::name(class))));
     }
     let path = t.path.to_string();
     let name = t.name(&t.path);

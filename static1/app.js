@@ -69,6 +69,19 @@ const U = {
   version: (snap, loc, p) => '/version/' + snap + '/' + loc + encP(p),
 };
 function itemUrl(loc, p, dir) { return dir ? U.files(loc, p) : U.view(loc, p); }
+/* a file open in a program (Round 40, WebDAV's locks): read only here until it is closed there */
+function lockTag(l) {
+  if (!l) return null;
+  return h('span', { class: 'tag lock', text: '\u{1F512} ' + (l.mine ? tx('you') : l.user),
+    title: tx('{user} has it open in {app} since {time}: read only here until it is closed there', { user: l.mine ? tx('you') : l.user, app: l.app, time: fmtTime(l.since) }) });
+}
+/* osada desktop (Round 40): the page in its window can hand a file to it, which opens it as its
+   settings say: in osada, in a program, or as the system does */
+function desktopApp() { return window.OsadaDesktop && typeof window.OsadaDesktop.open === 'function' ? window.OsadaDesktop : null; }
+function openOnComputer(loc, path, name, more) {
+  const d = desktopApp();
+  if (d) Promise.resolve(d.open({ loc, path, name, kind: kindOf(name), office: (S.me && S.me.office) || '', ...(more || {}) })).catch(fail);
+}
 function absUrl(u) { return /^https?:\/\//.test(u) ? u : location.origin + u; }
 function decodeSegs(rest) {
   return '/' + (rest || '').split('/').filter(Boolean).map(s => { try { return decodeURIComponent(s); } catch (e) { return s; } }).join('/');
@@ -119,7 +132,7 @@ function fmtLimit(n) {
 // maildot: the webmail on the mail server (S.me.maildot, only with a mail address), in its own tab
 // inside osada 0.2 (S.me.portal): its account page, and its admin portal for those with a role
 // (S.me.staff); this module's own settings are "admin" at /osada-admin
-const NAV = [['files', '/files/home/'], ['shared', '/shared'], ['links', '/links'], ['wiki', '/wiki'], ['maildot', null], ['apptab', '/apptab'], ['settings', '/settings'], ['account', '/account'], ['admin', '/osada-admin'], ['portal', '/admin']];
+const NAV = [['files', '/files/home/'], ['search', '/search'], ['shared', '/shared'], ['links', '/links'], ['wiki', '/wiki'], ['maildot', null], ['apptab', '/apptab'], ['settings', '/settings'], ['account', '/account'], ['admin', '/osada-admin'], ['portal', '/admin']];
 const ROUTES = [
   [/^\/login$/, () => loginPage()],
   [/^\/files\/([^/]+)(\/.*)?$/, m => filesPage(m[1], decodeSegs(m[2]))],
@@ -128,6 +141,7 @@ const ROUTES = [
   [/^\/version\/([^/]+)\/([^/]+)(\/.*)?$/, (m, parts) => parts.hold('versions').then(x => x.versionPage(m[1], m[2], decodeSegs(m[3])))],
   [/^\/pictures$/, (m, parts) => parts.hold('pictures').then(x => x.picturesPage())],
   [/^\/shared$/, () => sharedPage()],
+  [/^\/search$/, () => searchPage()],
   [/^\/links$/, () => linksPage()],
   [/^\/apptab$/, () => apptabPage('apptab')],
   [/^\/proxy\/([a-z][a-z0-9-]*)$/, m => apptabPage(m[1])],
@@ -233,7 +247,7 @@ function paintTop() {
     nav.appendChild(h('span', { class: 'nodename dim', title: tx('the node you are connected to') + ': ' + (S.me.node_name || S.me.host || ''), text: '// ' + (S.me.instance || S.me.node_name || S.me.host || '') }));
     for (const a of S.me.apps) {
       if (a.external) nav.appendChild(h('a', { href: a.href, text: a.title, target: '_blank', rel: 'noopener', 'data-sec': a.name, class: 'app' }));
-      else nav.appendChild(h('a', { href: a.href, text: a.name === 'files' || a.name === 'shared' || a.name === 'links' || a.name === 'wiki' ? tx(a.name) : a.title,
+      else nav.appendChild(h('a', { href: a.href, text: a.name === 'files' || a.name === 'search' || a.name === 'shared' || a.name === 'links' || a.name === 'wiki' ? tx(a.name) : a.title,
         'data-sec': a.kind === 'proxy' ? (a.name === 'apptab' ? 'apptab' : 'proxy-' + a.name) : a.name, class: 'app' }));
     }
     // admin at the end of the left side, never hidden
@@ -381,12 +395,12 @@ function spaceTag(loc) {
 /* the places window; a click on its titlebar folds it away (remembered),
    metaplaces and all */
 function placesBox(places, loc) {
-  let here = loc === 'pictures' ? tx('pictures') : tx('home'), hereLoc = loc === 'pictures' ? null : 'home';
+  let here = loc === 'pictures' ? tx('pictures') : tx('home'), hereLoc = loc === 'pictures' || loc === 'search' || loc === 'everyone' ? null : 'home';
   const a = (p, href) => {
-    if (p.loc === loc) { here = p.name; hereLoc = p.loc === 'pictures' ? null : p.loc; }
+    if (p.loc === loc) { here = p.name; hereLoc = p.loc === 'pictures' || p.meta ? null : p.loc; }
     return h('a', { href, class: 'place' + (p.loc === loc ? ' on' : ''), title: p.title || null },
       h('span', { class: 'pn', text: p.name + (p.dir === false ? '' : '/') }),
-      p.loc === 'pictures' ? null : spaceTag(p.loc));
+      p.loc === 'pictures' || p.meta ? null : spaceTag(p.loc));
   };
   const kids = [a({ loc: 'home', name: tx('home') }, U.files('home', '/'))];
   if (places && places.mounts.length) {
@@ -403,6 +417,9 @@ function placesBox(places, loc) {
   }
   kids.push(h('div', { class: 'lbl', text: tx('metaplaces') }));
   kids.push(a({ loc: 'pictures', name: tx('pictures'), dir: false, title: tx('every picture here and shared with you, newest first') }, '/pictures'));
+  // Round 47: the search, and what is shared with everyone here
+  kids.push(a({ loc: 'search', meta: true, name: tx('search'), dir: false, title: tx('every file you may open, by name or what is in it') }, '/search'));
+  kids.push(a({ loc: 'everyone', meta: true, name: tx('shared with everyone'), dir: false, title: tx('what people here share with everyone on this instance') }, '/search?scope=everyone'));
   const fold = h('span', { class: 'fold' });
   const box = win([tx('places'), h('span', { class: 'crumbs place-here' }, here, hereLoc && ' ', hereLoc && spaceTag(hereLoc)), h('span', { class: 'spacer' }), fold], kids, 'places');
   const set = shaded => {
@@ -503,6 +520,8 @@ class FilesView {
     this.bDel = btn(tx('delete'), tx('delete (del)'), () => this.remove().catch(fail), 'danger');
     this.bShare = btn(tx('share'), tx('share with users or by link'), () => this.share());
     this.bVer = btn(tx('versions'), null, () => this.versions());
+    // Round 47: for internal use, restricted, confidential
+    this.bClass = btn(tx('classify'), tx('classify: for internal use, restricted, confidential'), () => this.classify().catch(fail));
     this.bVer.hidden = !(this.loc === 'home' && S.me.versions) || offline();
     this.filterIn = h('input', { type: 'search', class: 'filter', placeholder: tx('filter (/)'), spellcheck: false });
     this.filterIn.addEventListener('input', () => { this.filter = this.filterIn.value; this.render(); this.paint(); });
@@ -511,7 +530,7 @@ class FilesView {
       else if (e.key === 'ArrowDown' || e.key === 'Enter') { e.preventDefault(); this.wrap.focus(); if (this.view.length && this.cur < 0) this.moveTo(0); }
     });
     const bar = h('div', { class: 'toolbar' }, this.bUp, this.bUpDir, this.newSel, h('span', { class: 'sep' }),
-      this.bOpen, this.bOffice, this.bEdit, this.bDl, this.bRen, this.bMove, this.bShare, this.bVer, this.bDel, h('span', { class: 'spacer' }), this.filterIn);
+      this.bOpen, this.bOffice, this.bEdit, this.bDl, this.bRen, this.bMove, this.bShare, this.bClass, this.bVer, this.bDel, h('span', { class: 'spacer' }), this.filterIn);
 
     const th = (k, label, cls) => {
       const el = h('th', { class: cls || null, text: tx(label), title: tx('sort') });
@@ -554,9 +573,26 @@ class FilesView {
     this.wrap.addEventListener('click', e => {
       if (e.target === this.wrap || e.target === this.empty) { this.sel.clear(); this.paint(); }
     });
+    // Round 46: in osada desktop a right click on the list is its menu: every way to open a file on
+    // this computer (osada's office or page, its programs, the system's, open with…) and the list's
+    // own; the app shows it (it knows the programs), the page does what comes back. In a browser:
+    // the browser's menu, as before
+    this.wrap.addEventListener('contextmenu', e => {
+      const d = desktopApp();
+      if (!d || typeof d.menu !== 'function' || offline() || e.target.closest('input, textarea')) return;
+      e.preventDefault();
+      const tr = e.target.closest('tr[data-i]'), i = tr ? +tr.dataset.i : -1;
+      if (i >= 0) {
+        if (!this.sel.has(this.view[i].name)) { this.sel = new Set([this.view[i].name]); this.anchor = i; }
+        this.cur = i;
+      } else if (e.button === 2) this.sel.clear();
+      // (the menu key: what is selected)
+      this.paint();
+      this.menu(d).catch(fail);
+    });
 
     const fw = h('section', { class: 'win filewin' },
-      h('div', { class: 'titlebar' }, h('span', { class: 'grip', text: '::' }), crumbs(this.loc, this.ls.root_name, this.path),
+      h('div', { class: 'titlebar' }, h('span', { class: 'grip', text: '::' }), crumbs(this.loc, this.ls.root_name, this.path), classTag(this.ls.class),
         this.write ? null : h('span', { class: 'tag', text: offline() ? tx('offline') : tx('read only') })),
       bar, this.wrap, this.drop);
     fw.addEventListener('dragover', e => {
@@ -616,7 +652,8 @@ class FilesView {
       return h('tr', { 'data-i': i, class: (e.dir ? 'd' : 'f') + (gone ? ' gone' : ''), title: gone ? tx('not kept on this device') : null },
         h('td', { class: 'nm' }, h('a', { href: itemUrl(this.loc, p, e.dir), text: e.name + (e.dir ? '/' : ''), draggable: 'false' }),
           e.shared ? h('span', { class: 'tag', text: tx('shared'), title: tx('shared with users') }) : null,
-          e.linked ? h('span', { class: 'tag', text: tx('link'), title: tx('has a public link') }) : null),
+          e.linked ? h('span', { class: 'tag', text: tx('link'), title: tx('has a public link') }) : null,
+          lockTag(e.lock), classTag(e.class)),
         h('td', { class: 'sz', text: e.dir && !e.du ? '' : fmtSize(e.size) }),
         h('td', { class: 'tm', text: fmtTime(e.mtime) }));
     });
@@ -647,13 +684,15 @@ class FilesView {
     const s = this.selected(), one = s.length === 1 ? s[0] : null, w = this.write;
     this.bOpen.disabled = !one;
     this.bOffice.disabled = !(one && !one.dir && officeKind(one.name));
-    this.bEdit.disabled = !(one && !one.dir && canEditIn(one.name) && w);
+    const locked = s.some(e => e.lock);
+    this.bEdit.disabled = !(one && !one.dir && canEditIn(one.name) && w && !one.lock);
     this.bDl.disabled = !s.length || s.some(e => e.dir);
     this.bDl.title = s.some(e => e.dir) ? tx('folders cannot be downloaded yet') : tx('download');
-    this.bRen.disabled = !(one && w);
-    this.bMove.disabled = !(s.length && w);
-    this.bDel.disabled = !(s.length && w);
+    this.bRen.disabled = !(one && w) || locked;
+    this.bMove.disabled = !(s.length && w) || locked;
+    this.bDel.disabled = !(s.length && w) || locked;
     this.bShare.disabled = !(one && this.owner);
+    this.bClass.disabled = !one || offline();
     this.bVer.disabled = s.length > 1;
     this.bVer.title = one ? tx('earlier versions of {name}, from the backups', { name: one.name }) : tx('earlier versions of this folder, from the backups (deleted files too)');
     const dirs = this.view.filter(e => e.dir).length, files = this.view.length - dirs;
@@ -737,6 +776,31 @@ class FilesView {
   open(e) { navigate(itemUrl(this.loc, joinPath(this.path, e.name), e.dir)); }
   openSel() { const s = this.selected(); if (s.length === 1) this.open(s[0]); }
   editSel() { const s = this.selected(); if (s.length === 1) navigate(U.edit(this.loc, joinPath(this.path, s[0].name))); }
+  /* Round 46: the right-click menu in osada desktop (desk:menu): for what is selected, else for the
+     folder (new …, its versions) */
+  async menu(d) {
+    const s = this.selected(), one = s.length === 1 ? s[0] : null, w = this.write, locked = s.some(e => e.lock);
+    const it = (id, label, on) => ({ id, label, enabled: on !== false });
+    let top = [], rest = [], file = null;
+    if (s.length) {
+      if (one) top.push(it('open', tx('open')));
+      if (one && !one.dir && canEditIn(one.name)) top.push(it('edit', tx('edit'), w && !one.lock));
+      rest = [it('download', tx('download'), !s.some(e => e.dir)), it('rename', tx('rename'), !!one && w && !locked),
+        it('move', tx('move'), w && !locked), it('share', tx('share'), !!one && this.owner), it('classify', tx('classify…'), !!one)];
+      if (!this.bVer.hidden) rest.push(it('versions', tx('versions'), !!one));
+      rest.push({ sep: true }, it('delete', tx('delete'), w && !locked));
+      if (one && !one.dir) file = { loc: this.loc, path: joinPath(this.path, one.name), name: one.name, kind: kindOf(one.name), office: (S.me && S.me.office) || '', write: w };
+    } else {
+      top = [{ label: tx('new…'), enabled: w, sub: [...this.newSel.options].filter(o => o.value).map(o => it('new:' + o.value, o.textContent)) }];
+      if (!this.bVer.hidden) rest.push(it('versions', tx('versions')));
+    }
+    const id = String(await d.menu({ file, top, rest, texts: { office: tx('open in office'), page: tx('open on osada\u2019s page'),
+      app: tx('open in {app}', { app: '{app}' }), system: tx('open as the system does'), with: tx('open with\u2026'), settings: tx('osada desktop settings') } }) || '');
+    const act = { open: () => this.openSel(), edit: () => this.editSel(), download: () => this.download(), rename: () => this.rename(), move: () => this.move(),
+      share: () => this.share(), classify: () => this.classify(), versions: () => this.versions(), delete: () => this.remove() }[id];
+    if (act) await act();
+    else if (id.startsWith('new:')) await this.create(id.slice(4));
+  }
   officeSel() {
     const s = this.selected();
     if (s.length === 1 && !s[0].dir && officeKind(s[0].name)) location.assign(officeUrl(this.loc, joinPath(this.path, s[0].name), this.write));
@@ -812,6 +876,11 @@ class FilesView {
       await putRaw(U.raw(this.loc, joinPath(this.path, name)) + '?mode=new', body);
     });
     if (n) navigate(U.edit(this.loc, joinPath(this.path, extOf(n) ? n : n + '.' + kind)));
+  }
+
+  async classify() {
+    const e = this.selected()[0];
+    if (e && await classifyDialog(this.loc, joinPath(this.path, e.name), e.name)) await this.refresh();
   }
 
   share() {
@@ -1054,6 +1123,19 @@ async function viewPage(loc, path) {
   if (!ls.file) return { redirect: U.files(loc, path) };
   const name = ls.file.name, dir = parentPath(path), inFolder = splitPath(path).length > 0, write = ls.write && !offline();
   const back = inFolder ? U.files(loc, dir) : '/shared';
+  // Round 41: in osada desktop a file opens as its settings say (an office file: osada's office in a
+  // window of its own, the whole screen; a program; the system's choice); this window stays with
+  // the folder. Nothing set for it: osada's page, as in a browser (?page=1: always)
+  const d = desktopApp();
+  if (d && typeof d.how === 'function' && new URLSearchParams(location.search).get('page') !== '1') {
+    const how = await Promise.resolve(d.how({ loc, path, name, kind: kindOf(name), office: (S.me && S.me.office) || '' })).catch(() => null);
+    if (how === 'program' || how === 'system' || (how === 'osada' && officeKind(name))) {
+      // Round 43: opening is reading (read only; the office's edit switch where it may be written);
+      // edit / "on this computer" is for changing it
+      openOnComputer(loc, path, name, { ro: true, write });
+      return { redirect: back };
+    }
+  }
   // Round 36: a spreadsheet's or a text's page is the office itself; a browser that cannot hold
   // LibreOffice in this page (Firefox, Safari) goes to the office's own page for it
   if (officeFirst(name) && !(behindOk() && dipLikely())) {
@@ -1117,6 +1199,7 @@ async function viewPage(loc, path) {
   const el = h('section', { class: 'win viewwin' },
     h('div', { class: 'titlebar' }, h('span', { class: 'grip', text: '::' }),
       inFolder ? crumbs(loc, ls.root_name, path, false) : h('span', { class: 'crumbs' }, h('span', { class: 'here', text: name })),
+      lockTag(ls.file.lock),
       h('span', { class: 'spacer' }), nav,
       canEdit ? btn(tx('edit'), canEdit === 'office' ? tx('edit in the office: LibreOffice in the browser, saving by itself (e)') : tx('edit (e)'), edit) : null,
       quick ? btn(tx('quick edit'), tx('edit in the quick editor (saves by itself too)'), () => navigate(U.edit(loc, path) + '?quick=1')) : null,
@@ -1213,10 +1296,130 @@ async function sharedPage() {
     h('td', { text: s.upn }), h('td', { class: 'dim', text: tx('read only') }),
     h('td', { class: 'dim', text: fmtDate(s.created) }),
     h('td', { class: 'act' }, offline() ? null : btn(tx('stop'), tx('stop sharing'), () => api('DELETE', '/api/fedshares/' + s.id).then(() => navigate(location.pathname, true), fail)))));
+  const every = await api('GET', '/api/everyone').catch(() => []);
   box.append(
     win(tx('shared with me'), table(['name', 'from', 'access', 'since', ''], [...withMe, ...fedIn], tx('nothing yet'))),
+    win(tx('shared with everyone'), table(['name', 'from', 'access', 'since', ''], everyoneRows(every, () => navigate(location.pathname, true)), tx('nothing yet'))),
     win(tx('shared by me'), table(['name', 'in', 'with', 'access', 'since', ''], [...byMe, ...fedOut], tx('nothing: use share in the file list'))));
   return { el: box, title: tx('shared') };
+}
+
+/* ---- Round 47: classification, the search, shared with everyone ---- */
+const CLASSES = ['', 'internal', 'restricted', 'confidential'];
+const CLASS_LABEL = { '': 'not classified', internal: 'for internal use', restricted: 'restricted', confidential: 'confidential' };
+const CLASS_RULE = { internal: 'for internal use: no public links', restricted: 'restricted: named people only (here or on other instances); not with everyone, no links',
+  confidential: 'confidential: named people of this instance only' };
+function classTag(c) { return c ? h('span', { class: 'tag cls cls-' + c, text: tx(CLASS_LABEL[c]), title: tx(CLASS_RULE[c]) }) : null; }
+
+/* the classification of one item: its own level (who may lower it: its owner or an admin), what its folder gives it */
+async function classifyDialog(loc, path, name) {
+  const c = await api('GET', '/api/class?loc=' + encodeURIComponent(loc) + '&path=' + encodeURIComponent(path));
+  const cur = CLASSES.indexOf(c.own || '');
+  const sel = h('select', { class: 'cls-pick', value: c.own || '' }, CLASSES.map((v, i) => h('option', { value: v, text: tx(CLASS_LABEL[v]), disabled: (i < cur && !c.may_lower) || (i > cur && !c.write) })));
+  let res = null;
+  const body = [field(tx('classification'), sel),
+    c.from ? h('p', { class: 'warn', text: tx('{level} by its folder {folder}: whatever is set here, it is at least that', { level: tx(CLASS_LABEL[c.class]), folder: c.from }) }) : null,
+    h('ul', { class: 'dim cls-rules' }, ['internal', 'restricted', 'confidential'].map(k => h('li', {}, classTag(k), ' ' + tx(CLASS_RULE[k])))),
+    h('p', { class: 'dim', text: tx('a folder’s applies to everything in it. anyone who may change it raises it; its owner or an admin lowers it. every open of a restricted or confidential file is logged.') })];
+  const ok = await dialog({ title: tx('classify {name}', { name }), body,
+    buttons: [{ label: tx('cancel'), value: null }, { label: tx('save'), value: true, primary: true }],
+    check: async () => { if (sel.value !== (c.own || '')) res = await api('POST', '/api/class', { loc, path, class: sel.value }); return null; } });
+  if (!ok || !res) return false;
+  const stops = (res.stops || []).map(s => tx({ links: 'its public links stop working', everyone: 'everyone no longer reaches it', federated: 'other instances no longer reach it' }[s] || s));
+  toast(tx('{name}: {level}', { name, level: tx(CLASS_LABEL[res.class || '']) }) + (stops.length ? ' · ' + stops.join(' · ') : ''), stops.length ? 'warn' : '');
+  return true;
+}
+
+function everyoneRows(list, again) {
+  return list.map(s => h('tr', {},
+    h('td', {}, h('a', { href: s.dir ? U.files(s.loc, '/') : U.view(s.loc, '/'), text: s.name + (s.dir ? '/' : '') }), classTag(s.class),
+      s.blocked ? h('span', { class: 'tag warn', text: tx('kept from everyone by its classification') }) : null),
+    h('td', { text: s.mine ? tx('you') : (s.display || s.user) }), h('td', { class: s.write ? 'ok' : 'dim', text: s.write ? tx('can edit') : tx('read only') }),
+    h('td', { class: 'dim', text: fmtDate(s.created) }),
+    h('td', { class: 'act' }, s.mine && !offline() ? btn(tx('stop'), tx('stop sharing with everyone'), () => api('DELETE', '/api/everyone/' + s.id).then(again, fail)) : null)));
+}
+
+/* a snippet: the server marks what matched with U+E000 … U+E001 */
+function snippet(s) {
+  if (!s) return null;
+  const el = h('div', { class: 'snip' });
+  s.split('\uE000').forEach((part, i) => {
+    if (!i) { el.append(part); return; }
+    const [m, rest] = part.split('\uE001');
+    el.append(h('mark', { text: m }), rest || '');
+  });
+  return el;
+}
+
+const SEARCH_KINDS = ['document', 'spreadsheet', 'presentation', 'pdf', 'text', 'picture', 'audio', 'video', 'archive', 'folder', 'other'];
+async function searchPage() {
+  const qs = new URLSearchParams(location.search);
+  const places = await loadPlaces().catch(() => null);
+  const opt = (v, t) => h('option', { value: v, text: t });
+  const q = h('input', { type: 'search', class: 'wide search-q', placeholder: tx('names, words in files, or a regular expression'), spellcheck: false, autocomplete: 'off', value: qs.get('q') || '' });
+  const how = h('select', { title: tx('where to look'), value: qs.get('how') || 'name' }, opt('name', tx('in names')), opt('text', tx('in names and contents')), opt('regex', tx('regular expression, in contents')));
+  const scope = h('select', { title: tx('whose files'), value: qs.get('scope') || 'all' }, opt('all', tx('everything I may open')), opt('mine', tx('mine and my groups’')), opt('shared', tx('shared with me')), opt('everyone', tx('shared with everyone')));
+  const kind = h('select', { title: tx('kind'), value: qs.get('kind') || '' }, opt('', tx('any kind')), SEARCH_KINDS.map(k => opt(k, tx(k))));
+  const cls = h('select', { title: tx('classification'), value: qs.get('class') || '' }, opt('', tx('any classification')), opt('none', tx('not classified')), opt('any', tx('classified')),
+    ['internal', 'restricted', 'confidential'].map(k => opt(k, tx(CLASS_LABEL[k]))));
+  const caseIn = h('input', { type: 'checkbox', checked: qs.get('case') === '1' });
+  const caseBox = h('label', { class: 'chk', title: tx('upper and lower case as typed') }, caseIn, ' ' + tx('match case'));
+  const out = h('div', { class: 'search-out' });
+  const info = h('span', { class: 'dim search-info' });
+  let asked = 0;
+  const params = () => {
+    const p = new URLSearchParams();
+    if (q.value.trim()) p.set('q', q.value.trim());
+    if (how.value !== 'name') p.set('how', how.value);
+    if (scope.value !== 'all') p.set('scope', scope.value);
+    if (kind.value) p.set('kind', kind.value);
+    if (cls.value) p.set('class', cls.value);
+    if (how.value === 'regex' && caseIn.checked) p.set('case', '1');
+    return p;
+  };
+  const table = (heads, rows) => h('table', { class: 'x11 search-hits' }, h('thead', {}, h('tr', {}, heads.map(t => h('th', { text: tx(t) })))), h('tbody', {}, rows));
+  async function run() {
+    caseBox.hidden = how.value !== 'regex';
+    const p = params();
+    const url = '/search' + (p.toString() ? '?' + p : '');
+    if (url !== location.pathname + location.search) { history.replaceState(null, '', url); S.url = url; }
+    const mine = ++asked;
+    // nothing asked: what is shared with everyone
+    if (!q.value.trim()) {
+      const every = await api('GET', '/api/everyone').catch(e => { fail(e); return []; });
+      if (mine !== asked) return;
+      info.textContent = txn(every.length, '{n} item shared with everyone', '{n} items shared with everyone');
+      out.replaceChildren(h('div', { class: 'lbl gap', text: tx('shared with everyone on this instance') }),
+        every.length ? table(['name', 'from', 'access', 'since', ''], everyoneRows(every, run)) : h('div', { class: 'dim', text: tx('nothing yet: share something with everyone from its share window') }));
+      return;
+    }
+    info.textContent = tx('searching…');
+    let r;
+    try { r = await api('GET', '/api/search?' + p); } catch (e) { if (mine === asked) { info.textContent = ''; out.replaceChildren(h('div', { class: 'bad', text: e.message })); } return; }
+    if (mine !== asked) return;
+    info.textContent = txn(r.hits.length, '{n} found', '{n} found') + (r.more ? ' (' + tx('more: narrow it down') + ')' : '') + (r.partial ? ' (' + tx('stopped after 8 s') + ')' : '')
+      + ' · ' + tx('{n} files indexed, {t} with text', { n: r.indexed, t: r.with_text }) + ' · ' + r.ms + ' ms';
+    const rows = r.hits.map(x => h('tr', { class: x.dir ? 'd' : 'f' },
+      h('td', { class: 'nm' }, h('a', { href: x.dir ? U.files(x.loc, x.path) : U.view(x.loc, x.path), text: x.name + (x.dir ? '/' : '') }), classTag(x.class), snippet(x.snippet)),
+      h('td', { class: 'dim' }, h('a', { href: U.files(x.loc, x.in), text: (x.loc === 'home' ? tx('home') : x.where) + (x.in === '/' ? '' : x.in) })),
+      h('td', { text: x.owner }), h('td', { class: 'dim', text: tx(x.kind) }),
+      h('td', { class: 'sz', text: x.dir ? '' : fmtSize(x.size) }), h('td', { class: 'tm', text: fmtTime(x.mtime) })));
+    out.replaceChildren(rows.length ? table(['name', 'in', 'owner', 'kind', 'size', 'modified'], rows) : h('div', { class: 'dim', text: tx('nothing found') }));
+  }
+  let timer = null;
+  q.addEventListener('input', () => { clearTimeout(timer); if (how.value === 'name') timer = setTimeout(run, 300); });
+  q.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); clearTimeout(timer); run(); } });
+  [how, scope, kind, cls, caseIn].forEach(x => x.addEventListener('change', run));
+  const help = h('details', { class: 'search-help dim' }, h('summary', { text: tx('how to search') }),
+    h('ul', {}, h('li', { text: tx('in names: every word somewhere in the name') }),
+      h('li', { text: tx('in names and contents: words of the name or the text (a word finds what starts with it), "an exact phrase", -word leaves out; accents do not matter') }),
+      h('li', { text: tx('regular expression: over the text of each file (and its name), e.g. invoice\\s+\\d+ or ^total') }),
+      h('li', { text: tx('the text is read out of office files (Word, Excel with or without macros, PowerPoint, OpenDocument), RTF, PDF where the server can, and plain text; changes are found within seconds, everything else within 15 minutes') })));
+  const w = win([tx('search'), h('span', { class: 'spacer' }), info],
+    [h('div', { class: 'row search-top' }, q, btn(tx('search'), null, () => { clearTimeout(timer); run(); }, 'primary')),
+      h('div', { class: 'row search-opts' }, how, scope, kind, cls, caseBox), help, out], 'search');
+  return { el: h('div', { class: 'files-layout' }, placesBox(places, qs.get('scope') === 'everyone' && !qs.get('q') ? 'everyone' : 'search'), w), title: tx('search'),
+    shown: () => { q.focus(); run(); } };
 }
 
 async function linksPage() {
@@ -1245,7 +1448,7 @@ document.addEventListener('click', e => {
   if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
   const a = e.target.closest('a');
   if (!a || a.target || a.hasAttribute('download') || a.origin !== location.origin) return;
-  if (!/^\/(files|view|edit|version|pictures|shared|links|wiki|settings|osada-admin|login)(\/|$)/.test(a.pathname)) return;
+  if (!/^\/(files|view|edit|version|pictures|search|shared|links|wiki|settings|osada-admin|login)(\/|$)/.test(a.pathname)) return;
   e.preventDefault();
   // a reference to a wiki article nobody wrote yet: its name goes along, to start it with
   const name = a.classList.contains('missing') && a.pathname.startsWith('/wiki/') ? (a.search ? '&' : '?') + 'title=' + encodeURIComponent(a.textContent.trim()) : '';

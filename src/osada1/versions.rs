@@ -344,6 +344,9 @@ async fn restore(State(app): State<Arc<App>>, user: User, Json(req): Json<Restor
     if t.path.is_root() {
         return Err(AppError::bad("restore what is in it, one by one"));
     }
+    if req.replace {
+        crate::osada1::locks::web_check(&files::store_of(&t), &t.path.to_string(), false)?;
+    }
     let target = app.snaps.target(&app)?;
     let m = app.snaps.need(&target, &snap).await?;
     let k = key(&user.username, &t.path);

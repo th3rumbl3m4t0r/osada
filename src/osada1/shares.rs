@@ -203,7 +203,8 @@ async fn item(State(app): State<Arc<App>>, user: User, Query(q): Query<ItemQ>) -
         })?;
         let mut shares = shares;
         with_people(&app, &mut shares);
-        return Ok(Json(json!({ "shares": shares, "links": links, "dir": is_dir, "path": path })));
+        let (class, everyone) = (class_of(&t), crate::osada1::everyone::of_item(&app, &t)?);
+        return Ok(Json(json!({ "shares": shares, "links": links, "dir": is_dir, "path": path, "class": class, "everyone": everyone })));
     }
     let (mut shares, links) = app.db.with(|c| {
         let mut st = c.prepare(&format!(
@@ -223,7 +224,18 @@ async fn item(State(app): State<Arc<App>>, user: User, Query(q): Query<ItemQ>) -
     })?;
     with_people(&app, &mut shares);
     let federated = crate::osada1::federation::out_for_item(&app, user.id, t.mount, &path)?;
-    Ok(Json(json!({ "shares": shares, "links": links, "federated": federated, "dir": is_dir, "path": path })))
+    let (class, everyone) = (class_of(&t), crate::osada1::everyone::of_item(&app, &t)?);
+    Ok(Json(json!({ "shares": shares, "links": links, "federated": federated, "dir": is_dir, "path": path, "class": class, "everyone": everyone })))
+}
+
+/// An item's classification for the share window (Round 47): its level, where it comes from, and
+/// what of the window it keeps closed.
+fn class_of(t: &Target) -> Value {
+    use crate::osada1::classes as c;
+    let (l, from) = c::level_at(&files::store_of(t), &t.path.to_string());
+    let from = from.filter(|f| *f != t.path.to_string()).and_then(|f| f.rsplit('/').next().map(str::to_string));
+    json!({ "class": c::name(l), "from": from, "within": c::name(c::highest_within(&files::store_of(t), &t.path.to_string())),
+            "links": l <= c::BY_LINK, "everyone": l <= c::BY_EVERYONE, "federated": l <= c::BY_FEDERATION })
 }
 
 #[derive(Deserialize)]
@@ -353,6 +365,11 @@ struct LinkReq {
 
 async fn create_link(State(app): State<Arc<App>>, user: User, Json(req): Json<LinkReq>) -> Res<Json<Value>> {
     let (t, is_dir) = own_item(&app, &user, &req.loc, &req.path).await?;
+    // Round 47: nothing classified goes out by link
+    let class = crate::osada1::classes::level(&files::store_of(&t), &t.path.to_string());
+    if class > crate::osada1::classes::BY_LINK {
+        return Err(AppError::bad(format!("a {} item has no public links", crate::osada1::classes::name(class))));
+    }
     let send_to = match req.send_to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
         Some(a) => {

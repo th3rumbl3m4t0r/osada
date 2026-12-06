@@ -343,6 +343,25 @@ impl Db {
                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, name TEXT NOT NULL, value TEXT NOT NULL,
                PRIMARY KEY (user_id, name));",
         )?;
+        // Round 40: desktop / WebDAV passwords (dav.rs); osada 0.2's own table
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS dav_passwords (
+               id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, name TEXT NOT NULL,
+               token_hash TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, last_used INTEGER);",
+        )?;
+        // Round 47: a file's or folder's classification (classes.rs), by its storage (files::store_of)
+        // and path; and what is shared with everyone of this instance (everyone.rs)
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS classes (
+               store TEXT NOT NULL, path TEXT NOT NULL, level INTEGER NOT NULL,
+               by_id INTEGER REFERENCES users(id) ON DELETE SET NULL, set_at INTEGER NOT NULL,
+               PRIMARY KEY (store, path));
+             CREATE TABLE IF NOT EXISTS everyone_shares (
+               id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+               mount_id INTEGER REFERENCES mounts(id) ON DELETE CASCADE, group_id TEXT, path TEXT NOT NULL,
+               is_dir INTEGER NOT NULL, can_write INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
+             CREATE UNIQUE INDEX IF NOT EXISTS everyone_item ON everyone_shares (IFNULL(group_id, ''), owner_id, IFNULL(mount_id, 0), path);",
+        )?;
         Ok(Db(Mutex::new(c)))
     }
 

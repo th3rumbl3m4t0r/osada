@@ -22,6 +22,8 @@ Requires:       curl
 # not Recommends: a firewalld pulled in is enabled by the preset and would start, closed, at
 # the next boot on a VM that had none
 Suggests:       firewalld
+# the search reads PDFs' text with pdftotext when it is there (Round 47)
+Recommends:     poppler-utils
 Suggests:       podman
 
 %description
@@ -74,6 +76,63 @@ install -Dm644 -t %{buildroot}%{_datadir}/osada maildot-webmail-*.zip
 %{_datadir}/osada/maildot-webmail-*.zip
 
 %changelog
+* Sun Dec 06 2026 osada <packages@repo.th3rumbl3.com> - 0.3.24-1
+- the search: the words found are marked in the accent's tint with full-strength bold text
+  (the yellow made them hard to read, at night above all)
+
+* Sun Dec 06 2026 osada <packages@repo.th3rumbl3.com> - 0.3.23-1
+- classification of files and folders: for internal use (no public links), restricted (named
+  people only, here or on other instances), confidential (named people of this instance only); a
+  folder's applies to what is in it; checked when a share or link is made and on every use
+- shared with everyone: a file or folder for every account of the instance (read or change)
+- the search: every file a person may open, by name, by words in it (office files' text read
+  out: Word, Excel with or without macros, PowerPoint, OpenDocument, RTF, PDF with poppler-utils,
+  plain text) or by a regular expression
+- the files log has a class column; every open of a restricted or confidential file is logged
+  whatever the files log's level (log settings)
+
+* Sun Dec 06 2026 osada <packages@repo.th3rumbl3.com> - 0.3.22-1
+- the files list in osada desktop (0.2.4): a right click is its menu, with every way to open the
+  file on this computer (osada's office or page, each program for its type, as the system does,
+  open with…) and the list's own (open, edit, download, rename, move, share, versions, delete;
+  on the empty part: new …); the "on this computer" buttons are gone (their choices are in it)
+
+* Sun Dec 06 2026 osada <packages@repo.th3rumbl3.com> - 0.3.21-1
+- the calendar: a calendar shared with you can be shown in a window of its own beside yours (as
+  in maildot), from its settings (…) next to it, with a colour of your own; these choices and the
+  hidden ones follow you to every browser; a long calendar name no longer covers its … button;
+  an occurrence of a repeating event says how the series repeats
+
+* Sun Dec 06 2026 osada <packages@repo.th3rumbl3.com> - 0.3.20-1
+- the calendar: month, week, day and agenda; calendars made, coloured, shown or hidden, shared,
+  and those shared with you beside yours; events with repeats (one skipped or changed, or the
+  series), a reminder, where, notes, private, and how the time shows: busy, tentative, free or
+  not available; people of every part of the organisation (any mail server) or outside included,
+  their answers, answering invitations; everyone's availability when planning, and the next time
+  all are free
+- status: available, busy, away, not available or automatic (working hours and the calendar),
+  with a note and an end; working hours per weekday in a time zone; everyone's status on the page
+
+* Sun Dec 06 2026 osada <packages@repo.th3rumbl3.com> - 0.3.19-1
+- in osada desktop, opening a file (a click on it) is reading: osada's office read only (with its
+  edit switch) or a read-only copy in the program set for it; edit is for changing it
+
+* Sun Dec 06 2026 osada <packages@repo.th3rumbl3.com> - 0.3.18-1
+- in osada desktop a click on a file opens it as the app's settings say: an office file in osada's
+  office in a window of its own (the whole screen, LibreOffice from the app), else in the chosen
+  program or as the system does; the files list stays; osada's file pages hold no LibreOffice in a
+  frame there (it was a small, cut-off office, also after closing a file)
+
+* Sat Dec 05 2026 osada <packages@repo.th3rumbl3.com> - 0.3.17-1
+- WebDAV at /dav/ (classes 1 and 2, with locks) for GNOME Files, LibreOffice and other WebDAV
+  clients: the home, groups, mounts and what is shared with you; signed in with a desktop / WebDAV
+  password made in the settings (never the osada password), each removable on its own
+- a file open in a program (osada desktop 0.2.0, a WebDAV client's lock) is locked: osada's pages
+  say who has it open and where, and do not change it meanwhile; no lock is given while someone
+  edits the file in osada's office
+- osada desktop 0.2.0's questions (/api/desktop/); osada's office takes LibreOffice's files from
+  osada desktop when it has them (no download)
+
 * Sat Dec 05 2026 osada <packages@repo.th3rumbl3.com> - 0.3.16-1
 - no addresses of the instance it was made on: the guide in the wiki takes this instance's
   (OSADA_PUBLIC_URL; at home OSADA_HOME_URL, else the sign-in issuer or the bound address on a home
