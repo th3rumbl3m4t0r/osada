@@ -407,7 +407,7 @@ impl Bridge for NodeBridge {
         let node = self.0.clone();
         async move {
             let (s, u) = node.session(&token).ok_or("not signed in")?;
-            let actor = Actor { user: u, sid: s.sid, addr: s.addr };
+            let actor = Actor { user: u, sid: s.sid, addr: s.addr, via: None };
             node.change_password(&actor, &old, &new).await
         }
         .boxed()
@@ -432,6 +432,11 @@ impl Bridge for NodeBridge {
     fn default_limit(&self, sub: &str) -> Option<u64> {
         let u = self.0.find_user(sub)?;
         self.0.cluster_state().placement.storage_limit(u.ou).map(|(l, _)| l)
+    }
+
+    fn group_limit(&self, gid: &str) -> Option<u64> {
+        let g = self.0.find_group(gid)?;
+        self.0.cluster_state().placement.storage_limit(g.ou).map(|(l, _)| l)
     }
 
     fn storage(&self, name: &str) -> Option<crate::storage::Storage> {
@@ -571,6 +576,21 @@ struct Hooks(Arc<osada1::db::Db>, Option<String>);
 impl web::Hooks for Hooks {
     fn issuer(&self) -> Option<String> {
         self.1.clone()
+    }
+
+    fn oidc_access(&self, token: &str) -> Option<(String, String)> {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        self.0
+            .with(|c| {
+                let mut st = c.prepare(
+                    "SELECT u.sub, k.name FROM oidc_tokens t JOIN users u ON u.id = t.user_id JOIN oidc_clients k ON k.id = t.client_id
+                     WHERE t.token_hash = ?1 AND t.kind = 'access' AND t.expires > ?2 AND u.disabled = 0 AND u.sub IS NOT NULL",
+                )?;
+                let mut rows = st.query_map(rusqlite::params![osada1::crypto::sha256_hex(token), t], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                rows.next().transpose()
+            })
+            .ok()
+            .flatten()
     }
 
     fn mail_users(&self) -> Vec<(String, String)> {

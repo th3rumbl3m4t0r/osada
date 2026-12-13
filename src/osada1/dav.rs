@@ -788,7 +788,7 @@ async fn put(app: &Arc<App>, user: &User, at: &At, h: &HeaderMap, body: Body) ->
     if header_str(h, "if-none-match") == Some("*") && cur.is_some() {
         return Err(AppError::new(StatusCode::PRECONDITION_FAILED, "the file exists already (If-None-Match: *)"));
     }
-    let w = quota::start(app, s.t.owner, s.t.mount, cur.as_ref().map_or(0, |e| e.size), quota::length(h)).await?;
+    let w = quota::start_for(app, &s.t, cur.as_ref().map_or(0, |e| e.size), quota::length(h)).await?;
     let mut data: ByteStream = Box::pin(body.into_data_stream().map_err(std::io::Error::other));
     if let Some(w) = &w {
         data = w.wrap(data);
@@ -879,7 +879,7 @@ async fn copy_tree(app: &Arc<App>, from: &Target, src: &RelPath, to: &Target, ds
             }
         } else {
             let (e, r) = from.backend.open(&s).await?;
-            let w = quota::start(app, to.owner, to.mount, 0, Some(e.size)).await?;
+            let w = quota::start_for(app, &to, 0, Some(e.size)).await?;
             let mut data: ByteStream = Box::pin(ReaderStream::new(r));
             if let Some(w) = &w {
                 data = w.wrap(data);

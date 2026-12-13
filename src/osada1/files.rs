@@ -118,7 +118,21 @@ pub fn home_backend(app: &App, username: &str) -> Arc<dyn Backend> {
 pub async fn owner_backend(app: &App, owner_name: &str, mount: Option<i64>) -> Res<Arc<dyn Backend>> {
     match mount {
         None => Ok(home_backend(app, owner_name)),
-        Some(id) => mounts::backend(app, id),
+        Some(id) => {
+            // a stored row (share, link, API key, everyone-share) names a mount: it must be the
+            // owner's own, never someone else's (round 55, F2)
+            let owns: Option<i64> = app.db.opt(|c| {
+                c.query_row(
+                    "SELECT m.id FROM mounts m JOIN users u ON u.id = m.user_id WHERE m.id = ?1 AND u.username = ?2",
+                    rusqlite::params![id, owner_name],
+                    |r| r.get(0),
+                )
+            })?;
+            if owns.is_none() {
+                return Err(AppError::not_found());
+            }
+            mounts::backend(app, id)
+        }
     }
 }
 
@@ -341,6 +355,13 @@ async fn space(State(app): State<Arc<App>>, user: User, Path(loc): Path<String>)
             return Ok(Json(json!({ "size": limit, "used": used, "free": limit.saturating_sub(used), "limit": true })));
         }
     }
+    // a group's folder with its OU's limit (round 55)
+    if let Some(g) = &t.group {
+        if let Some(limit) = quota::group_limit(&app, g) {
+            let used = app.quotas.used_by(&app, &quota::Key::Group(g.clone())).await?;
+            return Ok(Json(json!({ "size": limit, "used": used, "free": limit.saturating_sub(used), "limit": true })));
+        }
+    }
     let s = t.backend.space(&t.root).await?;
     Ok(Json(s.map_or(Value::Null, |s| json!({ "size": s.size, "used": s.used, "free": s.free }))))
 }
@@ -452,7 +473,7 @@ async fn raw_put(
         }
     }
     let replaces = cur.as_ref().ok().filter(|e| !e.is_dir).map_or(0, |e| e.size);
-    let w = quota::start(&app, t.owner, t.mount, replaces, quota::length(&headers)).await?;
+    let w = quota::start_for(&app, &t, replaces, quota::length(&headers)).await?;
     if q.mkdirs.is_some() {
         if let Some(parent) = t.path.parent() {
             mkdirs(t.backend.as_ref(), &t.root, &parent).await?;
@@ -528,8 +549,8 @@ pub async fn remove_item(app: &App, t: &Target, path: &RelPath) -> Res<()> {
     }
     t.backend.remove(path).await?;
     app.sizes.touch(&store_id(t.owner, t.mount), path);
-    if t.mount.is_none() {
-        app.quotas.forget(t.owner);
+    if let Some(k) = quota::key_of(t) {
+        app.quotas.forget_key(&k);
     }
     let s = path.to_string();
     app.db.with(|c| db::unshare(c, t.owner, t.mount, &s))?;

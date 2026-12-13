@@ -32,6 +32,24 @@
     <div class="titlebar"><span class="grip">::</span> single files</div>
     <div class="body"><table class="list"><tbody id="files"></tbody></table></div>
   </section>
+  <section class="win" id="sync">
+    <div class="titlebar"><span class="grip">::</span> synced folders</div>
+    <div class="body">
+      <div class="dim">A folder here kept the same as a folder in osada, both ways, also while this app is closed (osada-sync): a KeePass database saved on one computer is on the others within seconds. When a file changed in two places before either synced, the newer one wins; the other is kept in the folder's <code>.osada-sync/replaced/</code> for 30 days.</div>
+      <div id="syncState"></div>
+      <div class="row" id="syncSetupRow"><button id="syncSetup" type="button">set up for this osada</button></div>
+      <table class="list"><tbody id="syncPairs"></tbody></table>
+      <form class="row" id="syncAddForm">
+        <input id="syncLocal" type="text" spellcheck="false" placeholder="a folder here, e.g. /home/you/KeePass">
+        <button id="syncPick" type="button">choose…</button>
+        <input id="syncRemote" type="text" spellcheck="false" placeholder="in osada, e.g. Home/KeePass" style="max-width:220px">
+        <button id="syncAdd" type="submit">sync it</button>
+      </form>
+      <label class="chk" id="syncSvcRow"><input type="checkbox" id="syncSvc"> keep them in sync in the background (a user service, from the login on)</label>
+      <pre id="syncRc" class="dim" hidden></pre>
+      <div class="row"><button id="syncNow" type="button">sync now</button><span id="syncMsg" class="dim"></span></div>
+    </div>
+  </section>
   <section class="win">
     <div class="titlebar"><span class="grip">::</span> this computer</div>
     <div class="body">

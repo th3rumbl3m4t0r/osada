@@ -19,6 +19,11 @@
 
 The left and right arrows go to the previous and next picture or video in the folder; Esc closes.
 
+A file you are looking at follows its changes: when someone saves it (in the editor, a program, or
+a sync), the view shows the new version within about five seconds, where you were in it. Videos
+and music are not reloaded while they play, and a document in the office follows its edits by
+itself.
+
 ## Documents in the office
 
 A document, a spreadsheet or a presentation opens as the **office** would show it: osada draws it at

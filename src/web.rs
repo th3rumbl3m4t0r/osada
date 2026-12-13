@@ -61,6 +61,9 @@ const FILES: [(&str, &str, &str); 9] = [
     ("cytoscape.js", "text/javascript; charset=utf-8", include_str!("../static/vendor/cytoscape-3.34.4.min.js")),
 ];
 const INDEX: &str = include_str!("../static/index.html");
+/// osada's icon (the files' pages have it at /static/favicon.svg): the portal links it, and
+/// browsers that ask /favicon.ico by themselves get it too (Round 54: that was a 404).
+const FAVICON: &str = include_str!("../static1/favicon.svg");
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
                    connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
@@ -96,6 +99,11 @@ pub trait Hooks: Send + Sync {
     /// Set (or with None take away) a person's own setting.
     fn set_pref(&self, _user: &str, _name: &str, _value: Option<&str>) -> Result<(), String> {
         Err("settings are kept by osada's home node".into())
+    }
+    /// An osada access token still good: (the person's user id, the program's OIDC client)
+    /// (Round 52: a program acting for a person through the module API).
+    fn oidc_access(&self, _token: &str) -> Option<(String, String)> {
+        None
     }
 }
 
@@ -265,6 +273,8 @@ fn routes(app: Arc<App>) -> Router<Arc<App>> {
         .route("/.well-known/caldav", get(dav_discovery))
         .route("/.well-known/carddav", get(dav_discovery))
         // a site at /web/<site>/ on osada's own names (Round 18)
+        .route("/favicon.ico", get(favicon))
+        .route("/favicon.svg", get(favicon))
         .route("/web/{site}", any(web_site))
         .route("/web/{site}/", any(web_site))
         .route("/web/{site}/{*rest}", any(web_site))
@@ -323,6 +333,17 @@ fn routes(app: Arc<App>) -> Router<Arc<App>> {
         .route("/api/admin/groups", post(create_group))
         .route("/api/admin/groups/member", post(set_member))
         .route("/api/admin/grants", post(grant))
+        // modules' permissions (Round 52, node/modules.rs) and the API modules act through
+        .route("/api/admin/modules", get(modules_list))
+        .route("/api/admin/modules/matrix", get(module_matrix))
+        .route("/api/admin/modules/perms", post(module_perms))
+        .route("/api/admin/modules/follow", post(module_follow))
+        .route("/api/admin/modules/keys", post(module_key_new))
+        .route("/api/admin/modules/keys/drop", post(module_key_drop))
+        .route("/api/module/v1/whoami", get(m_whoami))
+        .route("/api/module/v1/users", get(m_users).post(m_create_user))
+        .route("/api/module/v1/users/update", post(m_update_user))
+        .route("/api/module/v1/groups/member", post(m_set_member))
         .route("/api/admin/grants/revoke", post(revoke))
         .route("/api/admin/logs/query", post(query_logs))
         .route("/api/admin/logs/ql", post(logs_ql))
@@ -431,7 +452,7 @@ fn signed_in(app: &App, headers: &HeaderMap) -> Result<(String, Session, User), 
 /// Who acts: the signed-in user, their session and address.
 fn actor(app: &App, headers: &HeaderMap, peer: IpAddr) -> Result<Actor, Response> {
     let (_, s, u) = signed_in(app, headers)?;
-    Ok(Actor { user: u, sid: s.sid, addr: peer.to_string() })
+    Ok(Actor { user: u, sid: s.sid, addr: peer.to_string(), via: None })
 }
 
 /// The admin page and its calls need some role; what each may do, the node
@@ -1016,6 +1037,153 @@ async fn grant(State(app): State<Arc<App>>, Peer(peer, _): Peer, headers: Header
     done(app.node.grant(&a, OuId(b.scope), &b.role, b.subject).await)
 }
 
+/* ---- modules' permissions (Round 52) ---- */
+
+async fn modules_list(State(app): State<Arc<App>>, Peer(peer, _): Peer, headers: HeaderMap) -> Response {
+    let a = try_resp!(staff(&app, &headers, peer));
+    done(app.node.modules(&a.user))
+}
+
+#[derive(Deserialize)]
+struct MatrixQuery {
+    id: String,
+    #[serde(default)]
+    user: Option<String>,
+}
+
+async fn module_matrix(State(app): State<Arc<App>>, Peer(peer, _): Peer, headers: HeaderMap, axum::extract::Query(q): axum::extract::Query<MatrixQuery>) -> Response {
+    let a = try_resp!(staff(&app, &headers, peer));
+    done(app.node.module_matrix(&a.user, &q.id, q.user.as_deref()))
+}
+
+#[derive(Deserialize)]
+struct ModulePerms {
+    id: String,
+    ou: u64,
+    #[serde(default)]
+    own: Vec<crate::rbac::Perm>,
+    #[serde(default)]
+    delegated: Vec<crate::rbac::Perm>,
+}
+
+async fn module_perms(State(app): State<Arc<App>>, Peer(peer, _): Peer, headers: HeaderMap, Json(b): Json<ModulePerms>) -> Response {
+    try_resp!(csrf(&headers));
+    let a = try_resp!(staff(&app, &headers, peer));
+    if !b.delegated.is_empty() {
+        // Round 53: acting for a person is one switch per module (/api/admin/modules/follow)
+        return fail(StatusCode::BAD_REQUEST, "no delegated permissions per OU any more: a module acts for the signed-in person (modules/follow)");
+    }
+    done(app.node.set_module_perms(&a, &b.id, OuId(b.ou), b.own).await)
+}
+
+#[derive(Deserialize)]
+struct ModuleFollow {
+    id: String,
+    on: bool,
+    #[serde(default)]
+    cap: Vec<crate::rbac::Perm>,
+}
+
+async fn module_follow(State(app): State<Arc<App>>, Peer(peer, _): Peer, headers: HeaderMap, Json(b): Json<ModuleFollow>) -> Response {
+    try_resp!(csrf(&headers));
+    let a = try_resp!(staff(&app, &headers, peer));
+    done(app.node.set_module_follow(&a, &b.id, b.on, b.cap).await)
+}
+
+#[derive(Deserialize)]
+struct NewModuleKey {
+    id: String,
+    #[serde(default)]
+    name: String,
+}
+
+async fn module_key_new(State(app): State<Arc<App>>, Peer(peer, _): Peer, headers: HeaderMap, Json(b): Json<NewModuleKey>) -> Response {
+    try_resp!(csrf(&headers));
+    let a = try_resp!(staff(&app, &headers, peer));
+    done(app.node.new_module_key(&a, &b.id, &b.name).await)
+}
+
+async fn module_key_drop(State(app): State<Arc<App>>, Peer(peer, _): Peer, headers: HeaderMap, Json(b): Json<AccessId>) -> Response {
+    try_resp!(csrf(&headers));
+    let a = try_resp!(staff(&app, &headers, peer));
+    done(app.node.drop_module_key(&a, &b.id).await)
+}
+
+/// The module API's caller: a module key (the module by itself), or an osada token a program got
+/// for a person (the program for that person, delegated). Never a session cookie.
+fn module_caller(app: &App, headers: &HeaderMap, peer: IpAddr) -> Result<Actor, Response> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "a module key or a program's token (Authorization: Bearer)"))?;
+    if token.starts_with("osm_") {
+        return app.node.module_actor(token, &peer.to_string()).ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "not a module key"));
+    }
+    let (sub, client) = app.opts.hooks.as_ref().and_then(|h| h.oidc_access(token)).ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "not a token osada gave"))?;
+    let user = app.node.find_user(&sub).filter(|u| !u.disabled).ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "no such person"))?;
+    Ok(app.node.delegated_actor(user, &client, &peer.to_string()))
+}
+
+async fn m_whoami(State(app): State<Arc<App>>, Peer(peer, _): Peer, headers: HeaderMap) -> Response {
+    let a = try_resp!(module_caller(&app, &headers, peer));
+    ok(app.node.module_whoami(&a))
+}
+
+#[derive(Deserialize)]
+struct OuQuery {
+    ou: u64,
+}
+
+async fn m_users(State(app): State<Arc<App>>, Peer(peer, _): Peer, headers: HeaderMap, axum::extract::Query(q): axum::extract::Query<OuQuery>) -> Response {
+    let a = try_resp!(module_caller(&app, &headers, peer));
+    done(app.node.module_users(&a, OuId(q.ou)))
+}
+
+#[derive(Deserialize)]
+struct ModuleNewUser {
+    name: String,
+    #[serde(default)]
+    display: String,
+    ou: u64,
+    password: String,
+}
+
+async fn m_create_user(State(app): State<Arc<App>>, Peer(peer, _): Peer, headers: HeaderMap, Json(b): Json<ModuleNewUser>) -> Response {
+    let a = try_resp!(module_caller(&app, &headers, peer));
+    done(app.node.create_user(&a, &b.name, &b.display, OuId(b.ou), &b.password).await.map(|u| json!({ "id": u.id, "name": u.name })))
+}
+
+#[derive(Deserialize)]
+struct ModuleUserUpdate {
+    id: String,
+    #[serde(default)]
+    display: Option<String>,
+    #[serde(default)]
+    disabled: Option<bool>,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+async fn m_update_user(State(app): State<Arc<App>>, Peer(peer, _): Peer, headers: HeaderMap, Json(b): Json<ModuleUserUpdate>) -> Response {
+    let a = try_resp!(module_caller(&app, &headers, peer));
+    done(app.node.update_user(&a, &b.id, b.display, b.disabled, b.password, None).await)
+}
+
+#[derive(Deserialize)]
+struct ModuleMember {
+    group: String,
+    user: String,
+    member: bool,
+}
+
+async fn m_set_member(State(app): State<Arc<App>>, Peer(peer, _): Peer, headers: HeaderMap, Json(b): Json<ModuleMember>) -> Response {
+    let a = try_resp!(module_caller(&app, &headers, peer));
+    done(app.node.set_member(&a, &b.group, &b.user, b.member).await)
+}
+
 #[derive(Deserialize)]
 struct Revocation {
     scope: u64,
@@ -1577,6 +1745,10 @@ fn responses(v: &Value) -> BTreeMap<String, Value> {
 /// it, else asked of the node it runs on over the link. Osada's cookies stay here, cookies it
 /// sets are dropped, and a redirect to one of its own paths stays under
 /// /web/<site>/.
+async fn favicon() -> Response {
+    ([(header::CONTENT_TYPE, "image/svg+xml"), (header::CACHE_CONTROL, "public, max-age=86400")], FAVICON).into_response()
+}
+
 async fn web_site(State(app): State<Arc<App>>, Peer(ip, https): Peer, req: axum::extract::Request) -> Response {
     let path = req.uri().path().to_string();
     let rest = path.strip_prefix("/web/").unwrap_or("");

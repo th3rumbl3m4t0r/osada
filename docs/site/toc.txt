@@ -38,6 +38,7 @@ using/contacts
 using/mail
 using/offline
 using/webdav
+using/sync
 using/other-programs
 
 [Administration]
@@ -45,6 +46,7 @@ admin/index
 admin/nodes
 admin/certificates-dns
 admin/idp
+admin/permissions
 admin/files
 admin/backups
 admin/mail

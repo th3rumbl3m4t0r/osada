@@ -31,7 +31,9 @@ Expressions: `=`, `!=`, `<`, `>`, `<=`, `>=`, `and`, `or`, `not`, `contains`, `s
 `endswith`, `~=` (a regular expression), `in (…)`, `insubnet` / `incidr`. Aggregations such as
 `count()`, `dc(field)`, `sum`, `avg`, `min`, `max`. The time range comes from the page.
 
-A query becomes one SQLite query on a read-only connection, with limits on time and rows.
+A query becomes one SQLite query on a read-only connection, with limits on time and rows. A query
+has at most 8000 characters, and brackets, calls, `not` and minus nest at most 256 levels deep;
+long chains of `and`, `or` and `+` are fine.
 
 ## Typing it
 

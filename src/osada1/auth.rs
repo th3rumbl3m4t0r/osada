@@ -194,6 +194,11 @@ pub trait Bridge: Send + Sync {
         None
     }
 
+    /// The storage limit of a group's folder: its OU's (round 55, F7).
+    fn group_limit(&self, _gid: &str) -> Option<u64> {
+        None
+    }
+
     /// The cluster's nodes (id, name) for the nightly backup (Round 17).
     fn backup_nodes(&self) -> Vec<(String, String)> {
         Vec::new()

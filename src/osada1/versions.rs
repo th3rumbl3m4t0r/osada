@@ -430,7 +430,7 @@ async fn free_name(t: &Target, day: &str, dir: bool) -> Res<RelPath> {
 async fn put_file(app: &Arc<App>, t: &Target, src: &Sftp, from: &str, r: &Rec, to: &RelPath) -> Res<()> {
     let (_, f) = src.open(&RelPath::parse(from)?).await.map_err(remote)?;
     let replaces = t.backend.stat(to).await.ok().filter(|e| !e.is_dir).map_or(0, |e| e.size);
-    let w = quota::start(app, t.owner, t.mount, replaces, Some(r.0)).await?;
+    let w = quota::start_for(app, t, replaces, Some(r.0)).await?;
     let fault = Fault::default();
     let mut data = checked(Box::pin(ReaderStream::with_capacity(f, 256 * 1024)), r.3.clone(), fault.clone());
     if let Some(w) = &w {

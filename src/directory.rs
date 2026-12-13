@@ -215,6 +215,22 @@ pub enum DirOp {
     RevokeAccess { ids: Vec<String> },
     /// A user's mailbox set, changed or (None) taken away (D-U43).
     SetMailbox { id: String, mailbox: Option<Mailbox> },
+    /// A key a module acts with by itself (Round 52; kept in the root's directory).
+    ModuleKey { key: ModuleKey },
+    /// A module's key taken back.
+    DropModuleKey { id: String },
+}
+
+/// A module's key: its sha256 only (Round 52).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleKey {
+    pub id: String,
+    /// `module:<instance>` or `app:<client>`
+    pub module: String,
+    /// what it is for, as the administrator named it
+    pub name: String,
+    pub hash: String,
+    pub created: i64,
 }
 
 impl DirOp {
@@ -232,6 +248,8 @@ impl DirOp {
             DirOp::GrantAccess { .. } => "grant_access",
             DirOp::RevokeAccess { .. } => "revoke_access",
             DirOp::SetMailbox { .. } => "set_mailbox",
+            DirOp::ModuleKey { .. } => "module_key",
+            DirOp::DropModuleKey { .. } => "drop_module_key",
         }
     }
 
@@ -259,11 +277,13 @@ pub struct DirectoryState {
     /// Access to module instances, and by subject (user or group id).
     pub access: BTreeMap<String, Access>,
     pub access_of: BTreeMap<String, BTreeSet<String>>,
+    /// Modules' keys (Round 52), by id.
+    pub module_keys: BTreeMap<String, ModuleKey>,
 }
 
 fn subject_id(s: &Subject) -> &str {
     match s {
-        Subject::User { id } | Subject::Group { id } => id,
+        Subject::User { id } | Subject::Group { id } | Subject::Module { id } => id,
     }
 }
 
@@ -282,6 +302,8 @@ impl DirectoryState {
         let here = |s: &Subject| match s {
             Subject::User { id } => self.users.contains_key(id),
             Subject::Group { id } => self.groups.contains_key(id),
+            // a module's access is node control's, not the directory's
+            Subject::Module { .. } => false,
         };
         match op {
             DirOp::CreateUser { user } => {
@@ -334,17 +356,41 @@ impl DirectoryState {
                 }
             }
             DirOp::Grant { grant } => {
-                if rbac::role(&grant.role).is_none() {
+                if grant.role == rbac::CUSTOM {
+                    // Round 52: a module's permissions, one by one
+                    if grant.perms.is_empty() && grant.mode != rbac::Mode::Follow {
+                        return Err("a grant of no permission".into());
+                    }
+                } else if rbac::role(&grant.role).is_none() {
                     return Err(format!("no role {}", grant.role));
                 }
+                match &grant.subject {
+                    Subject::Module { id } if !rbac::module_id_ok(id) => return Err(format!("{id:?} is not a module")),
+                    Subject::Module { .. } if grant.role != rbac::CUSTOM => return Err("a module is given permissions, not roles".into()),
+                    Subject::User { .. } | Subject::Group { .. } if grant.role == rbac::CUSTOM || !grant.mode.is_own() => {
+                        return Err("people and groups are given roles".into())
+                    }
+                    _ => {}
+                }
                 if self.grants.contains_key(&grant.id)
-                    || self.grants.values().any(|g| g.role == grant.role && g.subject == grant.subject)
+                    || self.grants.values().any(|g| g.role == grant.role && g.subject == grant.subject && g.mode == grant.mode)
                 {
                     return Err("granted already".into());
                 }
             }
             DirOp::Revoke { id } => {
                 self.grants.get(id).ok_or("no such grant")?;
+            }
+            DirOp::ModuleKey { key } => {
+                if !rbac::module_id_ok(&key.module) {
+                    return Err(format!("{:?} is not a module", key.module));
+                }
+                if self.module_keys.contains_key(&key.id) || key.hash.len() != 64 || key.name.chars().count() > 100 {
+                    return Err("not a module key".into());
+                }
+            }
+            DirOp::DropModuleKey { id } => {
+                self.module_keys.get(id).ok_or("no such key")?;
             }
             DirOp::GrantAccess { list } => {
                 for a in list {
@@ -413,6 +459,12 @@ impl DirectoryState {
             }
             DirOp::Grant { grant } => {
                 self.grants.insert(grant.id.clone(), grant.clone());
+            }
+            DirOp::ModuleKey { key } => {
+                self.module_keys.insert(key.id.clone(), key.clone());
+            }
+            DirOp::DropModuleKey { id } => {
+                self.module_keys.remove(id);
             }
             DirOp::Revoke { id } => {
                 self.grants.remove(id);
@@ -735,7 +787,7 @@ mod tests {
         assert!(d.apply(OuId(1), &DirOp::CreateGroup { group: Group { id: "g2".into(), ..g.clone() } }).is_err());
         d.apply(OuId(1), &DirOp::SetMember { group: "g1".into(), user: "u1".into(), member: true }).unwrap();
         assert!(d.groups["g1"].members.contains("u1"));
-        let grant = Grant { id: "r1".into(), role: "auditor".into(), subject: Subject::Group { id: "g1".into() } };
+        let grant = Grant { id: "r1".into(), role: "auditor".into(), subject: Subject::Group { id: "g1".into() }, perms: vec![], mode: Default::default() };
         d.apply(OuId(1), &DirOp::Grant { grant: grant.clone() }).unwrap();
         assert!(d.apply(OuId(1), &DirOp::Grant { grant: Grant { id: "r2".into(), ..grant.clone() } }).is_err());
         assert!(d.apply(OuId(1), &DirOp::Grant { grant: Grant { id: "r3".into(), role: "god".into(), ..grant } }).is_err());

@@ -179,7 +179,14 @@ pub const AGGS: [&str; 20] = [
 struct Parser {
     t: Vec<Tok>,
     i: usize,
+    /// how deep the expression nests here: brackets, calls, `not`, a minus
+    depth: usize,
 }
+
+/// How deep an expression may nest (round 55, F5): a node's worker thread ran out of stack at
+/// about 1 180 levels of brackets or calls (2 MiB, release build); long `and`/`or`/`+` chains
+/// stay flat here and are fine up to the 8 000-character cap.
+pub const MAX_NEST: usize = 256;
 
 impl Parser {
     fn peek(&self, k: usize) -> Option<&Tok> {
@@ -245,11 +252,20 @@ impl Parser {
         Ok(v)
     }
 
+    fn deeper(&mut self) -> Res<()> {
+        self.depth += 1;
+        if self.depth > MAX_NEST {
+            return Err(format!("the query nests too deep (at most {MAX_NEST} levels)"));
+        }
+        Ok(())
+    }
     fn expr(&mut self) -> Res<Expr> {
+        self.deeper()?;
         let mut a = self.and()?;
         while self.accept_id("or") {
             a = Expr::Or(Box::new(a), Box::new(self.and()?));
         }
+        self.depth -= 1;
         Ok(a)
     }
     fn and(&mut self) -> Res<Expr> {
@@ -261,7 +277,10 @@ impl Parser {
     }
     fn not(&mut self) -> Res<Expr> {
         if self.accept_id("not") {
-            return Ok(Expr::Not(Box::new(self.not()?)));
+            self.deeper()?;
+            let e = Expr::Not(Box::new(self.not()?));
+            self.depth -= 1;
+            return Ok(e);
         }
         self.cmp()
     }
@@ -363,7 +382,12 @@ impl Parser {
                 self.expect_op(")")?;
                 Ok(e)
             }
-            Some(Tok::Op(o)) if o == "-" => Ok(Expr::Arith('-', Box::new(Expr::Lit(Lit::Int(0))), Box::new(self.atom()?))),
+            Some(Tok::Op(o)) if o == "-" => {
+                self.deeper()?;
+                let e = Expr::Arith('-', Box::new(Expr::Lit(Lit::Int(0))), Box::new(self.atom()?));
+                self.depth -= 1;
+                Ok(e)
+            }
             Some(Tok::Id(v)) => {
                 let lv = v.to_lowercase();
                 match lv.as_str() {
@@ -513,7 +537,7 @@ impl Parser {
 }
 
 pub fn parse(q: &str) -> Res<Vec<Stage>> {
-    let mut p = Parser { t: tokenize(q)?, i: 0 };
+    let mut p = Parser { t: tokenize(q)?, i: 0, depth: 0 };
     p.stages()
 }
 

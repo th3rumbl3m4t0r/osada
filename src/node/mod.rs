@@ -61,6 +61,7 @@ use crate::{
 };
 
 mod admin;
+mod modules;
 mod bulk;
 mod chat;
 mod expose;
@@ -84,7 +85,7 @@ pub use bulk::{Action as BulkAction, Job, Selection};
 pub use mailadmin::plan as mail_plan;
 pub use mailadmin::UPN_FALLBACK;
 
-pub use admin::{Actor, Cond, Cursor, LogPage, LogQuery, perm_name};
+pub use admin::{Actor, Cond, Cursor, LogPage, LogQuery, Via, perm_name};
 
 const TICK: Duration = Duration::from_millis(100);
 const VOTER_KEY: &[u8] = b"n/voter";
@@ -323,8 +324,30 @@ struct Inner {
     tickets: BTreeMap<String, Ticket>,
     /// The last TOTP step each user used (no code counts twice).
     totp_used: BTreeMap<String, u64>,
+    /// Wrong TOTP codes per user in the current 30-s step: at most three, then
+    /// the next code (round 55, F4; across sign-ins, not per ticket).
+    totp_wrong: BTreeMap<String, (u64, u32)>,
     writes: u64,
     ticks: u64,
+}
+
+/// Wrong TOTP codes a user may type in one 30-s step (round 55, F4).
+pub const TOTP_WRONG_PER_STEP: u32 = 3;
+pub const TOTP_WAIT: &str = "three wrong codes: wait for the next code (up to 30 s)";
+
+impl Inner {
+    /// The user typed three wrong codes in this TOTP step already.
+    fn totp_blocked(&self, user: &str) -> bool {
+        let step = now_ms() / 1000 / 30;
+        self.totp_wrong.get(user).is_some_and(|&(s, n)| s == step && n >= TOTP_WRONG_PER_STEP)
+    }
+
+    /// One more wrong code from the user in this step.
+    fn totp_wrong_code(&mut self, user: &str) {
+        let step = now_ms() / 1000 / 30;
+        self.totp_wrong.retain(|_, (s, _)| *s == step);
+        self.totp_wrong.entry(user.to_string()).or_insert((step, 0)).1 += 1;
+    }
 }
 
 impl Node {
@@ -352,6 +375,7 @@ impl Node {
             sessions,
             tickets: BTreeMap::new(),
             totp_used,
+            totp_wrong: BTreeMap::new(),
             writes: 0,
             ticks: 0,
         };
@@ -1086,10 +1110,17 @@ impl Node {
                     .ok_or("no TOTP for this account here")?,
             };
             let last = inner.totp_used.get(&t.user.id).copied();
+            if inner.totp_blocked(&t.user.id) {
+                // not checked at all: guessing gets three codes per step, whatever the tickets
+                let ev = json!({ "event": "sign_in_failed", "name": t.user.name, "user": t.user.id, "why": "TOTP: three wrong codes in this step", "addr": addr });
+                self.log_event(&mut inner, LogKind::Auth, Verbosity::Minimal, ev);
+                return Err(TOTP_WAIT.into());
+            }
             (t, secret, last)
         };
         let Some(step) = totp::check(&secret, typed, now_ms() / 1000, last) else {
             let mut inner = self.lock();
+            inner.totp_wrong_code(&t.user.id);
             let gone = match inner.tickets.get_mut(ticket) {
                 Some(x) => {
                     x.tries += 1;
@@ -1108,13 +1139,14 @@ impl Node {
             let mut inner = self.lock();
             inner.tickets.remove(ticket);
             inner.totp_used.insert(t.user.id.clone(), step);
+            inner.totp_wrong.remove(&t.user.id);
         }
         if let Some(s) = &t.enrol {
             self.store_totp(&t.user, Some(s), &format!("user:{}", t.user.name)).await?;
         }
         let (token, session) = self.open_session(&t.user, addr, &["pwd", "otp"], Some(step));
         if t.enrol.is_some() {
-            let actor = Actor { user: t.user.clone(), sid: session.sid.clone(), addr: addr.into() };
+            let actor = Actor { user: t.user.clone(), sid: session.sid.clone(), addr: addr.into(), via: None };
             self.log_auth_as(&actor, "totp_added", Verbosity::Minimal, json!({ "user": t.user.id, "name": t.user.name, "why": "set up at sign-in" }));
         }
         Ok((token, session))
@@ -1561,7 +1593,7 @@ mod tests {
         let (token, s) = a.sign_in("admin", &pw, "test").await.unwrap();
         let (_, admin) = a.session(&token).unwrap();
         assert!(!admin.admin && a.has_any_role(&admin) && s.sid.len() == 32);
-        let actor = Actor { user: admin.clone(), sid: s.sid.clone(), addr: "test".into() };
+        let actor = Actor { user: admin.clone(), sid: s.sid.clone(), addr: "test".into(), via: None };
         assert_eq!(a.sign_in("admin", "wrong", "test").await.unwrap_err(), "wrong user name or password");
         assert_eq!(a.sign_in("nobody", "wrong", "test").await.unwrap_err(), "wrong user name or password");
 
@@ -1654,7 +1686,7 @@ mod tests {
         // Roles: anna may read the logs of nobody; then of /, as an auditor.
         let anna = a.users().into_iter().find(|u| u.name == "anna").unwrap();
         assert!(a.query_logs(&anna, session("auth")).await.is_err());
-        let anna_actor = Actor { user: anna.clone(), sid: "x".into(), addr: "test".into() };
+        let anna_actor = Actor { user: anna.clone(), sid: "x".into(), addr: "test".into(), via: None };
         assert!(a.grant(&anna_actor, ROOT_OU, "auditor", crate::rbac::Subject::User { id: anna.id.clone() }).await.is_err());
         a.grant(&actor, ROOT_OU, "auditor", crate::rbac::Subject::User { id: anna.id.clone() }).await.unwrap();
         assert!(a.query_logs(&anna, session("auth")).await.is_ok());
@@ -1677,6 +1709,67 @@ mod tests {
         assert!(l.iter().all(|l| l.event["event"] == "sign_out" || l.event["name"].as_str().is_some_and(|n| n.contains("ann"))));
     }
 
+    /// Modules' permissions (Round 52): own with a key; for a person (Round 53): exactly the
+    /// person's, minus a cap, when the module follows them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn modules_own_and_delegated() {
+        use crate::rbac::Perm::*;
+        let dir = TempDir::new("modules");
+        let file = dir.path().join("first-admin");
+        let (a, _b, _) = two_nodes(Some(file.clone())).await;
+        until("the first admin", || file.exists()).await;
+        let pw = std::fs::read_to_string(&file).unwrap().lines().find_map(|l| l.strip_prefix("password: ")).unwrap().to_string();
+        let (token, s) = a.sign_in("admin", &pw, "test").await.unwrap();
+        let (_, admin) = a.session(&token).unwrap();
+        let actor = Actor { user: admin.clone(), sid: s.sid.clone(), addr: "test".into(), via: None };
+        let mut p = a.cluster_state().placement;
+        p.modules.insert("hr".into(), crate::placement::Module::new(Domain::Mail.into(), "HR sync", n("home")));
+        a.set_placement(&actor, p).await.unwrap();
+        until("the module", || a.module_known("module:hr")).await;
+        assert!(a.set_module_perms(&actor, "module:nothing", ROOT_OU, vec![DirectoryRead]).await.is_err());
+        a.set_module_perms(&actor, "module:hr", ROOT_OU, vec![DirectoryRead, DirectoryManage]).await.unwrap();
+
+        // by itself, with a key: users made, a password not
+        let key = a.new_module_key(&actor, "module:hr", "the HR system").await.unwrap();
+        let secret = key["key"].as_str().unwrap().to_string();
+        assert!(a.module_actor("osm_nothing", "x").is_none());
+        let m = a.module_actor(&secret, "x").unwrap();
+        let made = a.create_user(&m, "hans", "Hans", ROOT_OU, "a long password").await.unwrap();
+        assert!(a.update_user(&m, &made.id, None, None, Some("another long password".into()), None).await.is_err());
+        assert!(a.module_users(&m, ROOT_OU).unwrap()["users"].as_array().unwrap().iter().any(|u| u["name"] == "hans"));
+
+        // for anna: nothing while the module does not follow people; then exactly anna's, minus the cap
+        let anna = a.create_user(&actor, "anna", "Anna", ROOT_OU, "a long password").await.unwrap();
+        let d = a.delegated_actor(anna.clone(), "hr-portal", "x");
+        assert!(a.create_user(&d, "eve", "Eve", ROOT_OU, "a long password").await.is_err(), "the app does not act for people");
+        assert!(a.set_module_follow(&actor, "app:hr-portal", true, vec![]).await.is_err(), "no such program");
+        let d = Actor { via: Some(Via { module: "module:hr".into(), mode: crate::rbac::Mode::Follow }), ..d };
+        a.grant(&actor, ROOT_OU, "user-admin", crate::rbac::Subject::User { id: anna.id.clone() }).await.unwrap();
+        assert!(a.create_user(&d, "eve", "Eve", ROOT_OU, "a long password").await.is_err(), "module:hr does not follow anna yet");
+        a.set_module_follow(&actor, "module:hr", true, vec![PasswordSet]).await.unwrap();
+        a.create_user(&d, "eve", "Eve", ROOT_OU, "a long password").await.unwrap();
+        a.update_user(&d, &made.id, None, Some(true), None, None).await.unwrap();
+        assert!(a.update_user(&d, &made.id, None, None, Some("another long password".into()), None).await.is_err(), "password-set: anna has it, the cap takes it");
+        let mx = a.module_matrix(&admin, "module:hr", Some("anna")).unwrap();
+        assert_eq!(mx["follow"], json!({ "on": true, "cap": ["password-set"] }));
+        let root = mx["rows"].as_array().unwrap().iter().find(|r| r["ou"] == ROOT_OU.0).unwrap().clone();
+        assert_eq!(root["for_user"]["user_has"], json!(["directory-read", "directory-manage", "password-set", "account-lock"]));
+        assert_eq!(root["for_user"]["may"], json!(["directory-read", "directory-manage", "account-lock"]));
+        assert_eq!(root["own"].as_array().unwrap().len(), 2);
+        // saving own permissions leaves the switch alone; turning it off leaves nothing for anna
+        a.set_module_perms(&actor, "module:hr", ROOT_OU, vec![DirectoryRead, DirectoryManage]).await.unwrap();
+        assert_eq!(a.module_matrix(&admin, "module:hr", None).unwrap()["follow"]["on"], json!(true));
+        a.set_module_follow(&actor, "module:hr", false, vec![]).await.unwrap();
+        assert!(a.actor_perms(&d, ROOT_OU).is_empty());
+        // anna (no roles-grant) gives nothing; her own module actor cannot either
+        let anna_actor = Actor { user: anna.clone(), sid: "x".into(), addr: "test".into(), via: None };
+        assert!(a.set_module_perms(&anna_actor, "module:hr", ROOT_OU, vec![DirectoryRead]).await.is_err());
+        assert!(a.set_module_follow(&anna_actor, "module:hr", true, vec![]).await.is_err());
+        // the key taken back
+        a.drop_module_key(&actor, key["id"].as_str().unwrap()).await.unwrap();
+        assert!(a.module_actor(&secret, "x").is_none());
+    }
+
     /// Module instances, access, and mass updates by query (A24).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn access_and_mass_updates() {
@@ -1687,7 +1780,7 @@ mod tests {
         let pw = std::fs::read_to_string(&file).unwrap().lines().find_map(|l| l.strip_prefix("password: ")).unwrap().to_string();
         let (token, s) = a.sign_in("admin", &pw, "test").await.unwrap();
         let (_, admin) = a.session(&token).unwrap();
-        let actor = Actor { user: admin.clone(), sid: s.sid.clone(), addr: "test".into() };
+        let actor = Actor { user: admin.clone(), sid: s.sid.clone(), addr: "test".into(), via: None };
         for n in ["u1", "u2", "u3", "other"] {
             a.create_user(&actor, n, n, ROOT_OU, "a long password").await.unwrap();
         }
@@ -1746,7 +1839,7 @@ mod tests {
         let pw = std::fs::read_to_string(&file).unwrap().lines().find_map(|l| l.strip_prefix("password: ")).unwrap().to_string();
         let (token, s) = a.sign_in("admin", &pw, "test").await.unwrap();
         let (_, admin) = a.session(&token).unwrap();
-        let actor = Actor { user: admin.clone(), sid: s.sid.clone(), addr: "test".into() };
+        let actor = Actor { user: admin.clone(), sid: s.sid.clone(), addr: "test".into(), via: None };
         let mut p = a.cluster_state().placement;
         let staff = OuId(2);
         let mut ou = crate::placement::Ou::new("staff", Some(ROOT_OU));
@@ -1774,7 +1867,7 @@ mod tests {
         let (t2, s2) = a.sign_in_totp(&ticket, &now_code(&secret, 1), "test").await.unwrap();
         assert!(a.session(&t2).is_some());
         // It stays while the OU asks for it; an administrator can reset it.
-        let tom_actor = Actor { user: tom.clone(), sid: s2.sid.clone(), addr: "test".into() };
+        let tom_actor = Actor { user: tom.clone(), sid: s2.sid.clone(), addr: "test".into(), via: None };
         assert!(a.remove_totp(&tom_actor, &now_code(&secret, 1)).await.unwrap_err().contains("asks for a second factor"));
         a.reset_totp(&actor, &tom.id).await.unwrap();
         until("the TOTP gone", || a.has_totp(&tom) == Some(false)).await;
@@ -1799,14 +1892,14 @@ mod tests {
         let pw = std::fs::read_to_string(&file).unwrap().lines().find_map(|l| l.strip_prefix("password: ")).unwrap().to_string();
         let (token, s) = a.sign_in("admin", &pw, "test").await.unwrap();
         let (_, admin) = a.session(&token).unwrap();
-        let root = Actor { user: admin, sid: s.sid, addr: "test".into() };
+        let root = Actor { user: admin, sid: s.sid, addr: "test".into(), via: None };
         for n in ["anna", "ben", "cyril"] {
             a.create_user(&root, n, &n.to_uppercase(), ROOT_OU, "a long password").await.unwrap();
         }
         until("edge to know everyone", || b.users().len() == 4).await;
         let who = |name: &str| {
             let user = a.users().into_iter().find(|x| x.name == name).unwrap();
-            Actor { user, sid: String::new(), addr: "test".into() }
+            Actor { user, sid: String::new(), addr: "test".into(), via: None }
         };
         let (anna, ben, cyril) = (who("anna"), who("ben"), who("cyril"));
 
@@ -1906,11 +1999,11 @@ mod tests {
         let pw = std::fs::read_to_string(&file).unwrap().lines().find_map(|l| l.strip_prefix("password: ")).unwrap().to_string();
         let (token, s) = a.sign_in("admin", &pw, "test").await.unwrap();
         let (_, admin) = a.session(&token).unwrap();
-        let root = Actor { user: admin, sid: s.sid, addr: "test".into() };
+        let root = Actor { user: admin, sid: s.sid, addr: "test".into(), via: None };
         for n in ["anna", "ben"] {
             a.create_user(&root, n, n, ROOT_OU, "a long password").await.unwrap();
         }
-        let set = |v: Value| { let a = a.clone(); let root = Actor { user: root.user.clone(), sid: root.sid.clone(), addr: "test".into() }; async move { a.mail(&root, v).await } };
+        let set = |v: Value| { let a = a.clone(); let root = Actor { user: root.user.clone(), sid: root.sid.clone(), addr: "test".into(), via: None }; async move { a.mail(&root, v).await } };
         assert!(set(json!({ "op": "mailbox_set", "user": "anna" })).await.unwrap_err().contains("no mail instance"));
         let mut p = a.cluster_state().placement;
         p.modules.insert("mail".into(), crate::placement::Module::new(Domain::Mail.into(), "Mail", n("home")));
@@ -1977,7 +2070,7 @@ mod tests {
         let pw = std::fs::read_to_string(&file).unwrap().lines().find_map(|l| l.strip_prefix("password: ")).unwrap().to_string();
         let (token, s) = a.sign_in("admin", &pw, "test").await.unwrap();
         let (_, admin) = a.session(&token).unwrap();
-        let root = Actor { user: admin, sid: s.sid, addr: "test".into() };
+        let root = Actor { user: admin, sid: s.sid, addr: "test".into(), via: None };
         a.withdraw_key(&root, "edge").await.unwrap();
         assert!(a.cluster_state().withdrawn.contains(&mine.kid));
         for _ in 0..200 {
@@ -2013,7 +2106,7 @@ mod tests {
         let pw = std::fs::read_to_string(&file).unwrap().lines().find_map(|l| l.strip_prefix("password: ")).unwrap().to_string();
         let (token, s) = a.sign_in("admin", &pw, "test").await.unwrap();
         let (_, admin) = a.session(&token).unwrap();
-        let root = Actor { user: admin, sid: s.sid, addr: "test".into() };
+        let root = Actor { user: admin, sid: s.sid, addr: "test".into(), via: None };
         a.create_user(&root, "anna", "Anna", ROOT_OU, "a long password").await.unwrap();
         let secret = "s3cret-of-the-program";
         let client = crate::oidc::Client { secret_hash: Some(hex::encode(Sha256::digest(secret))), redirect_uris: vec!["https://app.example/cb".into()], users: vec![] };
@@ -2075,7 +2168,7 @@ mod tests {
         assert!(e.2 != "that node does not sign for the account", "{e:?}");
         // a new password: the earlier grant is revoked
         tokio::time::sleep(Duration::from_millis(1100)).await;
-        a.change_password(&Actor { user: anna.clone(), sid: String::new(), addr: "test".into() }, "a long password", "another long password").await.unwrap();
+        a.change_password(&Actor { user: anna.clone(), sid: String::new(), addr: "test".into(), via: None }, "a long password", "another long password").await.unwrap();
         let e = pa.token(&a, iss, Some(&basic), &rr).unwrap_err();
         assert_eq!(e.2, "signed out since; sign in again", "{e:?}");
     }

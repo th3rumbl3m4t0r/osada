@@ -366,6 +366,9 @@ function viewer(src) {
   // a part's view (PART_VIEWS), and the parts it holds
   let media = null, shown = null, gone = false;
   const parts = holder();
+  // Round 54: showing the file anew when it has changed (viewPage asks every 5 s); null: not here
+  let again = null;
+  const fresh = ver => src.raw + (src.raw.includes('?') ? '&' : '?') + 'v=' + encodeURIComponent(ver);
 
   function note(msg) { return h('div', { class: 'viewer-note dim', text: msg }); }
 
@@ -397,11 +400,16 @@ function viewer(src) {
     img.addEventListener('click', () => el.classList.toggle('actual'));
     img.addEventListener('error', () => { if (offline()) img.replaceWith(note(tx('not kept on this device'))); });
     el.appendChild(img);
+    // the new picture takes the old one's place once loaded: no blink
+    again = ver => new Promise(ok => { const n = new Image(); n.onload = n.onerror = () => { img.src = n.src; ok(); }; n.src = fresh(ver); });
   } else if (kind === 'pdf') {
-    el.appendChild(h('iframe', { src: src.raw, title: src.name }));
+    const fr = h('iframe', { src: src.raw, title: src.name });
+    el.appendChild(fr);
+    again = async ver => { fr.src = fresh(ver); };
   } else if (kind === 'md' && src.md) {
     const body = h('div', { class: 'md-body' }, note(tx('rendering…')));
     el.appendChild(body);
+    again = () => src.md().then(html => { const t = el.scrollTop; body.innerHTML = html; el.scrollTop = t; });
     src.md().then(html => { body.innerHTML = html; }, e => {
       if (!offline()) { clear(body).appendChild(note(txErr(e.message))); return; }
       // rendering needs home: the text as it is
@@ -418,9 +426,26 @@ function viewer(src) {
     parts.hold(typeof pv.part === 'function' ? pv.part(src.name) : pv.part)
       .then(x => pv.show(x, host, src))
       .then(v => { if (gone) v.destroy(); else shown = v; }, e => { if (!gone) clear(host).appendChild(note(txErr(e.message))); });
+    // the part's view made again in its place; where its scrolled parts were, kept by their class
+    again = async () => {
+      const at = [...host.querySelectorAll('*')].filter(n => n.scrollTop || n.scrollLeft).map(n => [n.className, n.scrollTop, n.scrollLeft]);
+      const x = await parts.hold(typeof pv.part === 'function' ? pv.part(src.name) : pv.part);
+      if (gone) return;
+      if (shown) { shown.destroy(); shown = null; }
+      clear(host);
+      const v = await pv.show(x, host, src);
+      if (gone) { v.destroy(); return; }
+      shown = v;
+      await new Promise(r => requestAnimationFrame(r));
+      for (const [cls, top, left] of at) {
+        const n = typeof cls === 'string' && cls ? host.querySelector('.' + cls.trim().split(/\s+/).map(c => CSS.escape(c)).join('.')) : null;
+        if (n) { n.scrollTop = top; n.scrollLeft = left; }
+      }
+    };
   } else if (kind === 'text' || kind === 'md') {
     const pre = h('pre', { class: 'text-view' }, note(tx('loading…')));
     el.appendChild(pre);
+    again = () => fetchText(src.raw, TEXT_MAX).then(r => { const t = el.scrollTop; pre.textContent = r.text; el.scrollTop = t; });
     fetchFile(src.raw, { cache: 'no-store', headers: { range: 'bytes=0-' + (TEXT_MAX - 1) } })
       .then(r => r.text())
       .then(t => {
@@ -447,6 +472,9 @@ function viewer(src) {
     dirty: () => !!(shown && shown.dirty && shown.dirty()),
     save: () => (shown && shown.save ? shown.save() : Promise.resolve()),
     pop: () => !!(shown && shown.pop && shown.pop()),
+    // Round 54: can it show a changed file anew, and do it (ver: anything new for each version)
+    follows: !!again,
+    again: ver => (again && !gone ? again(ver) : Promise.resolve()),
     destroy() {
       if (media) { media.pause(); media.removeAttribute('src'); media.load(); }
       blobs.forEach(u => URL.revokeObjectURL(u));

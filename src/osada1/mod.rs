@@ -41,6 +41,7 @@ pub mod stores;
 pub mod sync;
 pub mod texts;
 pub mod themes;
+pub mod webmail;
 pub mod tls;
 pub mod users;
 pub mod versions;
@@ -221,7 +222,7 @@ async fn guard(req: Request, next: Next) -> Response {
     let path = req.uri().path();
     let api = path.starts_with("/api/");
     // an editor's goodbye is a beacon, which carries no header (edits.rs)
-    let keyed = path == "/api/v1" || path.starts_with("/api/v1/") || path.starts_with("/api/mail/") || path == "/api/edit/close";
+    let keyed = path == "/api/v1" || path.starts_with("/api/v1/") || path.starts_with("/api/mail/") || path.starts_with("/api/module/") || path == "/api/edit/close";
     if !safe && api && !keyed && !req.headers().contains_key("x-shelf") {
         return AppError::new(StatusCode::FORBIDDEN, "missing X-Shelf header").into_response();
     }
@@ -446,6 +447,7 @@ pub async fn run(mut app: App, extra: Option<Extra>) -> anyhow::Result<()> {
         .merge(apptab::routes())
         .merge(wiki::routes())
         .merge(themes::routes())
+        .merge(webmail::routes())
         .merge(public::routes())
         .merge(assets::routes());
     if let Some(extra) = extra {

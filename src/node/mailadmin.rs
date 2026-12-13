@@ -174,7 +174,7 @@ impl Node {
             _ => {}
         }
         let perm = match op["op"].as_str() {
-            Some("state") => Perm::DirectoryRead,
+            Some("state" | "settings") => Perm::DirectoryRead,
             Some("quota") => Perm::DirectoryManage,
             _ => Perm::ClusterManage,
         };

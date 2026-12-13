@@ -155,6 +155,13 @@ try:
     check("admin → web shows /web/zetaoffice/ (the office suite)", b.wait("document.body.textContent.includes('/web/zetaoffice/') && document.body.textContent.includes('(the office suite)')", 15), b.text()[:400])
     b.js("[...document.querySelectorAll('button')].find(x => x.textContent === 'add a site').click()")
     check("a site's card: at /web/, the office suite, headers", b.wait("!!document.getElementById('site-under-web') && !!document.getElementById('site-office') && document.querySelector('.modal').textContent.includes('headers its answers carry')", 5))
+    # round 55 (F1): turning /web/ on says what it costs, and advises a host name of its own
+    check("the /web/ warning is hidden while /web/ is off", b.js("document.getElementById('site-under-web-warn').hidden") is True)
+    b.js("document.querySelector('#site-under-web input').click()")
+    check("turning /web/ on shows the warning", b.wait("(() => { const w = document.getElementById('site-under-web-warn'); return !w.hidden && w.offsetHeight > 0 && w.textContent.includes('host name of its own') && w.textContent.includes('takeover'); })()", 5),
+          b.js("document.getElementById('site-under-web-warn').outerHTML"))
+    b.js("document.querySelector('#site-under-web input').click()")
+    check("and off again hides it", b.js("document.getElementById('site-under-web-warn').hidden") is True)
     b.js("[...document.querySelectorAll('.modal button')].find(x => x.textContent === 'cancel').click()")
     # the office suite: "open in office" for a document, LibreOffice opens it, saving writes it back
     r = b.js("fetch('/api/me').then(r => r.json()).then(m => m.office)")

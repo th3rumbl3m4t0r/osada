@@ -162,7 +162,8 @@ function shareDialog(loc, path, name) {
       c.links ? h('div', { class: 'row' }, h('span', { class: 'dim', text: tx('expires after') }), days, h('span', { class: 'dim', text: tx('days') }), mk)
         : h('div', { class: lrows.length ? 'bad' : 'dim', text: tx('{level}: no public links', { level: tx(CLASS_LABEL[c.class]) }) + (lrows.length ? ' · ' + tx('the links above do not work') : '') }),
       h('div', { class: 'lbl gap', text: tx('everyone on this instance (never other instances)') }), everyone];
-    if (it.dir) {
+    // keys keep a home or a mount, not a group folder (round 55)
+    if (it.dir && !loc.startsWith('g')) {
       const krows = keyRows(allKeys.filter(k => k.loc === loc && k.path === it.path), load, false);
       const kname = h('input', { type: 'text', placeholder: tx('what uses it, e.g. backup script'), maxlength: 60 });
       const kwrite = h('input', { type: 'checkbox' });

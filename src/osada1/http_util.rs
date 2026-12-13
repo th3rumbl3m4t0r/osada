@@ -16,7 +16,7 @@ use crate::osada1::{
 
 /// Raw files are served from the app's origin, so anything that could run
 /// script is either downgraded to text/plain or sandboxed.
-const SANDBOX: &str = "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'";
+pub const SANDBOX: &str = "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'";
 
 /// (content type, sandbox it?)
 pub fn content_type(name: &str) -> (String, bool) {

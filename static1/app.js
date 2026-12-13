@@ -77,6 +77,10 @@ function lockTag(l) {
 }
 /* osada desktop (Round 40): the page in its window can hand a file to it, which opens it as its
    settings say: in osada, in a program, or as the system does */
+/* Round 54: a phone (or a touch screen): the files' list has the screen, what can be done with a
+   file comes once one is picked, the places start folded */
+const PHONE = '(max-width: 760px), (pointer: coarse)';
+function isPhone() { return !!(window.matchMedia && matchMedia(PHONE).matches); }
 function desktopApp() { return window.OsadaDesktop && typeof window.OsadaDesktop.open === 'function' ? window.OsadaDesktop : null; }
 function openOnComputer(loc, path, name, more) {
   const d = desktopApp();
@@ -144,6 +148,7 @@ const ROUTES = [
   [/^\/search$/, () => searchPage()],
   [/^\/links$/, () => linksPage()],
   [/^\/apptab$/, () => apptabPage('apptab')],
+  [/^\/mail$/, () => mailPage()],
   [/^\/proxy\/([a-z][a-z0-9-]*)$/, m => apptabPage(m[1])],
   [/^\/settings$/, (m, parts) => parts.hold('settings').then(x => x.settingsPage())],
   // inside osada 0.2 the admin page is one, at /admin (D-U14)
@@ -262,7 +267,9 @@ function paintTop() {
   }
   for (const [name, href] of NAV) {
     if (name === 'maildot') {
-      if (S.me.maildot) nav.appendChild(h('a', { href: S.me.maildot, text: 'maildot', target: '_blank', rel: 'noopener', 'data-sec': name }));
+      // Round 51: osada's own /mail (webmail.rs) is a page here; a webmail elsewhere opens a tab
+      if (S.me.maildot) nav.appendChild(S.me.maildot.startsWith('/') ? h('a', { href: S.me.maildot, text: 'mail', 'data-sec': 'mail' })
+        : h('a', { href: S.me.maildot, text: 'maildot', target: '_blank', rel: 'noopener', 'data-sec': name }));
       continue;
     }
     // inside osada 0.2: a tab for every proxy module this account may use (apptab is one)
@@ -334,7 +341,12 @@ function loginPage() {
   const signin = document.documentElement.dataset.signin;
   if (signin) { location.replace(signin + location.search); return { el: h('div'), title: tx('log in') }; }
   const q = new URLSearchParams(location.search);
-  const next = q.get('next') || '/files/home/';
+  // only this site (round 55): no control characters or backslashes, same origin once parsed
+  const asked = q.get('next') || '';
+  let next = '/files/home/';
+  if (asked.startsWith('/') && !/[\u0000-\u001f\u007f\\]/.test(asked)) {
+    try { const u = new URL(asked, location.origin); if (u.origin === location.origin) next = u.pathname + u.search + u.hash; } catch { /* the default */ }
+  }
   // a sign-in for another program (oidc.rs): the server finishes it, after the login
   const oidc = next.startsWith('/oidc/');
   const to = oidc && /^[a-z0-9][a-z0-9._-]{0,31}$/.test(q.get('to') || '') ? q.get('to') : null;
@@ -431,13 +443,15 @@ function placesBox(places, loc) {
     box.classList.toggle('shaded', shaded);
     fold.textContent = shaded ? '[+]' : '[-]';
   };
-  set(localStorage.getItem('osada.places') === '0');
+  // on a phone they start folded on every page (one line over the list); unfolding is for picking
+  // a place, and is not kept
+  set(isPhone() || localStorage.getItem('osada.places') === '0');
   const bar = box.querySelector('.titlebar');
   bar.title = tx('fold / unfold the places');
   bar.addEventListener('click', () => {
     const shaded = !box.classList.contains('shaded');
     set(shaded);
-    localStorage.setItem('osada.places', shaded ? '0' : '1');
+    if (!isPhone()) localStorage.setItem('osada.places', shaded ? '0' : '1');
   });
   return box;
 }
@@ -476,7 +490,8 @@ class FilesView {
     this.path = path;
     this.ls = ls;
     this.write = ls.write && !offline();
-    this.owner = ls.owner && !offline();
+    // what is shared with you or with everyone ends there (round 55): not shared on from it
+    this.owner = ls.owner && !offline() && !/^[se]/.test(loc);
     this.kept = kept;
     try { this.sort = JSON.parse(localStorage.getItem('osada.sort')) || { k: 'name', d: false }; } catch (e) { this.sort = { k: 'name', d: false }; }
     this.sel = new Set();
@@ -497,7 +512,7 @@ class FilesView {
       el: this.el, cls: 'fill', title: (this.loc === 'home' ? tx('home') : this.ls.root_name) + (this.path === '/' ? '' : this.path),
       key: e => this.key(e),
       onUploaded: (loc, p) => { if (loc === this.loc && p.startsWith(this.path === '/' ? '/' : this.path + '/')) { this.soon(); if (views) views.again(); } },
-      destroy: () => { clearTimeout(this.timer); if (views) views.stop(); },
+      destroy: () => { clearTimeout(this.timer); if (views) views.stop(); if (this.mq) this.mq.removeEventListener('change', this.onMq); },
       shown: () => { this.upd(); this.wrap.focus(); },
     };
   }
@@ -534,8 +549,13 @@ class FilesView {
       if (e.key === 'Escape') { this.filterIn.value = ''; this.filter = ''; this.render(); this.paint(); this.wrap.focus(); }
       else if (e.key === 'ArrowDown' || e.key === 'Enter') { e.preventDefault(); this.wrap.focus(); if (this.view.length && this.cur < 0) this.moveTo(0); }
     });
-    const bar = h('div', { class: 'toolbar' }, this.bUp, this.bUpDir, this.newSel, h('span', { class: 'sep' }),
-      this.bOpen, this.bOffice, this.bEdit, this.bDl, this.bRen, this.bMove, this.bShare, this.bClass, this.bVer, this.bDel, h('span', { class: 'spacer' }), this.filterIn);
+    // what can be done with what is picked: in the toolbar; on a phone (Round 54) in a bar under the
+    // list once something is picked, only what can be done (the list gives way from below)
+    this.acts = h('span', { class: 'acts' }, h('span', { class: 'sep' }),
+      this.bOpen, this.bOffice, this.bEdit, this.bDl, this.bRen, this.bMove, this.bShare, this.bClass, this.bVer, this.bDel);
+    const bar = h('div', { class: 'toolbar' }, this.bUp, this.bUpDir, this.newSel, this.acts, h('span', { class: 'spacer' }), this.filterIn);
+    this.bar = bar;
+    this.selbar = h('div', { class: 'toolbar selbar' });
 
     const th = (k, label, cls) => {
       const el = h('th', { class: cls || null, text: tx(label), title: tx('sort') });
@@ -548,7 +568,8 @@ class FilesView {
       el.dataset.k = k;
       return el;
     };
-    this.thead = h('thead', {}, h('tr', {}, th('name', 'name', 'nm'), th('size', 'size', 'sz'), th('mtime', 'modified', 'tm')));
+    this.ths = { nm: th('name', 'name', 'nm'), sz: th('size', 'size', 'sz'), tm: th('mtime', 'modified', 'tm') };
+    this.thead = h('thead', {}, h('tr', {}, this.ths.nm, this.ths.sz, this.ths.tm));
     this.tbody = h('tbody');
     this.empty = h('div', { class: 'empty dim' });
     this.wrap = h('div', { class: 'listwrap', tabindex: '0' }, h('table', { class: 'x11 files' }, this.thead, this.tbody), this.empty);
@@ -599,7 +620,13 @@ class FilesView {
     const fw = h('section', { class: 'win filewin' },
       h('div', { class: 'titlebar' }, h('span', { class: 'grip', text: '::' }), crumbs(this.loc, this.ls.root_name, this.path), classTag(this.ls.class),
         this.write ? null : h('span', { class: 'tag', text: offline() ? tx('offline') : tx('read only') })),
-      bar, this.wrap, this.drop);
+      bar, this.wrap, this.selbar, this.drop);
+    this.fw = fw;
+    this.phone = null;
+    this.mq = window.matchMedia ? matchMedia(PHONE) : null;
+    this.onMq = () => this.layout();
+    if (this.mq) this.mq.addEventListener('change', this.onMq);
+    this.layout(true);
     fw.addEventListener('dragover', e => {
       if (!hasFiles(e)) return;
       e.preventDefault();
@@ -615,6 +642,19 @@ class FilesView {
       droppedFiles(e.dataTransfer).then(list => upload(this.loc, this.path, list), fail);
     });
     this.el = h('div', { class: 'files-layout' }, placesBox(places, this.loc), fw);
+  }
+
+  /* a phone or not (Round 54): where the actions are, the size at the right edge (after modified,
+     where that shows) */
+  layout(first) {
+    const phone = isPhone();
+    if (phone === this.phone) return;
+    this.phone = phone;
+    this.fw.classList.toggle('phone', phone);
+    if (phone) this.selbar.appendChild(this.acts);
+    else this.bar.insertBefore(this.acts, this.bar.querySelector(':scope > .spacer'));
+    this.thead.firstChild.replaceChildren(...(phone ? [this.ths.nm, this.ths.tm, this.ths.sz] : [this.ths.nm, this.ths.sz, this.ths.tm]));
+    if (!first) { this.render(); this.paint(); }
   }
 
   setEntries(entries, focus) {
@@ -659,8 +699,10 @@ class FilesView {
           e.shared ? h('span', { class: 'tag', text: tx('shared'), title: tx('shared with users') }) : null,
           e.linked ? h('span', { class: 'tag', text: tx('link'), title: tx('has a public link') }) : null,
           lockTag(e.lock), classTag(e.class)),
-        h('td', { class: 'sz', text: e.dir && !e.du ? '' : fmtSize(e.size) }),
-        h('td', { class: 'tm', text: fmtTime(e.mtime) }));
+        ...(() => {
+          const sz = h('td', { class: 'sz', text: e.dir && !e.du ? '' : fmtSize(e.size) }), tm = h('td', { class: 'tm', text: fmtTime(e.mtime) });
+          return this.phone ? [tm, sz] : [sz, tm];
+        })());
     });
     const up = splitPath(this.path).length
       ? [h('tr', { 'data-i': -1, class: 'up' }, h('td', { class: 'nm' }, h('a', { href: U.files(this.loc, parentPath(this.path)), text: '../', title: tx('up (backspace)') })), h('td'), h('td'))]
@@ -700,6 +742,10 @@ class FilesView {
     this.bClass.disabled = !one || offline();
     this.bVer.disabled = s.length > 1;
     this.bVer.title = one ? tx('earlier versions of {name}, from the backups', { name: one.name }) : tx('earlier versions of this folder, from the backups (deleted files too)');
+    const picked = this.fw.classList.contains('picked');
+    this.fw.classList.toggle('picked', s.length > 0);
+    // the bar coming under the list: the row just picked stays in sight
+    if (this.phone && !picked && s.length && this.rows[this.cur]) this.rows[this.cur].scrollIntoView({ block: 'nearest' });
     const dirs = this.view.filter(e => e.dir).length, files = this.view.length - dirs;
     // folders count once their size is in
     const size = list => fmtSize(list.reduce((a, e) => a + (e.dir && !e.du ? 0 : e.size), 0));
@@ -939,6 +985,23 @@ function pickFolder(loc, start, title, exclude) {
     buttons: [{ label: tx('cancel'), value: null }, { label: tx('move here'), primary: true, value: () => cur }],
     opened: () => load(start),
   });
+}
+
+/* ---- mail: the webmail (maildot) inside osada (Round 51, src/osada1/webmail.rs) ---- */
+// maildot runs in a frame of its own at /mail/app/, signs in at osada (no second password) and
+// speaks to the mail server through osada (/mail/srv/); the frame keeps it apart from osada's page
+async function mailPage() {
+  if (!S.me.maildot || !S.me.maildot.startsWith('/')) {
+    if (S.me.maildot) { window.open(S.me.maildot, '_blank', 'noopener'); return { redirect: '/' }; }
+    throw new Error(tx('you have no mailbox here'));
+  }
+  if (offline()) throw new Error(tx('read only while osada at home is not reachable'));
+  const frame = h('iframe', { class: 'mv-frame', id: 'mail-frame', src: '/mail/app/', title: 'mail', allow: 'clipboard-write; fullscreen' });
+  const out = h('a', { class: 'btn-link', href: '/mail/app/', target: '_blank', rel: 'noopener', text: tx('open in a new tab') });
+  const el = h('section', { class: 'win viewwin mv-win' },
+    h('div', { class: 'titlebar' }, h('span', { class: 'grip', text: '::' }), h('span', { text: 'mail' }), h('span', { class: 'spacer' }), out),
+    frame);
+  return { el, cls: 'fill mv', title: 'mail' };
 }
 
 /* ---- apptab: apps1's apps in a frame (src/apptab.rs) ---- */
@@ -1219,6 +1282,28 @@ async function viewPage(loc, path) {
       h('a', { class: 'btn-link', href: U.raw(loc, path) + '?dl=1', download: '', text: tx('download') }),
       h('a', { class: 'btn-link', href: back, text: tx('close'), title: tx('close (esc)') })),
     v.el);
+  // Round 54: a file only looked at follows what others change in it. Every 5 s, while the tab is
+  // in view, its listing is asked again; a new size or time shows it anew (viewer's again(), where
+  // it was scrolled to). Not a video or a sound (it would start over), nor the office's view (it
+  // hears the file's edits itself, officeview.js)
+  let seen = JSON.stringify([ls.file.size, ls.file.mtime, ls.file.etag, ls.file.nanos]), timer = 0, stopped = false;
+  const look = async () => {
+    timer = 0;
+    if (stopped) return;
+    if (document.visibilityState === 'visible' && !offline() && !v.dirty()) {
+      try {
+        const f = (await api('GET', U.ls(loc, path))).file;
+        const now = f && JSON.stringify([f.size, f.mtime, f.etag, f.nanos]);
+        if (f && now !== seen && !stopped) {
+          seen = now;
+          await v.again(f.mtime + '-' + f.size);
+          if (!stopped && S.page && S.page.el === el) setStatus(tx('{size}, modified {time}', { size: fmtSize(f.size), time: fmtTime(f.mtime) }));
+        }
+      } catch (e) { /* gone or away: the next look */ }
+    }
+    if (!stopped) timer = setTimeout(look, 5000);
+  };
+  if (v.follows && !offline()) timer = setTimeout(look, 5000);
   return {
     el, cls: 'fill', title: name,
     status: tx('{size}, modified {time}', { size: fmtSize(ls.file.size), time: fmtTime(ls.file.mtime) }),
@@ -1229,7 +1314,7 @@ async function viewPage(loc, path) {
     dirty: () => v.dirty(),
     save: () => v.save(),
     pop: () => v.pop(),
-    destroy: () => v.destroy(),
+    destroy: () => { stopped = true; clearTimeout(timer); v.destroy(); },
     key: e => {
       if (isTyping(e) || e.ctrlKey || e.metaKey || e.altKey) return false;
       const media = e.target instanceof HTMLMediaElement;

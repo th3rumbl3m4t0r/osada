@@ -175,9 +175,14 @@ let me = null;
 const FILES = document.documentElement.dataset.files === '1';
 
 // where to go after signing in (?next=, from the files pages or another program's sign-in): only this site
+// (round 55: browsers drop tabs and line breaks, "/\t/evil" is "//evil"; so: no control
+// characters or backslashes, and the parsed address must be this origin)
 function nextUrl() {
   const n = new URLSearchParams(location.search).get('next');
-  return n && n.startsWith('/') && !n.startsWith('//') && !n.startsWith('/\\') ? n : null;
+  if (!n || !n.startsWith('/') || /[\u0000-\u001f\u007f\\]/.test(n)) return null;
+  let u;
+  try { u = new URL(n, location.origin); } catch { return null; }
+  return u.origin === location.origin ? u.pathname + u.search + u.hash : null;
 }
 
 // osada 0.1's view of the account (its /api/me): the apps, storage, its admin flag
@@ -1228,6 +1233,120 @@ async function savePlacement() {
   }
 }
 
+/// Modules' permissions (Round 52, src/node/modules.rs): for each module (an instance of node
+/// control, or a program signing in with osada) a matrix of the OU tree against the permissions.
+/// A cell: what the module may do there by itself (with a key), ✓ given there, ↓ from above (where
+/// from in its title). Round 53: acting for a signed-in person is one switch per module, with an
+/// optional cap; "for a person" shows OU by OU what that person has and what the module gets.
+function permissionsTab() {
+  const box = h('div', { id: 'perm-box' }, win('permissions of modules', h('p', { class: 'dim' }, 'loading…')));
+  const q = new URLSearchParams(location.search);
+  let mods = null, cur = q.get('m'), who = q.get('user') || '', shown = null;
+  const go = () => history.replaceState(null, '', `/admin/permissions?m=${encodeURIComponent(cur || '')}${who ? '&user=' + encodeURIComponent(who) : ''}`);
+  async function load() {
+    try { mods = await api('GET', '/api/admin/modules'); } catch (e) { box.replaceChildren(win('permissions of modules', h('p', { class: 'bad' }, e.message))); return; }
+    if (!cur || !mods.modules.some(m => m.id === cur)) cur = (mods.modules[0] || {}).id || null;
+    draw();
+  }
+  async function draw() {
+    if (!cur) {
+      box.replaceChildren(win('permissions of modules', h('p', { class: 'dim' }, 'No modules yet: module instances (modules) and programs signing in with osada (sign-in for apps) show here.')));
+      return;
+    }
+    let mx;
+    try { mx = await api('GET', `/api/admin/modules/matrix?id=${encodeURIComponent(cur)}&user=${encodeURIComponent(who)}`); }
+    catch (e) { status(e.message, 'bad'); if (who) { who = ''; go(); return draw(); } return; }
+    const m = mods.modules.find(x => x.id === cur);
+    const perms = mods.perms.map(p => p.name);
+    const depth = Object.fromEntries(mods.ous.map(o => [o.id, o.depth]));
+    const byPath = (a, b) => (a.path || '/').localeCompare(b.path || '/');
+    const list = h('div', { class: 'perm-mods' }, mods.modules.map(x => h('a', {
+      href: '#', class: x.id === cur ? 'on' : null, 'data-module': x.id,
+      onclick: e => { e.preventDefault(); cur = x.id; shown = null; go(); draw(); },
+    }, h('b', {}, x.title), h('br'), h('span', { class: 'dim' }, `${x.id}${x.kind === 'gone' ? ' · gone' : ''}${x.grants ? ` · ${x.grants} grant${x.grants > 1 ? 's' : ''}` : ''}${x.follows ? ' · acts for people' : ''}`))));
+    const from = (arr, p) => { const o = arr.find(o => o.perm === p); return o ? `${o.from || '/'} (grant ${o.grant})` : ''; };
+    // what someone has, shortly: everything is "admin"; a role's set by its name is not guessed
+    const summ = arr => !arr.length ? '–' : arr.length === perms.length ? 'admin (all)' : arr.join(', ');
+
+    // 1. by itself (own): set OU by OU, reaches the OUs below
+    function row(r) {
+      const own = new Set(r.own.map(o => o.perm)), hOwn = new Set(r.here.own);
+      const tr = h('tr', { 'data-ou': r.ou });
+      const cells = perms.map(p => {
+        const cb = h('input', { type: 'checkbox', 'data-perm': p, checked: hOwn.has(p), 'aria-label': `${p} in ${r.path || '/'}` });
+        cb.addEventListener('change', () => tr.classList.add('dirty'));
+        const eff = own.has(p) ? (hOwn.has(p) ? '✓' : '↓') : '';
+        return h('td', { class: own.has(p) ? 'perm-on' : null, title: own.has(p) ? 'from ' + from(r.own, p) : null }, cb, h('span', { class: 'perm-eff', 'data-eff': p }, eff));
+      });
+      const old = (r.old_delegated || []).length ? h('div', { class: 'perm-old' }, `old delegated grant here: ${r.old_delegated.join(', ')}. It no longer counts; save the row to clear it.`) : null;
+      const save = h('button', { type: 'button', class: 'perm-save', onclick: async () => {
+        const body = { id: cur, ou: r.ou, own: [...tr.querySelectorAll('input[data-perm]')].filter(c => c.checked).map(c => c.dataset.perm) };
+        try { await api('POST', '/api/admin/modules/perms', body); status(`${m.title} in ${r.path || '/'}: saved`, 'ok'); load(); }
+        catch (e) { status(e.message, 'bad'); }
+      } }, 'save');
+      tr.append(h('td', { class: 'perm-ou', style: `padding-left: ${6 + (depth[r.ou] || 0) * 14}px` }, r.path || '/', old), ...cells, h('td', {}, save));
+      return tr;
+    }
+    const table = h('div', { class: 'perm-wrap' }, h('table', { class: 'grid perm-matrix', id: 'perm-matrix' },
+      h('thead', {}, h('tr', {}, h('th', {}, 'OU'), perms.map(p => h('th', {}, p)), h('th', {}))),
+      h('tbody', {}, [...mx.rows].sort(byPath).map(row))));
+
+    // 2. for the signed-in person: one switch, optionally a cap
+    const f = mx.follow || { on: false, cap: [] };
+    const acts = h('input', { type: 'checkbox', id: 'perm-acts', checked: f.on });
+    const capBox = h('div', { class: 'perm-cap' }, h('span', { class: 'dim' }, 'cap (optional), never, anywhere:'),
+      perms.map(p => h('label', {}, h('input', { type: 'checkbox', 'data-cap': p, checked: f.cap.includes(p) }), ` ${p}`)));
+    const followSave = h('button', { type: 'button', id: 'perm-follow-save', onclick: async () => {
+      const cap = [...capBox.querySelectorAll('input[data-cap]')].filter(c => c.checked).map(c => c.dataset.cap);
+      try { await api('POST', '/api/admin/modules/follow', { id: cur, on: acts.checked, cap }); status(`${m.title}: ${acts.checked ? 'acts for the signed-in person' : 'does not act for people'}`, 'ok'); load(); }
+      catch (e) { status(e.message, 'bad'); }
+    } }, 'save');
+    const followBox = h('div', { class: 'perm-follow', id: 'perm-follow-box' },
+      h('label', { class: 'perm-acts' }, acts, h('b', {}, ' acts for the signed-in person')),
+      h('p', { class: 'dim' }, 'With a person signed in to it (a token of its sign-in), the module has exactly that person\'s permissions, on the same OUs and objects: nothing is set per OU. A cap takes permissions away everywhere: the person\'s rights, minus the cap.'),
+      capBox, followSave,
+      h('p', { id: 'perm-follow-now' }, f.on ? (f.cap.length ? `Now: the person's rights, minus ${f.cap.join(', ')}.` : 'Now: exactly the person\'s rights.') : 'Now: off. Called with a person\'s token, it may do nothing.'));
+
+    // 3. for one person: what they have and what the module gets, OU by OU
+    const whoIn = h('input', { type: 'text', value: who, placeholder: 'a user name', id: 'perm-user', style: 'width: 14em' });
+    const person = h('div', { class: 'row' }, h('span', {}, 'for a person:'), whoIn,
+      h('button', { type: 'button', id: 'perm-follow', onclick: () => { who = whoIn.value.trim(); go(); draw(); } }, 'show'),
+      who ? h('button', { type: 'button', onclick: () => { who = ''; go(); draw(); } }, 'clear') : null);
+    const personTable = mx.user ? h('table', { class: 'grid perm-person', id: 'perm-person' },
+      h('thead', {}, h('tr', {}, h('th', {}, 'OU'), h('th', {}, `${mx.user.name} has`), h('th', {}, `${m.title} gets for ${mx.user.name}`), h('th', {}, `${m.title} by itself`))),
+      h('tbody', {}, [...mx.rows].sort(byPath).map(r => {
+        const has = r.for_user.user_has, gets = r.for_user.may, minus = has.filter(p => !gets.includes(p));
+        const note = !f.on ? '(does not act for people)' : !has.length ? '' : minus.length ? `(follows ${mx.user.name}, minus ${minus.join(', ')})` : `(follows ${mx.user.name})`;
+        return h('tr', { 'data-ou': r.ou },
+          h('td', { style: `padding-left: ${6 + (depth[r.ou] || 0) * 14}px` }, r.path || '/'),
+          h('td', { 'data-has': '' }, summ(has)),
+          h('td', { 'data-gets': '', class: gets.length ? 'perm-on' : null }, summ(gets), ' ', h('span', { class: 'dim' }, note)),
+          h('td', { 'data-own': '' }, summ(r.own.map(o => o.perm))));
+      }))) : null;
+
+    const keyName = h('input', { type: 'text', placeholder: 'what the key is for', style: 'width: 16em' });
+    const keys = h('div', { class: 'perm-keys' },
+      h('div', { class: 'lbl' }, 'keys: the module acting by itself'),
+      m.keys.length ? h('ul', {}, m.keys.map(k => h('li', {}, h('b', {}, k.name || k.id), ' ', h('span', { class: 'dim' }, new Date(k.created * 1000).toLocaleString()), ' ',
+        h('button', { type: 'button', onclick: async () => {
+          try { await api('POST', '/api/admin/modules/keys/drop', { id: k.id }); status('the key no longer works', 'ok'); shown = null; load(); } catch (e) { status(e.message, 'bad'); }
+        } }, 'remove')))) : h('p', { class: 'dim' }, 'none'),
+      m.kind === 'gone' ? null : h('div', { class: 'row' }, keyName, h('button', { type: 'button', id: 'perm-newkey', onclick: async () => {
+        try { shown = await api('POST', '/api/admin/modules/keys', { id: cur, name: keyName.value }); load(); } catch (e) { status(e.message, 'bad'); }
+      } }, 'new key')),
+      shown ? h('p', {}, 'The new key, shown this once: ', h('code', { id: 'module-key' }, shown.key), h('br'),
+        h('span', { class: 'dim' }, 'The module sends it as Authorization: Bearer … to /api/module/v1/ (whoami, users, users/update, groups/member).')) : null);
+    box.replaceChildren(h('div', { class: 'perm-layout' }, win('modules', list),
+      h('div', { class: 'perm-main' },
+        win(`${m.title} (${m.id}) by itself, in each OU`,
+          h('p', { class: 'dim' }, 'What the module may do by itself, with a key. A permission given in an OU reaches the OUs below: ✓ given here, ↓ from above (hover for where from). Change a row, then save it.'),
+          table, keys),
+        win(`${m.title} acting for a person`, followBox, person, personTable))));
+  }
+  load();
+  return box;
+}
+
 function adminRoute() {
   const parts = location.pathname.split('/').filter(Boolean);
   return { tab: parts[1] || (admin.ov.cluster_admin ? 'nodes' : 'users'), id: parts[2] || null };
@@ -1243,7 +1362,7 @@ function drawAdmin() {
   // web: every administrator; the server shows each the sites of the OUs they manage (D-U28)
   // the setup first (RBAC hides it later), then a tab per module, then the people and the logs (Round 14)
   const tabs = [...(ov.cluster_admin ? ['nodes'] : []), 'idp', ...(ov.cluster_admin ? ['files'] : []), 'mail', 'web', ...(ov.cluster_admin ? ['chat', 'wiki', 'links', 'dns'] : []),
-    'users', ...(ov.logs_read || ov.cluster_admin ? ['logs'] : []), ...(ov.logs_read ? ['query'] : []), ...(ov.cluster_admin ? ['modules', 'collections'] : []), ...moduleTabs.filter(t => t !== 'files')];
+    'users', 'permissions', ...(ov.logs_read || ov.cluster_admin ? ['logs'] : []), ...(ov.logs_read ? ['query'] : []), ...(ov.cluster_admin ? ['modules', 'collections'] : []), ...moduleTabs.filter(t => t !== 'files')];
   const head = h('div', { class: 'row' },
     h('span', {}, 'connected to ', h('b', {}, nodeLabel(ov.via || ov.me)), ov.via ? [' → ', h('b', {}, nodeLabel(ov.me)), ' (answers)'] : null),
     h('span', { class: 'dim' }, ov.holds_cluster_log ? '· the IdP master of / (holds the cluster log)' : `· the IdP master of / is ${nodeLabel(ov.voter)}; changes go there`),
@@ -1263,7 +1382,7 @@ function drawAdmin() {
   if (tab === 'users' && id) body = userCard(id);
   else if (tab === 'groups' && id) body = groupCard(id);
   else if (tab === 'chain' && id) body = chainPage(decodeURIComponent(id));
-  else body = ({ nodes: nodesTab, modules: modulesTab, web: webTab, dns: dnsTab, idp: ousTab, ous: ousTab, collections: collectionsTab, users: usersTab, logs: logsTab, query: queryTab,
+  else body = ({ nodes: nodesTab, modules: modulesTab, permissions: permissionsTab, web: webTab, dns: dnsTab, idp: ousTab, ous: ousTab, collections: collectionsTab, users: usersTab, logs: logsTab, query: queryTab,
     mail: () => moduleTab('mail', 'mail', mailTab()),
     files: () => moduleTab('files', 'files', ...(FILES && ov.cluster_admin ? [filesTab()] : [])),
     // calendar and contacts are mail's (Stalwart keeps them; the owner, Round 15): no tabs of their own
@@ -2178,11 +2297,14 @@ function webSites() {
     const drawPart = () => partHost.replaceChildren(parts[kind]);
     drawPart();
     const bad = h('div', { class: 'msg' });
+    // round 55 (F1): the owner keeps /web/ but every admin who turns it on is told what it costs
+    const webWarn = h('p', { class: 'warn', id: 'site-under-web-warn', hidden: !underWeb }, "/web/<name>/ shares osada's origin: the site's own scripts run as osada for whoever opens it. A flaw in the site (an XSS in Media, the office suite, any app) then becomes a takeover of that person's osada account, an administrator's too: osada keeps its cookies from the site, but cannot stop the site's script from calling osada as the visitor. Better: give the site a host name of its own (host names, above) and leave this off. Use /web/ only for sites you trust and keep up to date.");
     const box = modal(fresh ? 'add a site' : `site ${name}`, h('div', { class: 'stack' },
       h('span', { class: 'lbl' }, 'name'), nameIn, h('span', { class: 'lbl' }, 'title'), title,
       h('span', { class: 'lbl' }, 'host names, one a line'), names,
       h('span', { class: 'lbl' }, 'exposed on: the edges that answer its names'), exposed,
-      h('label', { class: 'row', id: 'site-under-web' }, check(underWeb, on => { underWeb = on; }), 'also at /web/<name>/ on osada\'s own names (its pages are then osada\'s own: they could act as whoever is signed in, so only for sites you trust; osada\'s cookies are not passed to it)'),
+      h('label', { class: 'row', id: 'site-under-web' }, check(underWeb, on => { underWeb = on; webWarn.hidden = !on; }), 'also at /web/<name>/ on osada\'s own names (its pages are then osada\'s own: they could act as whoever is signed in, so only for sites you trust; osada\'s cookies are not passed to it)'),
+      webWarn,
       h('label', { class: 'row', id: 'site-open' }, check(open, on => { open = on; }), 'at /web/<name>/ also for people not signed in to osada (not recommended: by default osada checks the session on every request there, so only osada itself faces the internet; apps of its own, e.g. on a TV, cannot get in then)'),
       h('label', { class: 'row', id: 'site-office' }, check(office, on => { office = on; }), 'the office suite: files offer "open in office" with its page at /web/<name>/'),
       // OUs show only where there is more than the root (D-U30: a deployment with one OU never sees them)
@@ -2477,8 +2599,84 @@ function mailTab() {
       win('mailboxes (click one to set its size, turn it off or remove it)', boxes.node,
         h('p', { class: 'dim' }, 'osada keeps the mailboxes: what you set here (or on a user\'s card) Stalwart is made to match within a minute. Stalwart\'s own accounts that no mailbox names are left alone until adopted. The size is Stalwart\'s disk quota; mail over it is refused. A disabled account\'s mailbox is off.')),
       mailSettingsBox(r),
+      stalwartBox(),
       mailLogBox(r));
   }).catch(err => box.replaceChildren(win('mail', h('p', { class: 'bad' }, err.message))));
+  return box;
+}
+
+/// The mail server's own settings (Round 50, src/mail_settings.rs): those every mail server has,
+/// so Stalwart 1.x keeps them too. Each saves when changed; one written in Stalwart by hand is shown
+/// as custom and left alone. The addresses Stalwart blocks, to unblock or block by hand.
+function stalwartBox() {
+  const box = h('div', {}, win('mail server', h('p', { class: 'dim' }, 'asking Stalwart…')));
+  const inst = mailInstance ? { instance: mailInstance } : {};
+  const save = async (changes, what) => {
+    try {
+      const v = await api('POST', '/api/admin/mail/action', { op: 'settings_set', changes, ...inst });
+      status(what, 'ok'); draw(v.result);
+    } catch (err) { status(err.message, 'bad'); load(); }
+  };
+  const blockOp = async (body, what) => {
+    try { const v = await api('POST', '/api/admin/mail/action', { op: 'block', ...body, ...inst }); status(what, 'ok'); draw(v.result); }
+    catch (err) { status(err.message, 'bad'); }
+  };
+  const onoff = (val, key, label) => {
+    const c = h('input', { type: 'checkbox', checked: !!val, 'data-set': key });
+    c.addEventListener('change', () => save({ [key]: c.checked }, `${label}: ${c.checked ? 'on' : 'off'}`));
+    return h('label', { class: 'chk' }, c, ' ', label);
+  };
+  const num = (val, key, label, unit, opts) => {
+    if (val === 'custom') return h('span', { class: 'dim', title: 'written in Stalwart by hand: change it there' }, 'custom (kept)');
+    const i = h('input', { type: 'number', value: val ?? '', min: (opts && opts.min) ?? 0, step: (opts && opts.step) || 1, style: 'width: 7em', 'data-set': key, placeholder: (opts && opts.none) || '' });
+    i.addEventListener('change', () => {
+      const v = i.value === '' ? null : Number(i.value);
+      save({ [key]: v }, `${label}: ${v === null || v === 0 ? ((opts && opts.none) || 'off') : v + (unit ? ' ' + unit : '')}`);
+    });
+    return h('span', {}, i, unit ? h('span', { class: 'dim' }, ' ' + unit) : null);
+  };
+  const check = (val, key, label) => val === 'custom'
+    ? h('span', { class: 'dim', title: 'written in Stalwart by hand: change it there' }, 'custom (kept)')
+    : select([['strict', 'strict'], ['relaxed', 'relaxed'], ['off', 'off']], val, v => save({ [key]: v }, `${label}: ${v}`), { 'data-set': key });
+  const row = (label, ctl, note) => [h('dt', {}, label), h('dd', {}, ctl, note ? h('span', { class: 'dim' }, ' ' + note) : null)];
+  function draw(s) {
+    const sp = s.spam;
+    const addr = h('input', { type: 'text', placeholder: 'IP address or network', style: 'width: 16em' });
+    const list = grid({
+      id: 'mail-blocked', rows: s.blocked, empty: 'no address is blocked',
+      columns: [
+        { key: 'address', label: 'address' },
+        { key: 'reason', label: 'why', value: b => b.reason || '' },
+        { key: 'since', label: 'since', value: b => b.since || '', cell: b => b.since ? new Date(b.since).toLocaleString() : '' },
+        { key: 'until', label: 'until', value: b => b.until || '', cell: b => b.until ? new Date(b.until).toLocaleString() : h('span', { class: 'dim' }, 'removed by hand') },
+        { key: 'act', label: '', value: () => '', cell: b => h('button', { type: 'button', onclick: e => { e.stopPropagation(); blockOp({ unblock: b.id }, `${b.address} no longer blocked`); } }, 'unblock') },
+      ],
+      extras: [addr, h('button', { type: 'button', onclick: () => blockOp({ address: addr.value }, `${addr.value.trim()} blocked`) }, 'block')],
+    });
+    box.replaceChildren(win(`mail server (${s.server}): the settings every mail server has`,
+      h('dl', { class: 'kv' },
+        row('spam filter', onoff(sp.enabled, 'spam.enabled', 'on'), 'off: no message is scored and none goes to junk'),
+        row('to junk from', num(sp.junk_score, 'spam.junk_score', 'to junk from', 'points', { step: 0.5 }), 'a message with this score or more goes to the junk folder'),
+        row('refused from', num(sp.reject_score, 'spam.reject_score', 'refused from', 'points', { step: 0.5, none: 'never' }), 'refused at the door (0: never)'),
+        row('thrown away from', num(sp.discard_score, 'spam.discard_score', 'thrown away from', 'points', { step: 0.5, none: 'never' }), 'accepted and dropped unseen (0: never)'),
+        row('trusted', [onoff(sp.trust_contacts, 'spam.trust_contacts', 'senders in one\'s contacts'), ' ', onoff(sp.trust_replies, 'spam.trust_replies', 'replies to one\'s own mail')], 'never junk'),
+        row('greylisting', num(sp.greylist_minutes, 'spam.greylist_minutes', 'greylisting', 'minutes', { none: 'off' }), 'a stranger\'s first message is turned back for this long (empty or 0: off)'),
+        row('SPF', check(s.checks.spf, 'checks.spf', 'SPF'), 'the sending server is allowed for the sender\'s domain'),
+        row('DKIM', check(s.checks.dkim, 'checks.dkim', 'DKIM'), 'the signature of the sender\'s domain'),
+        row('DMARC', check(s.checks.dmarc, 'checks.dmarc', 'DMARC'), 'the sender\'s domain\'s policy'),
+        row('ARC', check(s.checks.arc, 'checks.arc', 'ARC'), 'the chain of forwarders'),
+        row('largest message', num(s.limits.message_mb, 'limits.message_mb', 'largest message', 'MB', { min: 1 })),
+        row('recipients of a message', num(s.limits.recipients, 'limits.recipients', 'recipients of a message', '', { min: 1 })),
+        row('trash emptied after', num(s.trash_days, 'trash_days', 'trash emptied after', 'days', { none: 'never' }), 'empty or 0: never'),
+        row('IMAP', onoff(s.imap_plain_login, 'imap_plain_login', 'plain-text sign-in (without TLS)'), 'off is safer')),
+      h('p', { class: 'dim' }, 'Checks apply to mail that comes in (port 25); strict refuses what fails, relaxed lets the spam filter weigh it. A setting written in Stalwart by hand shows as custom and is left alone.'),
+      h('div', { class: 'lbl', style: 'margin-top: 10px' }, `blocked addresses (${s.blocked.length}): Stalwart blocks port scans and failed sign-ins by itself`),
+      list.node));
+  }
+  const load = () => api('POST', '/api/admin/mail/action', { op: 'settings', ...inst })
+    .then(v => v.result ? draw(v.result) : box.replaceChildren(win('mail server', h('p', { class: 'bad' }, v.why || 'Stalwart did not answer'))))
+    .catch(err => box.replaceChildren(win('mail server', h('p', { class: 'bad' }, err.message))));
+  load();
   return box;
 }
 

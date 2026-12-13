@@ -30,13 +30,22 @@ pub struct Actor {
     pub user: User,
     pub sid: String,
     pub addr: String,
+    /// a module acting (Round 52, modules.rs): by itself, or for `user`
+    pub via: Option<Via>,
+}
+
+/// A module acting: which, and how (rbac::Mode).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Via {
+    pub module: String,
+    pub mode: rbac::Mode,
 }
 
 impl Actor {
     /// The node itself, for what it does on its own (the first administrator).
     pub(super) fn node(me: &NodeId) -> Actor {
         let user = User { id: format!("node:{me}"), name: format!("node {me}"), display: String::new(), ou: OuId(0), admin: true, disabled: false, outside: String::new(), mailbox: None };
-        Actor { user, sid: String::new(), addr: String::new() }
+        Actor { user, sid: String::new(), addr: String::new(), via: None }
     }
 
     fn fields(&self, event: &str) -> Map<String, Value> {
@@ -46,11 +55,19 @@ impl Actor {
         m.insert("actor_name".into(), json!(self.user.name));
         m.insert("sid".into(), json!(self.sid));
         m.insert("addr".into(), json!(self.addr));
+        if let Some(v) = &self.via {
+            m.insert("module".into(), json!(v.module));
+            m.insert("module_mode".into(), json!(v.mode));
+        }
         m
     }
 
     pub(super) fn label(&self) -> String {
-        format!("user:{}", self.user.name)
+        match &self.via {
+            Some(v) if v.mode == rbac::Mode::Own => v.module.clone(),
+            Some(v) => format!("user:{} via {}", self.user.name, v.module),
+            None => format!("user:{}", self.user.name),
+        }
     }
 }
 
@@ -278,7 +295,7 @@ impl Node {
     }
 
     pub(super) fn require(&self, actor: &Actor, perm: Perm, ou: OuId) -> Result<(), String> {
-        if self.may(&actor.user, perm, ou) {
+        if self.actor_perms(actor, ou).contains(&perm) {
             return Ok(());
         }
         Err(format!("you have no {} right in {}", perm_name(perm), self.cluster_state().placement.ou_path(ou)))
@@ -310,7 +327,7 @@ impl Node {
         self.lock().dirs.values().find_map(|d| d.state.by_name(name).cloned())
     }
 
-    fn find_group(&self, id: &str) -> Option<Group> {
+    pub fn find_group(&self, id: &str) -> Option<Group> {
         self.lock().dirs.values().find_map(|d| d.state.groups.get(id).cloned())
     }
 
@@ -471,7 +488,7 @@ impl Node {
 
     fn grant_check(&self, actor: &Actor, scope: OuId, role: &str) -> Result<(), String> {
         let r = rbac::role(role).ok_or("no such role")?;
-        let mine = self.perms(&actor.user, scope);
+        let mine = self.actor_perms(actor, scope);
         if !mine.contains(&Perm::RolesGrant) {
             return Err(format!("you cannot grant roles in {}", self.ou_path(scope)));
         }
@@ -486,6 +503,7 @@ impl Node {
         match s {
             Subject::User { id } => self.find_user(id).map(|u| (u.id, "user", u.name)),
             Subject::Group { id } => self.find_group(id).map(|g| (g.id, "group", g.name)),
+            Subject::Module { id } => rbac::module_id_ok(id).then(|| (id.clone(), "module", id.clone())),
         }
     }
 
@@ -497,7 +515,7 @@ impl Node {
 
     pub(super) async fn grant_unchecked(self: &Arc<Self>, actor: &Actor, scope: OuId, role: &str, subject: Subject) -> Result<Grant, String> {
         let (id, kind, name) = self.subject_label(&subject).ok_or("no such user or group")?;
-        let grant = Grant { id: random_hex(8), role: role.into(), subject };
+        let grant = Grant { id: random_hex(8), role: role.into(), subject, perms: Vec::new(), mode: Default::default() };
         let op = serde_json::to_value(DirOp::Grant { grant: grant.clone() }).map_err(|e| e.to_string())?;
         self.submit(directory::directory_of(scope), DIRECTORY, op, &actor.label()).await?;
         let (idk, namek) = if kind == "user" { ("user", "name") } else { ("group", "group_name") };
@@ -526,11 +544,12 @@ impl Node {
         let (ou, kind, name) = match &subject {
             Subject::User { id } => self.find_user(id).map(|u| (u.ou, "user", u.name)),
             Subject::Group { id } => self.find_group(id).map(|g| (g.ou, "group", g.name)),
+            Subject::Module { .. } => None,
         }
         .ok_or("no such user or group")?;
         self.require(actor, Perm::DirectoryManage, ou)?;
         let id = match &subject {
-            Subject::User { id } | Subject::Group { id } => id.clone(),
+            Subject::User { id } | Subject::Group { id } | Subject::Module { id } => id.clone(),
         };
         let op = DirOp::GrantAccess { list: vec![Access { id: random_hex(8), module: module.into(), subject }] };
         self.submit(directory::directory_of(ou), DIRECTORY, serde_json::to_value(op).map_err(|e| e.to_string())?, &actor.label()).await?;

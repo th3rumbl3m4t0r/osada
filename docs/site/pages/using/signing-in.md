@@ -8,6 +8,9 @@ step, osada then asks for it:
 - a code from an **authenticator app** (TOTP), or
 - a **security key** or **passkey**.
 
+After three wrong codes osada takes no more until the app shows the next one (up to 30 seconds),
+however many times the password is given again.
+
 Some accounts must use a security key: the administrators of the whole organisation, for example,
 when the organisation's rules say so. Their first key is registered at their first sign-in.
 

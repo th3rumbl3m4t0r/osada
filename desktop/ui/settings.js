@@ -94,7 +94,83 @@
     if (!/^[a-z0-9_+-]{1,12}$/.test(x)) { say('a type is its file name ending, e.g. key', 'bad'); return; }
     try { await S.type(x, { how: 'system' }); cfg = await S.get(); $('newext').value = ''; await types(); } catch (err) { say(err.message, 'bad'); }
   });
+  /* Round 57: synced folders (osada-sync) */
+  const sayS = (t, cls) => { $('syncMsg').textContent = t || ''; $('syncMsg').className = cls || 'dim'; };
+  let busy = false;
+  async function work(what, f) {
+    if (busy) return;
+    busy = true;
+    document.querySelectorAll('#sync button, #sync input').forEach(b => { b.disabled = true; });
+    sayS(what + '…');
+    try { const r = await f(); sayS(typeof r === 'string' && r.trim() ? r.trim().split('\n').pop() : 'done', 'ok'); } catch (e) { sayS(String(e.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''), 'bad'); }
+    busy = false;
+    await syncShow();
+  }
+  async function syncShow() {
+    let st;
+    try { st = await S.sync(); } catch (e) { st = { installed: false, error: e.message }; }
+    const bare = u => String(u || '').trim().replace(/\/+$/, '');
+    const mine = st.configured && bare(st.server) === bare(st.osada) && (!st.osadaUser || st.user === st.osadaUser);
+    const other = st.configured && !mine;
+    const state = $('syncState');
+    const show = (id, on) => { $(id).hidden = !on; $(id).style.display = on ? '' : 'none'; };
+    document.querySelectorAll('#sync button, #sync input').forEach(b => { b.disabled = false; });
+    if (!st.installed) {
+      state.className = 'dim';
+      state.replaceChildren(el('b', { textContent: 'osada-sync is not on this computer. ' }),
+        el('span', { textContent: 'Install it (as root): ' }),
+        el('code', { textContent: st.platform === 'freebsd' ? 'pkg install osada-sync' : 'dnf install osada-sync   (or apt-get install osada-sync)' }),
+        el('span', { textContent: ', then open these settings again.' }));
+      ['syncSetupRow', 'syncAddForm', 'syncSvcRow', 'syncRc'].forEach(id => show(id, false));
+      $('syncPairs').replaceChildren();
+      $('syncNow').disabled = true;
+      return;
+    }
+    state.className = 'dim';
+    state.textContent = !st.configured ? `osada-sync ${st.version || ''}: not set up yet.`
+      : other ? `osada-sync syncs with ${st.user} at ${st.server}, not this osada: stop syncing its folders below, then set it up for this one.`
+      : `osada-sync ${st.version}: ${st.user} at ${st.server}, every ${st.interval} s.` + (st.error ? ` (${st.error})` : '');
+    show('syncSetupRow', !mine);
+    $('syncSetup').disabled = other && st.pairs.length > 0;
+    show('syncAddForm', mine);
+    const rows = (st.pairs || []).map(p => el('tr', {},
+      el('td', {}, el('b', { textContent: p.local }), el('div', { className: 'dim', textContent: '⇄ ' + p.remote })),
+      el('td', { className: p.error ? 'bad' : 'dim', textContent: p.error ? 'problem: ' + p.error : p.last_pass ? `${p.last_pass}: ${p.last}` : 'not synced yet' }),
+      el('td', { className: 'act' }, Object.assign(el('button', { type: 'button', textContent: 'stop syncing' }), {
+        onclick: () => work('stopping', () => S.syncRemove(p.local)),
+        title: 'nothing is deleted, here or in osada',
+      }))));
+    $('syncPairs').replaceChildren(...(rows.length ? rows : mine ? [el('tr', {}, el('td', { className: 'dim', textContent: 'No folders yet: choose one below and where it goes in osada.' }))] : []));
+    const svc = st.service || { kind: 'none' };
+    show('syncSvcRow', mine && svc.kind === 'systemd');
+    $('syncSvc').checked = !!svc.on;
+    const rc = $('syncRc');
+    if (mine && svc.kind !== 'systemd') {
+      rc.textContent = (svc.running ? 'osada-sync is running.' : 'osada-sync is not running in the background.') + (svc.kind === 'rc'
+        ? `\nTo have it run from the start, as root:\n  sysrc osada_sync_enable=YES osada_sync_user=${st.localUser}\n  service osada_sync start`
+        : `\n${svc.why ? svc.why + ': ' : ''}run "osada-sync run" from the session's start, or "sync now" here.`);
+      show('syncRc', true);
+    } else show('syncRc', false);
+    $('syncNow').disabled = !mine || !(st.pairs || []).length;
+  }
+  $('syncSetup').addEventListener('click', () => work('making a WebDAV password for osada-sync and signing it in', () => S.syncSetup()));
+  $('syncPick').addEventListener('click', async () => {
+    const d = await S.syncPick();
+    if (d) { $('syncLocal').value = d; if (!$('syncRemote').value) $('syncRemote').value = 'Home/' + d.split('/').filter(Boolean).pop(); }
+  });
+  $('syncLocal').addEventListener('change', () => { const d = $('syncLocal').value.trim(); if (d && !$('syncRemote').value) $('syncRemote').value = 'Home/' + d.split('/').filter(Boolean).pop(); });
+  $('syncAddForm').addEventListener('submit', e => {
+    e.preventDefault();
+    const local = $('syncLocal').value.trim(), rem = $('syncRemote').value.trim();
+    if (!local.startsWith('/')) { sayS('a folder here, from / (choose… finds one)', 'bad'); return; }
+    if (!/^[^/]+\/./.test(rem)) { sayS('in osada: a place and a folder, e.g. Home/KeePass', 'bad'); return; }
+    work('syncing it the first time', async () => { const r = await S.syncAdd(local, rem); $('syncLocal').value = ''; $('syncRemote').value = ''; return r; });
+  });
+  $('syncSvc').addEventListener('change', () => { const on = $('syncSvc').checked; work(on ? 'starting the service' : 'stopping the service', () => S.syncService(on)); });
+  $('syncNow').addEventListener('click', () => work('syncing', () => S.syncOnce()));
+
   top();
   singles();
+  syncShow();
   await types();
 })();

@@ -37,7 +37,8 @@ A **public link** works for anybody who has it, without an account. See
 ## API keys for a folder
 
 At the bottom of a folder's share window, **API keys** give a program access to **this folder and
-what is in it, nothing else**: read only or read and write. The key is shown once; osada keeps only
+what is in it, nothing else**: read only or read and write. Keys are for folders in your home and
+your SFTP storage, not in group folders or what is shared with you. The key is shown once; osada keeps only
 a hash of it. The program sends it as `Authorization: Bearer <key>` (see
 [the files API](/dev/api)). Removing a key stops it at once.
 
@@ -57,3 +58,8 @@ share window says so at the top and disables what is not allowed:
 
 **shared** (on the start page and in the header) lists what others share with you, and with
 everyone here, each in a window of its own. The same appear in files under **shared with me**.
+
+What was shared with you, or with everyone here, ends with you: you cannot share it on, make a
+public link to it or an API key for it (copy it into your home for that). A group folder is
+different: every member shares from it as from their own home, with people, groups, other
+instances and public links.

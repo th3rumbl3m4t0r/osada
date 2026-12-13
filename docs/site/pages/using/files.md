@@ -32,6 +32,10 @@ left are the **places**:
 | **versions** | earlier versions from the nightly backup; puts back changed or deleted files ([versions](/using/pictures-versions)) |
 | **delete** | removes it |
 
+On a phone (and other touch screens) the list has the screen: the places are one line over it (tap
+it to pick another place), and the buttons for a file come in a bar under the list once you tap
+a row, only those that can be done. Tapping a name opens it. The sizes are at the right edge.
+
 ## Keyboard
 
 | key | what |

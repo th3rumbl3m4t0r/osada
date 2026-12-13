@@ -19,9 +19,9 @@ pub fn auth_file(data: &Path) -> PathBuf {
 }
 
 pub struct Stalwart {
-    http: reqwest::Client,
-    base: String,
-    auth: String,
+    pub(crate) http: reqwest::Client,
+    pub(crate) base: String,
+    pub(crate) auth: String,
 }
 
 fn e(x: impl std::fmt::Display) -> String {
@@ -174,6 +174,10 @@ impl Stalwart {
         let id = || op["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string).ok_or("which one? (id)");
         match op["op"].as_str().unwrap_or("") {
             "state" => self.state().await,
+            // Round 50: the settings every mail server has (mail_settings.rs)
+            "settings" => self.settings().await,
+            "settings_set" => self.settings_set(&op["changes"]).await,
+            "block" => self.block(op).await,
             "domain_add" => {
                 let name = op["name"].as_str().unwrap_or("").trim().to_ascii_lowercase();
                 if !crate::placement::valid_host(&name) || !name.contains('.') {

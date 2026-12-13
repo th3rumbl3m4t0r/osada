@@ -31,10 +31,15 @@ or anywhere, and **edges** with public addresses that answer https and relay to 
   (Calc's grid, Writer's pages, Impress's and Draw's page) while LibreOffice loads under it, and
   "edit" is instant. Cells typed in a spreadsheet show in the others' copies within half a second;
   two people changing one cell at once are told, in red. osada's own toolbar goes around it.
-- **A desktop app** for EL9 and EL10 (`osada-desktop`, Electron): your osada in a window of its
-  own, and the same office for files on the computer, saving by itself. A right click in the
-  files list opens a file in osada's office or in a program on the computer (read only, or to
-  edit). A file open in a program is locked, and osada's pages say who has it.
+- **A desktop app** for EL9, EL10 and FreeBSD 15 (`osada-desktop`, Electron): your osada in a
+  window of its own, and the same office for files on the computer, saving by itself. A right
+  click in the files list opens a file in osada's office or in a program on the computer (read
+  only, or to edit). A file open in a program is locked, and osada's pages say who has it. Its
+  settings set up **synced folders**.
+- **Synced folders** (`osada-sync`, a small program of its own, for Linux and FreeBSD): a folder
+  on a computer kept the same as a folder in osada, both ways, on every computer (a KeePass
+  database saved on one is on the others within seconds); the newer change wins, the other is
+  kept for 30 days. A file only looked at in osada's pages follows its changes too.
 - **Calendar**: month, week, day and agenda; calendars shared, coloured and shown beside yours;
   repeating events, reminders, invitations and answers, everyone's availability and the next
   time all are free. **Status** (available, busy, away, …) from working hours and the calendar.
@@ -52,11 +57,15 @@ or anywhere, and **edges** with public addresses that answer https and relay to 
   from outside limited per account to networks you name; fail2ban-like bans on every edge.
 - **Chat**: rooms and direct messages, live, with pictures and files.
 - **Mail** through [Stalwart](https://stalw.art): `osada-setup mail` sets it up whole (the
-  domain, Let's Encrypt, the webmail, sign-in through osada); osada keeps the domains and
-  mailboxes, every account's UPN is an address of its mailbox, and each person makes the app
+  domain, Let's Encrypt, the webmail, sign-in through osada); the webmail (maildot) opens inside
+  osada's own page in your look; the mail server's own settings are in admin → mail; osada keeps
+  the domains and mailboxes, every account's UPN is an address of its mailbox, and each person makes the app
   passwords for their mail programs on their account page. Stalwart's own logs, if you want them,
   with the others: sign-ins and its administration, every message's way from its session to the
   mailbox, or which messages each session reads and changes.
+- **Modules and permissions**: programs that sign in with osada and module instances get
+  permissions per organisational unit, and may act for the signed-in person with one switch; the
+  module API (`/api/module/v1/`: whoami, users of an OU, new accounts and changes to them).
 - **Sites**: static sites and containers (podman) with their own names and Let's Encrypt
   certificates, served by the edges.
 - **Federation** (protocol 1, `docs/FEDERATION.md`): instances that add each other share files
@@ -85,9 +94,14 @@ Then the first node, on one machine with a public address and a name in the DNS:
 
     osada-setup first --edge --public-name osada.example.org --firewall
 
-The desktop app, on Rocky Linux, AlmaLinux and RHEL 9 and 10 (the same repository):
+The desktop app, on Rocky Linux, AlmaLinux and RHEL 9 and 10 (the same repository), and
+synced folders on EL, Fedora, Debian and Ubuntu:
 
-    dnf install -y osada-desktop
+    dnf install -y osada-desktop osada-sync
+
+FreeBSD 15 has a pkg repository of its own there with the desktop app, osada-sync and maildot
+(the [mail app](https://github.com/th3rumbl3m4t0r/jmaildot)): see
+https://wiki.th3rumbl3.com/desktop/#freebsd.
 
 The whole guide, every way to start (one machine; nodes in private networks and edges with
 public addresses, in any mix; more nodes), mail, certificates, upgrades:

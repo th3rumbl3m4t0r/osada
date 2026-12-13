@@ -1,0 +1,107 @@
+/* maildot in osada's modern look (Round 53): what osada-look.css adds to skin.css's look (taken
+   without its left menu, which osada's page around the frame has) for maildot's own parts: its
+   header, the folders, the list, the reader, the editor, the rules. Only under html.skin-modern
+   (maildot-look.js sets it), so the x11 look stays maildot's own (but for the Round 54 fixes at
+   the end: the file button and a wrong passphrase, in both looks). */
+html.skin-modern #app { padding: 12px 14px; }
+html.skin-modern #app.fill { padding: 10px 12px; }
+/* the header: a quiet line over the panes, its places as pills */
+html.skin-modern #topbar { background: var(--panel); border: 0; border-bottom: 1px solid var(--border); }
+html.skin-modern #topbar .bar { padding: 6px 14px; gap: 10px; min-height: 44px; }
+html.skin-modern #topbar .brand { border: 0; letter-spacing: 0; text-transform: none; font: 700 15px/1.2 var(--font-ui); color: var(--fg); }
+html.skin-modern #topbar .brand small { display: none; }
+html.skin-modern #topbar nav { gap: 4px; }
+html.skin-modern #topbar nav a {
+  border: 1px solid transparent; border-radius: 999px; padding: 5px 13px;
+  font: 500 13px/1.2 var(--font-ui); text-transform: none; letter-spacing: 0; color: var(--fg-dim);
+  transition: background-color .15s, color .15s;
+}
+html.skin-modern #topbar nav a:hover { background: var(--hover); color: var(--fg); border-color: transparent; }
+html.skin-modern #topbar nav a.on { background: var(--accent-soft); color: var(--fg); border-color: transparent; font-weight: 600; }
+html.skin-modern #topbar nav a.ext { border-left: 1px solid transparent; }
+html.skin-modern #topbar #who { font-size: 12px; }
+html.skin-modern #topbar [data-x11-controls] .lbl { text-transform: none; letter-spacing: 0; font-size: 12px; }
+html.skin-modern #topbar input[type="color"] { width: 20px; height: 20px; border-radius: 50%; overflow: hidden; }
+html.skin-modern .statusbar { background: transparent; border-top: 1px solid var(--border); padding: 5px 16px; font-size: 12px; gap: 16px; }
+/* the panes: cards */
+html.skin-modern .mail-layout { gap: 12px; grid-template-columns: 220px minmax(300px, 34%) minmax(0, 1fr); }
+html.skin-modern .mail-layout > .win { overflow: hidden; }
+html.skin-modern .titlebar .crumbs { font-size: 13px; }
+html.skin-modern .titlebar button { padding: 3px 10px; font-size: 12px; }
+html.skin-modern .places > .body { padding: 8px; gap: 2px; }
+html.skin-modern .place { padding: 6px 10px; border: 0; border-radius: var(--radius-s); color: var(--fg); transition: background-color .15s, color .15s; }
+html.skin-modern .place:hover { background: var(--hover); color: var(--fg); }
+html.skin-modern .place.on { background: var(--accent-soft); color: var(--fg); font-weight: 600; }
+html.skin-modern .place.on .space, html.skin-modern .place.on .space.full { color: var(--accent); }
+html.skin-modern .place.drop { border: 1px dashed var(--accent); }
+html.skin-modern .space { font-size: 11px; }
+html.skin-modern .toolbar { border-bottom: 1px solid var(--border); padding: 8px 10px; gap: 6px; }
+html.skin-modern .toolbar button, html.skin-modern .toolbar select, html.skin-modern .toolbar .btn-link { padding: 4px 10px; font-size: 12px; }
+html.skin-modern .toolbar button.on, html.skin-modern .seg button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+html.skin-modern .toolbar .filter { padding: 5px 10px; }
+html.skin-modern .seg button { border-radius: 0; }
+html.skin-modern .seg button:first-child { border-radius: var(--radius-s) 0 0 var(--radius-s); }
+html.skin-modern .seg button:last-child { border-radius: 0 var(--radius-s) var(--radius-s) 0; }
+html.skin-modern .seg button:only-child { border-radius: var(--radius-s); }
+/* the list */
+html.skin-modern .msg { padding: 8px 12px 9px 10px; border-bottom: 1px solid var(--border); transition: background-color .12s; }
+html.skin-modern .msg:hover { background: var(--hover); }
+html.skin-modern .msg .when { font-size: 12px; }
+html.skin-modern .msg .l2 { font-size: 13px; margin-top: 1px; }
+html.skin-modern .msg.unread .who, html.skin-modern .msg.unread .subj { font-weight: 600; }
+html.skin-modern .msg.sel, html.skin-modern .msg.sel:hover { background: var(--accent-soft); }
+html.skin-modern .msg.cur { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+/* the reader */
+html.skin-modern .heads { padding: 12px 16px; gap: 4px; }
+html.skin-modern .hl .lbl { font-size: 12px; }
+html.skin-modern .mbody { padding: 14px 18px 20px; font-size: 14px; line-height: 1.55; }
+html.skin-modern .mbody .ln { min-height: 1.55em; }
+html.skin-modern .mbody .ln.q { border-left-width: 3px; border-radius: 2px; }
+html.skin-modern .mbody .sm { font-size: 12px; }
+html.skin-modern .atts { padding: 8px 12px; gap: 8px; }
+html.skin-modern .att { border-radius: 999px; padding: 2px 4px 2px 12px; }
+html.skin-modern .att button { border-radius: 999px; padding: 1px 8px; }
+html.skin-modern .note { padding: 8px 14px; }
+html.skin-modern .addrmenu, html.skin-modern .acdrop { border: 1px solid var(--border); border-radius: var(--radius-s); box-shadow: var(--shadow-pop); background: var(--panel); }
+html.skin-modern .acopt { padding: 6px 10px; border-radius: var(--radius-s); }
+/* the editor */
+html.skin-modern .compose .cform { padding: 12px 14px 6px; gap: 6px 10px; }
+html.skin-modern .compose .ctext { margin: 0 14px 12px; width: calc(100% - 28px); font-family: var(--font-ui); font-size: 14px; line-height: 1.55; }
+/* the rules */
+html.skin-modern .rule { border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: var(--radius-s); padding: 10px 12px; }
+html.skin-modern .rule.custom { border-style: dashed; }
+html.skin-modern .rule.off { border-left-color: var(--fg-dim); }
+html.skin-modern .rule.hit { border-left-color: var(--ok); }
+html.skin-modern .word { letter-spacing: .5px; }
+html.skin-modern pre.code { border-radius: var(--radius-s); }
+/* sign-in and messages of its own */
+html.skin-modern .login .body { padding: 16px 18px; }
+html.skin-modern #busy { color: var(--accent); }
+
+/* Round 54, in both looks: maildot's "from a file…" is a <label class="btn-link"> (its x11.css
+   makes only a.btn-link a button), so it looked like words; a button now, like add next to it. */
+label.btn-link {
+  display: inline-block; font-family: var(--font-mono); font-size: 12px; line-height: normal;
+  color: var(--fg); background: var(--panel-2); border: 1px solid var(--border);
+  padding: 4px 7px; text-transform: lowercase; letter-spacing: .3px; user-select: none;
+  transition: border-color .08s, color .08s;
+}
+label.btn-link:hover { border-color: var(--accent); color: var(--accent); }
+html.skin-modern label.btn-link {
+  font-family: var(--font-ui); font-size: 13px; font-weight: 500; border-radius: var(--radius-s);
+  padding: 6px 13px; text-transform: none; letter-spacing: 0;
+  transition: background-color .15s, border-color .15s, color .15s, transform .08s;
+}
+html.skin-modern label.btn-link:hover { background: var(--hover); border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); color: var(--fg); }
+html.skin-modern label.btn-link:active { transform: translateY(1px); }
+/* a wrong passphrase (maildot-look.js marks the unlock row): red, said, shaken */
+.unlock.osada-wrong input[type="password"] {
+  border-color: var(--danger) !important; box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 22%, transparent) !important;
+  animation: osada-shake .32s ease-in-out;
+}
+.unlock.osada-wrong .bad:empty::after, .unlock.osada-wrong:not(:has(.bad))::after {
+  content: "wrong passphrase: the key is still locked"; color: var(--danger); font-weight: 600;
+}
+.unlock.osada-wrong:not(:has(.bad))::after { margin-left: 8px; }
+@keyframes osada-shake { 0%, 100% { transform: none; } 20%, 60% { transform: translateX(-5px); } 40%, 80% { transform: translateX(5px); } }
+@media (prefers-reduced-motion: reduce) { .unlock.osada-wrong input[type="password"] { animation: none; } }

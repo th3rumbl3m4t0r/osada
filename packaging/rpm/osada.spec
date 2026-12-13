@@ -70,13 +70,81 @@ install -Dm644 -t %{buildroot}%{_datadir}/osada maildot-webmail-*.zip
 %doc %{_docdir}/osada/README.md
 %{_bindir}/osada
 %{_sbindir}/osada-setup
-
-%files mail
-%doc %{_docdir}/osada-mail/README
+# the webmail: osada serves it at /mail (Round 51); osada-setup mail also gives it to Stalwart
 %dir %{_datadir}/osada
 %{_datadir}/osada/maildot-webmail-*.zip
 
+%files mail
+%doc %{_docdir}/osada-mail/README
+
 %changelog
+* Wed Dec 09 2026 osada <packages@repo.th3rumbl3.com> - 0.3.33-1
+- admin → web, a site's card: turning on "also at /web/<name>/" now shows a warning: such a site
+  shares osada's origin, so a flaw in it (an XSS in Media, the office suite, any app) becomes a
+  takeover of its visitors' osada accounts; better a host name of its own, /web/ only for sites
+  you trust and keep up to date
+
+* Wed Dec 09 2026 osada <packages@repo.th3rumbl3.com> - 0.3.32-1
+- security (a review against the first-year advisories of Nextcloud, ownCloud and OpenCloud):
+  - what is shared with you or with everyone ends with you: it can no longer be shared on, linked
+    publicly or given an API key (before, a read-only everyone-share could be shared on with
+    write); a group folder's members still share from it, also outside; API keys are for your home
+    and your SFTP storage
+  - an authenticator code: at most three wrong codes per 30-second step, across sign-ins; then
+    osada waits for the next code
+  - log queries and rules: brackets and calls nest at most 256 levels (a deeper query ended the
+    node); queries stay up to 8000 characters
+  - signing in with ?next= leads only to this site (a tab or line break in it could lead away)
+  - a file opened from a federated instance has this instance's type and sandbox, never the
+    other's
+  - group folders have a storage limit: their OU's, counted over the folder
+  - the webmail's proxy keeps encoded dots as names and sandboxes what it passes on
+- a favicon (/favicon.ico, /favicon.svg)
+
+* Mon Dec 07 2026 osada <packages@repo.th3rumbl3.com> - 0.3.31-1
+- a file only looked at follows its changes: every 5 seconds (while the tab is in view) osada asks
+  whether it changed, and shows the new version where you were in it (text, Markdown, pictures,
+  PDF, tables and the other views; not videos and music while they play, and not the office's
+  view, which follows its edits itself)
+- files on a phone: the places fold to one line over the list, the toolbar is one line (upload,
+  new, filter), and what can be done with a file comes in a bar under the list once a row is
+  tapped, only what can be done; on touch screens wide enough for the time column the size is the
+  last column, at the right edge
+- the webmail's keys page: "from a file…" is a button now, and a wrong passphrase turns the field
+  red and says "wrong passphrase: the key is still locked" (maildot itself said nothing)
+
+* Mon Dec 07 2026 osada <packages@repo.th3rumbl3.com> - 0.3.30-1
+- admin → permissions: a module acts for a person with one switch, "acts for the signed-in
+  person": it then has exactly that person's permissions, on the same OUs, nothing set per OU;
+  an optional cap takes permissions away everywhere ("the person's rights, minus …"). "for a
+  person" shows OU by OU what the person has and what the module gets. 0.3.29's delegated
+  permissions per OU no longer count (the matrix shows any left; saving the row clears them)
+- the module API: whoami says mode own or for_person, acts_for_person and the cap
+- the webmail follows your look: in the modern look (or a theme over it) maildot has osada's
+  colours, font, soft corners and cards, night or day as osada, and changes with it at once
+
+* Mon Dec 07 2026 osada <packages@repo.th3rumbl3.com> - 0.3.29-1
+- admin → permissions: modules (module instances, and programs signing in with osada) get
+  permissions over the OU tree, a matrix per module: own (the module by itself, with a module
+  key) or delegated (for a person signed in to it, never more than that person may do); grants
+  reach the OUs below and each can be followed to where it comes from; "for a person" shows what
+  the module may do for someone
+- the module API (/api/module/v1/): whoami, users of an OU, new accounts, changes to accounts,
+  group membership, each only where the module may
+
+* Sun Dec 06 2026 osada <packages@repo.th3rumbl3.com> - 0.3.28-1
+- the webmail is inside osada: mail opens maildot on osada's own page (at /mail), signed in
+  with your osada account, and maildot reaches the mail server through osada, so the browser never
+  goes to the mail server's own name; "open in a new tab" shows it alone
+- the packages: the webmail's files are in the osada package (they were in osada-mail)
+
+* Sun Dec 06 2026 osada <packages@repo.th3rumbl3.com> - 0.3.27-1
+- admin → mail → mail server: the mail server's own settings, those every mail server has:
+  the spam filter on or off and its scores, trusted senders, greylisting, the SPF, DKIM, DMARC and
+  ARC checks of incoming mail, the largest message and number of recipients, when the trash is
+  emptied, IMAP's plain-text sign-in; and the addresses Stalwart blocks, to unblock or block by hand.
+  A setting written in Stalwart by hand is shown as custom and left alone
+
 * Sun Dec 06 2026 osada <packages@repo.th3rumbl3.com> - 0.3.26-1
 - every page uses the whole width of the window, in both looks (settings, shared, links, the
   wiki, the start page, admin); the log query's results too, with a sideways scrollbar above

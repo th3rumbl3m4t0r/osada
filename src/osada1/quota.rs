@@ -7,6 +7,9 @@
 //! grow the home (saving an edited file) always goes through. A refused upload
 //! is still read to its end, so the client gets the answer, not a cut
 //! connection (browsers report that as a network error).
+//!
+//! A group's folder (D-U29) has a limit of its own (round 55, F7): its OU's storage limit, and
+//! the bytes in the folder count against it, whoever writes them.
 
 use std::{
     collections::HashMap,
@@ -32,9 +35,16 @@ use crate::osada1::{
 /// A home is added up again after this; what osada writes meanwhile is added as it goes.
 const KEEP: Duration = Duration::from_secs(120);
 
-/// user id -> what is known of the bytes in their home
+/// Whose room a write takes: a user's home or a group's folder.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    User(i64),
+    Group(String),
+}
+
+/// home or group folder -> what is known of the bytes in it
 #[derive(Default)]
-pub struct Quotas(Mutex<HashMap<i64, Usage>>);
+pub struct Quotas(Mutex<HashMap<Key, Usage>>);
 
 #[derive(Default)]
 struct Usage {
@@ -56,6 +66,18 @@ pub fn limit(app: &App, user: i64) -> Res<Option<u64>> {
         return Ok(Some(q.max(0) as u64));
     }
     Ok(sub.filter(|s| !s.is_empty()).and_then(|s| app.bridge.as_ref().and_then(|b| b.default_limit(&s))))
+}
+
+/// The limit of a group's folder, if it has one: its OU's.
+pub fn group_limit(app: &App, gid: &str) -> Option<u64> {
+    app.bridge.as_ref().and_then(|b| b.group_limit(gid))
+}
+
+fn limit_of(app: &App, k: &Key) -> Res<Option<u64>> {
+    match k {
+        Key::User(u) => limit(app, *u),
+        Key::Group(g) => Ok(group_limit(app, g)),
+    }
 }
 
 /// "50G", "500M", "1.5T", "2 GiB" (binary units, as the UI shows sizes); "" is no limit.
@@ -90,36 +112,69 @@ pub fn length(h: &HeaderMap) -> Option<u64> {
 }
 
 impl Quotas {
-    fn lock(&self) -> MutexGuard<'_, HashMap<i64, Usage>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<Key, Usage>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Bytes in a user's home.
     pub async fn used(&self, app: &App, user: i64) -> Res<u64> {
-        if let Some((t, n)) = self.lock().get(&user).and_then(|u| u.counted) {
+        self.used_by(app, &Key::User(user)).await
+    }
+
+    /// Bytes in a home or a group's folder.
+    pub async fn used_by(&self, app: &App, k: &Key) -> Res<u64> {
+        if let Some((t, n)) = self.lock().get(k).and_then(|u| u.counted) {
             if t.elapsed() < KEEP {
                 return Ok(n);
             }
         }
-        let name: String = app.db.with(|c| c.query_row("SELECT username FROM users WHERE id = ?1", [user], |r| r.get(0)))?;
-        let n = files::home_backend(app, &name).du(&RelPath::root()).await?;
-        self.lock().entry(user).or_default().counted = Some((Instant::now(), n));
+        let n = match k {
+            Key::User(user) => {
+                let name: String = app.db.with(|c| c.query_row("SELECT username FROM users WHERE id = ?1", [user], |r| r.get(0)))?;
+                files::home_backend(app, &name).du(&RelPath::root()).await?
+            }
+            Key::Group(g) => {
+                let dir = app.cfg.data.join("groups").join(g);
+                if !dir.is_dir() {
+                    0
+                } else {
+                    super::stores::backend(app, &format!("g:{g}"), dir).du(&RelPath::root()).await?
+                }
+            }
+        };
+        self.lock().entry(k.clone()).or_default().counted = Some((Instant::now(), n));
         Ok(n)
     }
 
     /// Something left a home: add it up again next time.
     pub fn forget(&self, user: i64) {
-        if let Some(u) = self.lock().get_mut(&user) {
+        self.forget_key(&Key::User(user));
+    }
+
+    /// Something left a home or a group's folder.
+    pub fn forget_key(&self, k: &Key) {
+        if let Some(u) = self.lock().get_mut(k) {
             u.counted = None;
         }
     }
+}
+
+/// Whose room a write into the target takes; none for a mount (the user's own storage).
+pub fn key_of(t: &files::Target) -> Option<Key> {
+    if t.mount.is_some() {
+        return None;
+    }
+    Some(match &t.group {
+        Some(g) => Key::Group(g.clone()),
+        None => Key::User(t.owner),
+    })
 }
 
 /// A write into a home with a limit. `wrap` counts its bytes; dropping it
 /// settles the count, so a write that fails half way leaves nothing behind.
 pub struct Write {
     app: Arc<App>,
-    user: i64,
+    user: Key,
     limit: u64,
     /// size of the file it replaces
     replaces: u64,
@@ -136,8 +191,20 @@ pub async fn start(app: &Arc<App>, owner: i64, mount: Option<i64>, replaces: u64
     if mount.is_some() {
         return Ok(None);
     }
-    let Some(limit) = limit(app, owner)? else { return Ok(None) };
-    let base = app.quotas.used(app, owner).await?;
+    start_key(app, Key::User(owner), replaces, size).await
+}
+
+/// Before writing into a target: its home's limit, or its group folder's (round 55, F7).
+pub async fn start_for(app: &Arc<App>, t: &files::Target, replaces: u64, size: Option<u64>) -> Res<Option<Write>> {
+    match key_of(t) {
+        Some(k) => start_key(app, k, replaces, size).await,
+        None => Ok(None),
+    }
+}
+
+async fn start_key(app: &Arc<App>, owner: Key, replaces: u64, size: Option<u64>) -> Res<Option<Write>> {
+    let Some(limit) = limit_of(app, &owner)? else { return Ok(None) };
+    let base = app.quotas.used_by(app, &owner).await?;
     // a length that cannot fit: nothing is kept from the start
     let pending = app.quotas.lock().get(&owner).map_or(0, |u| u.pending);
     let too_big = size.is_some_and(|s| s > replaces && (base + pending + s).saturating_sub(replaces) > limit);
@@ -156,7 +223,7 @@ pub async fn start(app: &Arc<App>, owner: i64, mount: Option<i64>, replaces: u64
 impl Write {
     /// The bytes to write; once past the limit the rest is read and dropped, and the end is an error.
     pub fn wrap(&self, data: ByteStream) -> ByteStream {
-        let (app, user, limit, replaces, base) = (self.app.clone(), self.user, self.limit, self.replaces, self.base);
+        let (app, user, limit, replaces, base) = (self.app.clone(), self.user.clone(), self.limit, self.replaces, self.base);
         let (written, over, at_end) = (self.written.clone(), self.over.clone(), self.over.clone());
         let kept = data.filter_map(move |chunk| {
             let keep = |chunk: Bytes| {
@@ -166,7 +233,7 @@ impl Write {
                 let n = chunk.len() as u64;
                 let mine = written.fetch_add(n, Relaxed) + n;
                 let mut m = app.quotas.lock();
-                let u = m.entry(user).or_default();
+                let u = m.entry(user.clone()).or_default();
                 u.pending += n;
                 let home = u.counted.map_or(base, |c| c.1);
                 if mine > replaces && (home + u.pending).saturating_sub(replaces) > limit {
@@ -195,7 +262,7 @@ impl Drop for Write {
     fn drop(&mut self) {
         let n = self.written.load(Relaxed);
         let mut m = self.app.quotas.lock();
-        let u = m.entry(self.user).or_default();
+        let u = m.entry(self.user.clone()).or_default();
         u.pending = u.pending.saturating_sub(n);
         if let (true, Some((_, c))) = (self.stored, u.counted.as_mut()) {
             *c = (*c + n).saturating_sub(self.replaces);

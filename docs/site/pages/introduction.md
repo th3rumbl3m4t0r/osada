@@ -43,8 +43,9 @@ You can start with one machine and add nodes later. Nothing has to be planned up
 
 - It is not a mail server. Mail is [Stalwart](https://stalw.art), which `osada-setup mail` installs
   and osada administers.
-- It is not a sync client. The [desktop app](/desktop/) opens files in place over WebDAV and locks
-  them while a program has them open. A two-way sync folder does not exist yet.
+- It is not a sync client for whole drives. The [desktop app](/desktop/) opens files in place over
+  WebDAV and locks them while a program has them open; [osada-sync](/using/sync) keeps chosen
+  folders (a KeePass database, say) the same on several computers, both ways.
 - osada's own policy for SELinux confinement is not packaged yet. Its services run unconfined
   (`unconfined_service_t`), which works with SELinux enforcing.
 

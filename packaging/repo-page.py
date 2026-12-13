@@ -31,6 +31,10 @@ groups = [("EL 9", "el9/x86_64", RPM), ("EL 10", "el10/x86_64", RPM)]
 fedora = sorted(os.listdir(os.path.join(site, "fedora"))) if os.path.isdir(os.path.join(site, "fedora")) else []
 groups += [(f"Fedora {v}", f"fedora/{v}/x86_64", RPM) for v in fedora]
 groups += [("Debian, Ubuntu", "deb/pool", DEB)]
+PKG = r"(.+)-([^-]+)\.pkg$"
+fbsd = sorted(d for d in os.listdir(os.path.join(site, "freebsd")) if d.startswith("FreeBSD:")) \
+    if os.path.isdir(os.path.join(site, "freebsd")) else []
+groups += [(f"FreeBSD {d.split(':')[1]}", f"freebsd/{d}/All", PKG) for d in fbsd]
 rows = []
 for label, rel, pat in groups:
     for name, ver, path, n in listing(rel, pat):
@@ -39,6 +43,50 @@ for label, rel, pat in groups:
 tarballs = sorted(os.listdir(os.path.join(site, "tarballs"))) if os.path.isdir(os.path.join(site, "tarballs")) else []
 tb = "".join(f"<li><a href=\"tarballs/{e(t)}\">{e(t)}</a></li>" for t in tarballs)
 u = e(url)
+has_sync = any(f.startswith("osada-sync-") for f in os.listdir(os.path.join(site, "el10/x86_64"))) \
+    if os.path.isdir(os.path.join(site, "el10/x86_64")) else False
+sync = f"""
+<h2>osada-sync: the same folders on every computer</h2>
+<pre><code>dnf install -y osada-sync          # or: apt-get install -y osada-sync
+# then as yourself (not root), with a WebDAV password made in osada's account settings:
+osada-sync setup https://osada.example.org you      # the password on stdin
+osada-sync add ~/KeePass Home/KeePass
+systemctl --user enable --now osada-sync</code></pre>
+<p>A folder here is kept the same as a folder in your osada, both ways: a KeePass database saved
+on one computer is on the others within seconds. When a file changed on two computers before
+either synced, the newer one wins and the other is kept in the folder's
+<code>.osada-sync/replaced/</code> for 30 days.</p>
+""" if has_sync else ""
+has_maildot = any(f.startswith("maildot-") for f in os.listdir(os.path.join(site, "el10/x86_64"))) \
+    if os.path.isdir(os.path.join(site, "el10/x86_64")) else False
+maildot = f"""
+<h2>maildot: mail and calendar for the desktop</h2>
+<pre><code>dnf install -y maildot              # EL 10 (Rocky, RHEL, AlmaLinux) and Fedora 44; FreeBSD: below</code></pre>
+<p>A GTK 4 mail app for Stalwart (the mail server osada sets up): mail over JMAP with push, every
+message kept and searched locally, OpenPGP built in, Sieve filters as plain rules, calendars over
+CalDAV. Source: <a href="https://github.com/th3rumbl3m4t0r/jmaildot">github.com/th3rumbl3m4t0r/jmaildot</a>.</p>
+""" if has_maildot else ""
+fbsd_pub = os.path.join(site, "freebsd", "osada.pub")
+if fbsd:
+    import hashlib
+    fpub = hashlib.sha256(open(fbsd_pub, "rb").read()).hexdigest() if os.path.exists(fbsd_pub) else "?"
+    freebsd = f"""
+<h2>FreeBSD {e(", ".join(d.split(":")[1] for d in fbsd))} (amd64): the desktop apps</h2>
+<pre><code>mkdir -p /usr/local/etc/pkg/keys /usr/local/etc/pkg/repos
+fetch -o /usr/local/etc/pkg/keys/osada.pub {u}/freebsd/osada.pub
+fetch -o /usr/local/etc/pkg/repos/osada.conf {u}/freebsd/osada.conf
+pkg update
+pkg install maildot osada-sync osada-desktop
+# osada-sync: set up as yourself (osada-sync setup …, osada-sync add …), then as root
+sysrc osada_sync_enable=YES osada_sync_user=you
+service osada_sync start</code></pre>
+<p><b>maildot</b> (the mail app), <b>osada-sync</b> (folders kept the same on every machine, through
+your osada's files) and <b>osada desktop</b>; the rest comes from FreeBSD's own repository. pkg does
+not take GPG keys: this repository's catalogue is signed with an RSA key of its own,
+<a href="freebsd/osada.pub">osada.pub</a>, sha256 <span class="fpr">{fpub}</span>.</p>
+"""
+else:
+    freebsd = ""
 
 print(f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -65,7 +113,7 @@ a {{ color: var(--acc); }}
 <h1><span>osada</span> packages</h1>
 <p class="lead">Self-hosted files, wiki, sign-in and groupware for a household or an organisation:
 on one machine, or a first node at home with edges in the cloud.</p>
-<p>Everything here is signed with one key, fingerprint <span class="fpr">{e(fpr)}</span>
+<p>Everything for Linux here is signed with one key, fingerprint <span class="fpr">{e(fpr)}</span>
 (<a href="RPM-GPG-KEY-osada">armored</a>, <a href="osada.gpg">binary for apt</a>). As root:</p>
 
 <h2>Rocky Linux, AlmaLinux, RHEL, CentOS Stream 9 and 10</h2>
@@ -106,6 +154,7 @@ dnf install -y osada-desktop</code></pre>
 drawings open in osada's office), and the same office for files on this computer: LibreOffice in
 WebAssembly with Basic and VBA, saving by itself. From the menu, or <code>osada-desktop FILE</code>.</p>
 
+{sync}{maildot}{freebsd}
 <h2>The whole guide</h2>
 <p><a href="INSTALL.md">INSTALL.md</a>: every way to start (one VM; home and an edge; more nodes),
 mail, certificates, upgrading, where things are, removing.</p>

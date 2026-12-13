@@ -133,6 +133,22 @@ fn issuer<'a>(app: &'a App, remote: &Option<Extension<Remote>>, https: bool) -> 
     app.cfg.public_url.as_deref().filter(|u| u.starts_with("https://")).ok_or_else(AppError::not_found)
 }
 
+/// The issuer a page asked for through the edge (`remote`), the https listener or the LAN finds
+/// (webmail.rs fills it into maildot's page).
+pub(crate) fn issuer_for(app: &App, remote: bool, https: bool) -> Option<String> {
+    let lan = app.cfg.oidc_issuer.as_deref()?;
+    if !remote && !https {
+        return Some(lan.to_string());
+    }
+    app.cfg.public_url.as_deref().filter(|u| u.starts_with("https://")).map(|u| u.trim_end_matches('/').to_string())
+}
+
+/// The webmail inside osada (Round 51, webmail.rs): maildot at `<issuer>/mail/app/` signs in as its
+/// client without that address being registered.
+fn own_webmail(client: &Client, iss: &str, uri: &str) -> bool {
+    client.name == crate::osada1::sendmail::CLIENT && uri == format!("{}/mail/app/", iss.trim_end_matches('/'))
+}
+
 /* ---- the signing key ---- */
 
 struct Signer {
@@ -562,7 +578,7 @@ fn authorize(app: &App, remote: Option<Extension<Remote>>, https: bool, headers:
         Ok(None) => return error_page("no program with this client_id"),
         Err(e) => return e.into_response(),
     };
-    let Some(uri) = req.redirect_uri.clone().filter(|u| client.redirect_uris.contains(u)) else {
+    let Some(uri) = req.redirect_uri.clone().filter(|u| client.redirect_uris.contains(u) || own_webmail(&client, iss, u)) else {
         return error_page(&format!("the redirect_uri is not one registered for {}", client.name));
     };
     let (out, iss) = back_to(app, iss, remote.is_some() || https, &uri);

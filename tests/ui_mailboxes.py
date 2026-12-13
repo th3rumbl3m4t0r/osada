@@ -111,7 +111,7 @@ try:
     b.js("document.querySelector('.modal textarea').value = 'a@example.org\\n*@example.org'")
     click(b, "save")
     check("Stalwart has the alias", until("alias", lambda: accounts()["anna@anna.ca.example.org"]["aliases"] == ["a@example.org"]), accounts())
-    check("and the catch-all", catch_alls().get("example.org") == "anna@anna.ca.example.org", catch_alls())
+    check("and the catch-all", until("catch-all", lambda: catch_alls().get("example.org") == "anna@anna.ca.example.org"), catch_alls())
     check("ben's alias is refused for anna", api(b, "POST", "/api/admin/mail/action", {"op": "mailbox_set", "user": uid["ben"], "address": "a@example.org"})[0] == 400)
 
     # a new address: renamed in Stalwart
@@ -153,6 +153,39 @@ try:
     click(b, "remove with its mail")
     check("gone from Stalwart", until("gone", lambda: "anna@example.org" not in accounts()), accounts())
     check("and from anna", until("no mailbox", lambda: api(b, "GET", f"/api/admin/users/{uid['anna']}")[1]["user"].get("mailbox") is None))
+    # the mail server's own settings (Round 50): each saves when changed, read back from Stalwart
+    def mset():
+        r = api(b, "POST", "/api/admin/mail/action", {"op": "settings"})
+        return r[1]["result"] if r[0] == 200 else {}
+    was = mset()
+    check("the settings, read", was.get("server", "").startswith("Stalwart") and "spam" in was and "checks" in was, was)
+    b.load("/admin/mail")
+    check("the mail server window", b.wait("!!document.querySelector('[data-set=\"spam.enabled\"]')", 15), b.text())
+    on = b.js("document.querySelector('[data-set=\"spam.enabled\"]').checked")
+    check("the spam filter as Stalwart has it", on == was["spam"]["enabled"], on)
+    b.js("document.querySelector('[data-set=\"spam.enabled\"]').click()")
+    check("spam filter switched", until("spam", lambda: mset()["spam"]["enabled"] == (not on)))
+    b.js("(() => { const i = document.querySelector('[data-set=\"spam.greylist_minutes\"]'); i.value = '12'; i.dispatchEvent(new Event('change')); })()")
+    check("greylisting 12 minutes", until("grey", lambda: mset()["spam"]["greylist_minutes"] == 12))
+    b.js("(() => { const i = document.querySelector('[data-set=\"spam.greylist_minutes\"]'); i.value = ''; i.dispatchEvent(new Event('change')); })()")
+    check("greylisting off", until("grey off", lambda: mset()["spam"]["greylist_minutes"] is None))
+    b.js("(() => { const s = document.querySelector('[data-set=\"checks.spf\"]'); s.value = 'strict'; s.dispatchEvent(new Event('change')); })()")
+    check("SPF strict", until("spf", lambda: mset()["checks"]["spf"] == "strict"))
+    b.js("(() => { const i = document.querySelector('[data-set=\"limits.message_mb\"]'); i.value = '40'; i.dispatchEvent(new Event('change')); })()")
+    check("largest message 40 MB", until("size", lambda: mset()["limits"]["message_mb"] == 40))
+    b.js("(() => { const i = document.querySelector('[data-set=\"trash_days\"]'); i.value = '21'; i.dispatchEvent(new Event('change')); })()")
+    check("trash after 21 days", until("trash", lambda: mset()["trash_days"] == 21))
+    # a number out of range: refused, shown, and the page reads Stalwart again
+    b.js("(() => { const i = document.querySelector('[data-set=\"limits.message_mb\"]'); i.value = '99999'; i.dispatchEvent(new Event('change')); })()")
+    check("too big refused", until("refused", lambda: b.js("document.querySelector('[data-set=\"limits.message_mb\"]').value") == "40") and mset()["limits"]["message_mb"] == 40)
+    # an address blocked by hand, then unblocked
+    b.js("(() => { const i = [...document.querySelectorAll('input')].find(i => i.placeholder === 'IP address or network'); i.value = '192.0.2.55'; [...document.querySelectorAll('button')].find(x => x.textContent === 'block').click(); })()")
+    check("blocked", until("blocked", lambda: any(x["address"] == "192.0.2.55" for x in mset()["blocked"])))
+    check("in the table", b.wait("[...document.querySelectorAll('#mail-blocked td, table.grid td')].some(t => t.textContent === '192.0.2.55')", 10))
+    b.js("[...document.querySelectorAll('table.grid tr.data')].find(r => [...r.cells].some(c => c.textContent === '192.0.2.55')).querySelector('button').click()")
+    check("unblocked", until("unblocked", lambda: not any(x["address"] == "192.0.2.55" for x in mset()["blocked"])))
+    check("a bad address refused", api(b, "POST", "/api/admin/mail/action", {"op": "block", "address": "nope"})[0] == 400)
+
     # the sign-in page's 401, and the refusal asked for above
     check("no page errors", not [e for e in b.errors if "401" not in e and not ("400" in e and e.endswith("/api/admin/mail/action"))], b.errors)
 finally:

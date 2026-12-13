@@ -23,6 +23,8 @@ script() { # package folder, name, content
 # ---- osada: the program and osada-setup
 P=$B/osada
 install -Dm755 "$S/osada" "$P/usr/bin/osada"
+# the webmail: osada serves it at /mail (Round 51); osada-setup mail also gives it to Stalwart
+install -Dm644 -t "$P/usr/share/osada" "$S"/maildot-webmail-*.zip
 install -Dm755 "$S/osada-setup" "$P/usr/sbin/osada-setup"
 install -Dm644 "$S/INSTALL.md" "$P/usr/share/doc/osada/INSTALL.md"
 install -Dm644 "$S/README.md" "$P/usr/share/doc/osada/README.md"
@@ -36,6 +38,8 @@ Architecture: amd64
 Maintainer: $MAINT
 Installed-Size: $n
 Depends: libc6 (>= 2.34), libgcc-s1, systemd, passwd, util-linux, iproute2, hostname, curl, ca-certificates
+Replaces: osada-mail (<< 0.3.28)
+Breaks: osada-mail (<< 0.3.28)
 Suggests: podman, ufw | firewalld
 Section: net
 Priority: optional
@@ -70,7 +74,6 @@ P=$B/osada-mail
 mkdir -p "$P/usr/share/doc/osada-mail"
 sed 's/dnf/apt/g' "$S/mail.txt" > "$P/usr/share/doc/osada-mail/README"
 install -m644 "$S/LICENSE" "$P/usr/share/doc/osada-mail/copyright"
-install -Dm644 -t "$P/usr/share/osada" "$S"/maildot-webmail-*.zip
 n=$(size "$P")
 mkdir -p "$P/DEBIAN"
 cat > "$P/DEBIAN/control" <<EOF

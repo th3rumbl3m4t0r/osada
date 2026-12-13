@@ -2,7 +2,7 @@
 
 **osada desktop** (`osada-desktop`) is osada in a window of its own on a Linux computer, together
 with osada's office for files on that computer. It is made for the people rather than the
-servers, and is packaged for Rocky Linux, AlmaLinux and RHEL 9 and 10.
+servers, and is packaged for Rocky Linux, AlmaLinux and RHEL 9 and 10, and for FreeBSD 15.
 
 ## Installing it
 
@@ -13,6 +13,24 @@ sudo dnf install -y osada-desktop
 
 It is in the menu as **osada desktop**, or `osada-desktop FILE` from a terminal. Updates come with
 `dnf update`, within the hour of a release.
+
+## FreeBSD
+
+On FreeBSD 15 (amd64) it comes from osada's own pkg repository, with **maildot** (the mail app)
+and [osada-sync](/using/sync); Electron and the rest come from FreeBSD's repository. As root:
+
+```
+mkdir -p /usr/local/etc/pkg/keys /usr/local/etc/pkg/repos
+fetch -o /usr/local/etc/pkg/keys/osada.pub https://repo.th3rumbl3.com/freebsd/osada.pub
+fetch -o /usr/local/etc/pkg/repos/osada.conf https://repo.th3rumbl3.com/freebsd/osada.conf
+pkg update
+pkg install osada-desktop maildot osada-sync
+```
+
+pkg does not take GPG keys, so this repository's catalogue is signed with an RSA key of its own,
+`osada.pub`; its sha256 is on [the repository's page](https://repo.th3rumbl3.com/). The app runs as
+an ordinary user (Chromium's sandbox does not run as root). It has been tried less on FreeBSD
+than on Linux.
 
 ## Signing in and pairing
 
@@ -76,9 +94,25 @@ your osada's version and who is signed in, the office files' version, Electron a
 ## Settings
 
 The app's settings: the server, the pairing, the table of file types and what opens them, the
-choices made for single files, osada in Files, and starting with the computer (in the background).
+choices made for single files, osada in Files, synced folders, and starting with the computer (in
+the background).
 
-::: note Not yet
-A two-way sync folder is not part of the app yet. KDE and programs other than LibreOffice have
-been tried less than GNOME.
+### Synced folders
+
+Folders kept the same on every computer (a KeePass database, say) are
+[osada-sync](/using/sync)'s, a small program of its own beside the app (install it first:
+`dnf install osada-sync`, `apt-get install osada-sync` or `pkg install osada-sync`). The settings'
+**synced folders** part (since 0.2.5) does what its commands do:
+
+- **set up for this osada**: makes a WebDAV password of its own, `osada-sync on <computer>`, through
+  the app's signed-in window, and signs osada-sync in with it. Sign in to osada in the app first.
+- a folder here (typed, or **choose…**) and where it goes in osada (`Home/<its name>` unless you
+  say otherwise), then **sync it**: the first pass runs at once.
+- each folder with its last pass, or its problem; **stop syncing** deletes nothing.
+- **keep them in sync in the background** (Linux): the systemd user service, from the login on.
+  On FreeBSD the settings show the two lines to run as root (rc.d), elsewhere what to run.
+- **sync now**: one pass over every folder.
+
+::: note
+KDE and programs other than LibreOffice have been tried less than GNOME.
 :::

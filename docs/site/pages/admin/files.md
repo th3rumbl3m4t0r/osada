@@ -38,12 +38,15 @@ node running (see [the command line](/admin/command-line)).
 
 Each account, and each group folder, can have a **storage limit** (users table: *storage limit*,
 *used*). Accounts close to their limit show in the warning colour. People see their use in files.
+A group folder has its OU's storage limit (admin → OUs), counted over everything in the folder,
+whoever wrote it; a member's own home is counted apart. No limit on the OU: no limit on the folder.
 
 ## Group folders
 
 A group folder belongs to a group, not a person: its members read and write it. It sits in the
 group's OU and is kept where that OU's files are. Its limit is set here, and the nightly backup
 includes it.
+Its limit is its OU's storage limit (above).
 
 ## The search index
 

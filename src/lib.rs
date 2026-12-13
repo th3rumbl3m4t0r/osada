@@ -22,6 +22,7 @@ pub mod filesdir;
 pub mod linkstats;
 pub mod livetarget;
 pub mod mail;
+pub mod mail_settings;
 pub mod maillog;
 pub mod node;
 pub mod nodebackup;

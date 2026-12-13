@@ -84,6 +84,7 @@ impl<'a> Ctx<'a> {
         match s {
             Subject::User { id } => format!("user {}", self.user(id).map_or(id.as_str(), |u| u.name.as_str())),
             Subject::Group { id } => format!("group {}", self.group(id).map_or(id.as_str(), |g| g.name.as_str())),
+            Subject::Module { id } => format!("module {id}"),
         }
     }
 }
@@ -354,7 +355,7 @@ impl Node {
         for (&ou, d) in &inner.dirs {
             for g in d.state.grants.values() {
                 let id = match &g.subject {
-                    Subject::User { id } | Subject::Group { id } => id.clone(),
+                    Subject::User { id } | Subject::Group { id } | Subject::Module { id } => id.clone(),
                 };
                 roles.entry(id).or_default().push(format!("{} @ {}", g.role, paths.get(&ou).map_or("", String::as_str)));
             }
@@ -416,7 +417,7 @@ impl Node {
         for (&ou, d) in &inner.dirs {
             for g in d.state.grants.values() {
                 let id = match &g.subject {
-                    Subject::User { id } | Subject::Group { id } => id.clone(),
+                    Subject::User { id } | Subject::Group { id } | Subject::Module { id } => id.clone(),
                 };
                 roles.entry(id).or_default().push(format!("{} @ {}", g.role, paths.get(&ou).map_or("", String::as_str)));
             }
@@ -524,6 +525,7 @@ impl Node {
                     go: match &g.subject {
                         Subject::User { id } => format!("/admin/users/{id}"),
                         Subject::Group { id } => format!("/admin/groups/{id}"),
+                        Subject::Module { id } => format!("/admin/permissions?m={id}"),
                     },
                 }));
                 if may(Perm::ClusterManage, root) {

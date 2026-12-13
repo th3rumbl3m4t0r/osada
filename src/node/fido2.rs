@@ -139,7 +139,7 @@ impl Node {
         rule.check(&[Factor::Password, Factor::Fido2 { verified: false }]).map_err(|m| failed(format!("{m:?}")))?;
         let (token, session) = self.open_session(&u, addr, &["pwd", "fido2"], None);
         if t.fido2_enrol {
-            let actor = Actor { user: u.clone(), sid: session.sid.clone(), addr: addr.into() };
+            let actor = Actor { user: u.clone(), sid: session.sid.clone(), addr: addr.into(), via: None };
             self.log_auth_as(&actor, "fido2_added", Verbosity::Minimal, json!({ "user": u.id, "name": u.name, "key": key_id, "why": "registered at sign-in" }));
         }
         Ok((token, session))

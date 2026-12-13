@@ -219,6 +219,20 @@ pre.mono { white-space: pre-wrap; word-break: break-all; background: var(--panel
 .pop-back { position: fixed; inset: 0; z-index: 90; }
 .win.pop { position: fixed; display: flex; flex-direction: column; max-height: calc(100vh - 8px); box-shadow: 3px 3px 0 rgba(0, 0, 0, .35); }
 
+/* Round 54: on a phone what can be done with a file is in a bar under the list, there once a file
+   is picked (app.js FilesView.layout), with only what can be done */
+.acts { display: contents; }
+.selbar { display: none; border-bottom: 0; border-top: 1px solid var(--border); }
+.filewin.phone.picked .selbar { display: flex; }
+.selbar .sep, .selbar button:disabled, .selbar button[hidden] { display: none; }
+/* the toolbar over the list one line: upload, a folder, new, the filter taking what is left */
+.filewin.phone .toolbar:not(.selbar) .spacer { display: none; }
+.filewin.phone .toolbar:not(.selbar) > button, .filewin.phone .toolbar:not(.selbar) > select { flex: none; padding-left: 8px; padding-right: 8px; }
+.filewin.phone .toolbar:not(.selbar) .filter { flex: 1 1 0; width: auto; min-width: 56px; }
+/* "new…" as wide as its words, not as its longest choice */
+.filewin.phone .toolbar:not(.selbar) > select { width: 84px; }
+.filewin.phone table.files th.sz { width: 78px; }
+
 /* ---- narrow screens ---- */
 @media (max-width: 760px) {
   #app { padding: 4px; }

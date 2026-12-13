@@ -17,7 +17,8 @@ a **theme** of their own and share it with everyone on the instance.
   who made it and which look it builds on.
 
 Click a card and the look changes at once, on every page: the files and the search as well as the
-start page, chat, the calendar and the admin pages.
+start page, chat, the calendar, the admin pages and the webmail (maildot follows modern and the
+themes built on it; a theme's sheet applies there too).
 
 Under the cards:
 

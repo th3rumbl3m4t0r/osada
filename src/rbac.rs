@@ -11,6 +11,20 @@
 //!
 //! Some permissions concern the whole cluster (node control, handovers, the
 //! settings); they only come from a grant at the root.
+//!
+//! Modules (Round 52): a module instance of node control (`module:<name>`) or
+//! a program signing in with osada (`app:<client>`) is a subject too. Its
+//! grants name permissions one by one (the role `custom`) and say how it uses
+//! them: **own** (it acts by itself, with a module key). Own grants follow the
+//! OU tree as roles do, and each permission can be traced to the grant that
+//! gives it (`origins`).
+//!
+//! Round 53 (the owner: "if a user has admin on some OU the module would give
+//! them the same permission on the same objects"): acting for a signed-in
+//! person is one switch per module, a **follow** grant at the root. The module
+//! then has exactly that person's permissions, OU by OU, nothing set per OU;
+//! the grant's permissions are a cap, taken away everywhere ("the person's
+//! rights, minus …"). Round 52's per-OU delegated grants no longer count.
 
 use std::collections::BTreeSet;
 
@@ -99,7 +113,32 @@ pub fn role(name: &str) -> Option<&'static Role> {
 pub enum Subject {
     User { id: String },
     Group { id: String },
+    /// `module:<instance>` or `app:<OIDC client>` (Round 52)
+    Module { id: String },
 }
+
+/// How a module uses a grant (Round 52).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// by itself (a module key)
+    #[default]
+    Own,
+    /// for the signed-in person: Round 52's per-OU grants, no longer counted (Round 53)
+    Delegated,
+    /// acts for the signed-in person with exactly their permissions; the grant's permissions are
+    /// taken away (a cap); at the root only (Round 53)
+    Follow,
+}
+
+impl Mode {
+    pub fn is_own(&self) -> bool {
+        *self == Mode::Own
+    }
+}
+
+/// Permissions named one by one (modules' grants).
+pub const CUSTOM: &str = "custom";
 
 /// A role for a subject, over the OU whose directory keeps the grant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +146,70 @@ pub struct Grant {
     pub id: String,
     pub role: String,
     pub subject: Subject,
+    /// the role `custom`: these permissions
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub perms: Vec<Perm>,
+    /// a module's grant: own or delegated
+    #[serde(default, skip_serializing_if = "Mode::is_own")]
+    pub mode: Mode,
+}
+
+impl Grant {
+    /// What the grant gives.
+    pub fn gives(&self) -> Vec<Perm> {
+        if self.role == CUSTOM {
+            return self.perms.clone();
+        }
+        role(&self.role).map(|r| r.perms.to_vec()).unwrap_or_default()
+    }
+}
+
+/// Whether `id` names a module (`module:<instance>`) or a program (`app:<client>`).
+pub fn module_id_ok(id: &str) -> bool {
+    let Some((kind, name)) = id.split_once(':') else { return false };
+    matches!(kind, "module" | "app")
+        && !name.is_empty()
+        && name.len() <= 64
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+/// What module `id` may do in `ou` used as `mode`, by the grants on the way from the root.
+pub fn module_perms_at(p: &Placement, ou: OuId, id: &str, mode: Mode, grants_in: impl Fn(OuId) -> Vec<Grant>) -> BTreeSet<Perm> {
+    origins(p, ou, id, mode, grants_in).into_iter().map(|(perm, _, _)| perm).collect()
+}
+
+/// Whether module `id` acts for the signed-in person (a follow grant at the root), and if so the
+/// permissions taken away from what the person may (the cap).
+pub fn follows(p: &Placement, id: &str, grants_in: impl Fn(OuId) -> Vec<Grant>) -> Option<BTreeSet<Perm>> {
+    let root = p.root()?;
+    let me = Subject::Module { id: id.to_string() };
+    grants_in(root).into_iter().find(|g| g.subject == me && g.mode == Mode::Follow).map(|g| g.perms.into_iter().collect())
+}
+
+/// What a module following a person may do where the person may do `theirs`: theirs minus the cap.
+pub fn follow_perms(theirs: &BTreeSet<Perm>, cap: &BTreeSet<Perm>) -> BTreeSet<Perm> {
+    theirs.difference(cap).copied().collect()
+}
+
+/// Where each of module `id`'s permissions in `ou` comes from: (permission, the OU of the
+/// grant, the grant), the nearest to the root first.
+pub fn origins(p: &Placement, ou: OuId, id: &str, mode: Mode, grants_in: impl Fn(OuId) -> Vec<Grant>) -> Vec<(Perm, OuId, String)> {
+    let Ok(path) = p.path(ou) else { return Vec::new() };
+    let me = Subject::Module { id: id.to_string() };
+    let mut out: Vec<(Perm, OuId, String)> = Vec::new();
+    for (i, o) in path.iter().enumerate() {
+        for g in grants_in(*o) {
+            if g.subject != me || g.mode != mode {
+                continue;
+            }
+            for perm in g.gives() {
+                if (perm != ClusterManage || i == 0) && !out.iter().any(|(x, _, _)| *x == perm) {
+                    out.push((perm, *o, g.id.clone()));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// What `subjects` (a user and the groups it is in) may do in `ou`, given
@@ -119,8 +222,7 @@ pub fn perms_at(p: &Placement, ou: OuId, subjects: &[Subject], grants_in: impl F
             if !subjects.contains(&g.subject) {
                 continue;
             }
-            let Some(r) = role(&g.role) else { continue };
-            out.extend(r.perms.iter().copied().filter(|&perm| perm != ClusterManage || i == 0));
+            out.extend(g.gives().into_iter().filter(|&perm| perm != ClusterManage || i == 0));
         }
     }
     out
@@ -217,6 +319,47 @@ mod tests {
     use crate::placement::{Node, NodeId, Ou, Role as NodeRole};
     use std::collections::BTreeMap;
 
+    #[test]
+    fn modules_get_permissions_own_and_delegated() {
+        let p = tree();
+        let m = Subject::Module { id: "app:hr".into() };
+        let g = |id: &str, perms: Vec<Perm>, mode| Grant { id: id.into(), role: CUSTOM.into(), subject: m.clone(), perms, mode };
+        let grants = |o: OuId| match o {
+            x if x == EMEA => vec![g("m1", vec![DirectoryRead, DirectoryManage], Mode::Own), g("m2", vec![DirectoryRead, PasswordSet, ClusterManage], Mode::Delegated)],
+            x if x == DE => vec![g("m3", vec![AccountLock], Mode::Own)],
+            _ => vec![],
+        };
+        assert_eq!(module_perms_at(&p, DE, "app:hr", Mode::Own, grants), [DirectoryRead, DirectoryManage, AccountLock].into());
+        assert!(module_perms_at(&p, ROOT, "app:hr", Mode::Own, grants).is_empty());
+        // cluster-manage comes from the root only
+        assert_eq!(module_perms_at(&p, DE, "app:hr", Mode::Delegated, grants), [DirectoryRead, PasswordSet].into());
+        let o = origins(&p, DE, "app:hr", Mode::Own, grants);
+        assert!(o.contains(&(AccountLock, DE, "m3".into())) && o.contains(&(DirectoryRead, EMEA, "m1".into())), "{o:?}");
+        assert!(module_perms_at(&p, DE, "app:other", Mode::Own, grants).is_empty());
+        // people's roles are not modules'
+        assert!(perms_at(&p, DE, &[user("x")], grants).is_empty());
+        // Round 53: acting for a person is a follow grant at the root, its permissions the cap
+        assert!(follows(&p, "app:hr", grants).is_none(), "per-OU delegated grants do not make it follow");
+        let with_follow = |o: OuId| {
+            let mut v = grants(o);
+            if o == ROOT {
+                v.push(g("f1", vec![DirectoryManage], Mode::Follow));
+            }
+            if o == EMEA {
+                v.push(g("f2", vec![], Mode::Follow));
+            }
+            v
+        };
+        let cap = follows(&p, "app:hr", with_follow).unwrap();
+        assert_eq!(cap, [DirectoryManage].into(), "the root's follow grant only");
+        assert!(follows(&p, "app:other", with_follow).is_none());
+        let anna: BTreeSet<Perm> = Perm::ALL.into();
+        assert_eq!(follow_perms(&anna, &cap).len(), Perm::ALL.len() - 1);
+        assert!(!follow_perms(&anna, &cap).contains(&DirectoryManage));
+        assert_eq!(follow_perms(&anna, &BTreeSet::new()), anna, "no cap: exactly the person");
+        assert!(module_id_ok("module:mail") && module_id_ok("app:hr-sync") && !module_id_ok("hr") && !module_id_ok("user:x") && !module_id_ok("app:"));
+    }
+
     const ROOT: OuId = OuId(1);
     const EMEA: OuId = OuId(2);
     const DE: OuId = OuId(3);
@@ -240,10 +383,10 @@ mod tests {
     fn roles_reach_down_not_across() {
         let p = tree();
         let grants: BTreeMap<OuId, Vec<Grant>> = [
-            (DE, vec![Grant { id: "g1".into(), role: "user-admin".into(), subject: user("anna") }]),
-            (EMEA, vec![Grant { id: "g2".into(), role: "auditor".into(), subject: Subject::Group { id: "audit".into() } }]),
-            (ROOT, vec![Grant { id: "g3".into(), role: "admin".into(), subject: user("root") }]),
-            (CZ, vec![Grant { id: "g4".into(), role: "admin".into(), subject: user("cz") }]),
+            (DE, vec![Grant { id: "g1".into(), role: "user-admin".into(), subject: user("anna"), perms: vec![], mode: Mode::Own }]),
+            (EMEA, vec![Grant { id: "g2".into(), role: "auditor".into(), subject: Subject::Group { id: "audit".into() }, perms: vec![], mode: Mode::Own }]),
+            (ROOT, vec![Grant { id: "g3".into(), role: "admin".into(), subject: user("root"), perms: vec![], mode: Mode::Own }]),
+            (CZ, vec![Grant { id: "g4".into(), role: "admin".into(), subject: user("cz"), perms: vec![], mode: Mode::Own }]),
         ]
         .into();
         let at = |ou, who: &[Subject]| perms_at(&p, ou, who, |o| grants.get(&o).cloned().unwrap_or_default());

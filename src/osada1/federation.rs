@@ -818,7 +818,7 @@ async fn in_ls(State(app): State<Arc<App>>, user: User, Path(id): Path<i64>, Que
 }
 
 async fn in_raw(State(app): State<Arc<App>>, user: User, Path(id): Path<i64>, Query(q): Query<PathQ>, headers: HeaderMap) -> Res<Response> {
-    let (p, remote, secret, _) = incoming(&app, &user, id).await?;
+    let (p, remote, secret, share_name) = incoming(&app, &user, id).await?;
     let mut rel = format!("/shares/{remote}/raw?path={}", utf8_percent_encode(&q.path, ENC));
     if q.dl.is_some() {
         rel.push_str("&dl=1");
@@ -832,15 +832,22 @@ async fn in_raw(State(app): State<Arc<App>>, user: User, Path(id): Path<i64>, Qu
         return Err(AppError::new(passed(status.as_u16()), e));
     }
     let mut out = Response::builder().status(status);
-    for h in [header::CONTENT_TYPE, header::CONTENT_LENGTH, header::CONTENT_RANGE, header::ACCEPT_RANGES, header::ETAG, header::LAST_MODIFIED, header::CONTENT_DISPOSITION, header::CONTENT_SECURITY_POLICY] {
+    for h in [header::CONTENT_LENGTH, header::CONTENT_RANGE, header::ACCEPT_RANGES, header::ETAG, header::LAST_MODIFIED] {
         if let Some(v) = r.headers().get(h.as_str()).and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok()) {
             out = out.header(h, v);
         }
     }
-    // what another instance serves is never a page of this one
-    out = out.header(header::X_CONTENT_TYPE_OPTIONS, "nosniff").header(header::CACHE_CONTROL, "private, no-store");
-    if r.headers().get(header::CONTENT_SECURITY_POLICY.as_str()).is_none() {
-        out = out.header(header::CONTENT_SECURITY_POLICY, "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'");
+    // what another instance serves is never a page of this one: its type, disposition and policy
+    // are this instance's own rules for the name, never the peer's (round 55, F3)
+    let name = q.path.trim_end_matches('/').rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(&share_name).to_string();
+    let (ctype, sandbox) = http_util::content_type(&name);
+    out = out
+        .header(header::CONTENT_TYPE, ctype)
+        .header(header::CONTENT_DISPOSITION, http_util::disposition(&name, q.dl.is_some()))
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CACHE_CONTROL, "private, no-store");
+    if sandbox {
+        out = out.header(header::CONTENT_SECURITY_POLICY, http_util::SANDBOX);
     }
     out.body(Body::from_stream(r.bytes_stream())).map_err(AppError::internal)
 }

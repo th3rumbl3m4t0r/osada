@@ -61,12 +61,18 @@ impl Node {
             let inner = self.lock();
             let secret = inner.creds.get(&u.ou).and_then(|c| c.state.totp.get(&u.id)).and_then(|h| hex::decode(h).ok()).ok_or("you have no TOTP here")?;
             let needed = inner.cluster.state().placement.sign_in_rule(u.ou).unwrap_or_default().second_factor;
+            if inner.totp_blocked(&u.id) {
+                return Err(super::TOTP_WAIT.into());
+            }
             (secret, inner.totp_used.get(&u.id).copied(), needed)
         };
         if let Some(ou) = needed {
             return Err(format!("{} asks for a second factor: your TOTP stays", self.cluster_state().placement.ou_path(ou)));
         }
-        let step = totp::check(&secret, typed, now_ms() / 1000, last).ok_or("wrong code")?;
+        let Some(step) = totp::check(&secret, typed, now_ms() / 1000, last) else {
+            self.lock().totp_wrong_code(&u.id);
+            return Err("wrong code".into());
+        };
         self.lock().totp_used.insert(u.id.clone(), step);
         self.store_totp(u, None, &actor.label()).await?;
         self.log_auth_as(actor, "totp_removed", Verbosity::Minimal, json!({ "user": u.id, "name": u.name, "why": "taken off by the user" }));

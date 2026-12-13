@@ -35,6 +35,7 @@ const remote = require('./lib/remote');
 const opened = require('./lib/opened');
 const engine = require('./lib/engine');
 const filesmount = require('./lib/filesmount');
+const sync = require('./lib/sync');
 
 const { config } = cfg;
 const SCHEME = 'osada-app';
@@ -346,6 +347,24 @@ async function pair(win) {
   } catch (e) { /* not signed in yet */ } finally { pairing = false; }
 }
 
+/* Round 57: a WebDAV password of its own for another program on this computer (osada-sync), made
+   through the signed-in osada window as pairing does: { user, password } */
+async function davPassword(name) {
+  if (!config.server) throw new Error('set your osada first (above)');
+  if (!serverWin || serverWin.isDestroyed()) serverWindow();
+  const wc = serverWin.webContents;
+  if (wc.isLoading()) await new Promise(r => wc.once('did-stop-loading', r));
+  const r = inside(wc.getURL()) ? await wc.executeJavaScript(`(async () => {
+    const me = await fetch('/api/me', { credentials: 'same-origin' });
+    if (!me.ok) return null;
+    const r = await fetch('/api/account/dav-passwords', { method: 'POST', credentials: 'same-origin',
+      headers: { 'x-shelf': '1', 'content-type': 'application/json' }, body: JSON.stringify({ name: ${JSON.stringify(name)} }) });
+    return r.ok ? r.json() : null;
+  })()`, true).catch(() => null) : null;
+  if (!r || !r.password || !r.user) throw new Error('sign in to osada in the app\'s window first, then try again');
+  return r;
+}
+
 /* ---- opening osada's files on this computer ---- */
 const fileKey = (loc, p) => `${config.server}\n${loc}\n${p}`;
 const encP = p => '/' + remote.enc(p);
@@ -581,6 +600,21 @@ ipcMain.handle('set:autostart', guard(fromApp, (_e, on) => autostart(!!on)));
 ipcMain.handle('set:server', guard(fromApp, (_e, url) => setServer(url)));
 ipcMain.handle('set:unpair', guard(fromApp, () => { config.pw = ''; config.user = ''; pairChecked = false; cfg.save(); }));
 
+/* Round 57: synced folders (osada-sync) */
+ipcMain.handle('set:sync', guard(fromApp, async () => Object.assign(await sync.status(), { osada: config.server, osadaUser: config.user })));
+ipcMain.handle('set:syncSetup', guard(fromApp, async () => {
+  const r = await davPassword(`osada-sync on ${os.hostname()}`);
+  return sync.setup(config.server, r.user, r.password);
+}));
+ipcMain.handle('set:syncPick', guard(fromApp, async () => {
+  const r = await dialog.showOpenDialog(settingsWin || undefined, { title: 'a folder to keep in sync', properties: ['openDirectory', 'createDirectory'] });
+  return r.canceled ? '' : r.filePaths[0];
+}));
+ipcMain.handle('set:syncAdd', guard(fromApp, (_e, local, remote) => sync.add(String(local || ''), String(remote || ''))));
+ipcMain.handle('set:syncRemove', guard(fromApp, (_e, local) => sync.remove(String(local || ''))));
+ipcMain.handle('set:syncOnce', guard(fromApp, () => sync.once()));
+ipcMain.handle('set:syncService', guard(fromApp, (_e, on) => sync.setService(!!on)));
+
 ipcMain.handle('start:config', guard(fromApp, () => ({ server: config.server, recent: (config.recent || []).filter(p => fs.existsSync(p)) })));
 ipcMain.handle('start:server', guard(fromApp, (_e, url) => {
   const r = setServer(url);
@@ -657,7 +691,7 @@ function menu() {
       { type: 'separator' },
       { label: 'osada (the server)', click: () => serverWindow() },
       { label: 'files open on this computer', click: () => filesWindow() },
-      { label: 'settings: where files open, Files, autostart', click: () => settingsWindow() },
+      { label: 'settings: where files open, Files, synced folders, autostart', click: () => settingsWindow() },
       { type: 'separator' },
       { label: 'open a file on this computer in the office…', accelerator: 'CmdOrCtrl+O', click: () => pickFile(BrowserWindow.getFocusedWindow()) },
       { label: 'the start page: server, recent files', click: () => startWindow() },

@@ -305,7 +305,11 @@ async fn logout(State(app): State<Arc<App>>, remote: Option<Extension<Remote>>, 
 /// passwords for mail programs, encryption at rest; T6).
 /// The webmail: OSADA_MAILDOT_URL, else (Round 24) the one osada-setup mail installs in Stalwart,
 /// at the mail instance's name.
+/// Round 51: osada's own /mail when it can serve the webmail itself (webmail.rs).
 fn maildot_url(app: &App) -> Option<String> {
+    if super::webmail::available(app) {
+        return Some("/mail".into());
+    }
     app.cfg.maildot_url.clone().or_else(|| app.bridge.as_ref().and_then(|b| b.mail_host()).map(|h| format!("https://{h}/maildot/")))
 }
 
@@ -351,8 +355,13 @@ async fn me(State(app): State<Arc<App>>, remote: Option<Extension<Remote>>, head
         apps.push(json!({ "name": name, "title": p["title"], "href": href, "kind": "proxy", "about": format!("Another program, at {host}, in a tab of osada.") }));
     }
     if let Some(m) = &maildot {
-        apps.push(json!({ "name": "mail", "title": "mail", "href": m, "external": true, "about": "Your mail (maildot), in a tab of its own.",
-            "account": mail_account_url(m) }));
+        if m.starts_with('/') {
+            apps.push(json!({ "name": "mail", "title": "mail", "href": m, "about": "Your mail (maildot): read, write, folders and rules, here in osada.",
+                "account": app.bridge.as_ref().and_then(|b| b.mail_host()).map(|h| format!("https://{h}/account/")) }));
+        } else {
+            apps.push(json!({ "name": "mail", "title": "mail", "href": m, "external": true, "about": "Your mail (maildot), in a tab of its own.",
+                "account": mail_account_url(m) }));
+        }
     }
     Ok(Json(json!({
         "id": user.id, "username": user.username, "upn": upn_of(&app, &user.username), "admin": user.admin, "lang": lang,

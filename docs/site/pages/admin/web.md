@@ -32,6 +32,14 @@ share osada's origin, so only administrators with infrastructure rights make the
 and `Authorization` are not passed to it, its `Set-Cookie` is dropped, and its redirects stay under
 `/web/<name>/`.
 
+::: warning A site at /web/ can act as its visitors
+osada keeps its cookies from the site, but the site's own scripts still run in osada's origin and
+can call osada's API as whoever opens them. A flaw in the site (an XSS in Media, in the office
+suite, in any app) then becomes a takeover of that person's osada account, an administrator's too.
+Give a site a **host name of its own** where you can, and use `/web/` only for sites you trust and
+keep up to date. The site dialog says so when *under web* is turned on.
+:::
+
 ## The office site
 
 The office is a site of this kind, marked **office** (one at most). Its folder holds LibreOffice

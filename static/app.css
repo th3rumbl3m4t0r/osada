@@ -381,3 +381,27 @@ a.chainlink { color: var(--accent); }
 #ql-out .gridscroll::-webkit-scrollbar-track, .topscroll::-webkit-scrollbar-track { background: var(--panel-2); }
 #ql-out .gridscroll::-webkit-scrollbar-thumb, .topscroll::-webkit-scrollbar-thumb { background: var(--border); border: 3px solid var(--panel-2); }
 #ql-out .gridscroll::-webkit-scrollbar-thumb:hover, .topscroll::-webkit-scrollbar-thumb:hover { background: var(--accent); }
+
+/* modules' permissions (Round 52) */
+.perm-layout { display: flex; gap: 10px; align-items: flex-start; }
+.perm-layout > .win:first-child { flex: 0 0 16em; }
+.perm-layout > .win:last-child, .perm-layout > .perm-main { flex: 1; min-width: 0; }
+.perm-mods a { display: block; padding: 4px 6px; text-decoration: none; border-left: 3px solid transparent; }
+.perm-mods a.on { border-left-color: var(--accent, #36c); background: rgba(127, 127, 127, 0.12); }
+.perm-wrap { overflow-x: auto; }
+.perm-matrix th { white-space: nowrap; font-size: 0.85em; }
+.perm-matrix td { white-space: nowrap; }
+.perm-matrix td.perm-on { background: rgba(60, 160, 90, 0.12); }
+.perm-matrix select { font-size: 0.85em; }
+.perm-matrix .perm-eff { display: inline-block; min-width: 3em; padding-left: 4px; font-size: 0.85em; font-weight: bold; }
+.perm-matrix tr.dirty .perm-save { font-weight: bold; }
+.perm-keys { margin-top: 10px; }
+.perm-main { display: flex; flex-direction: column; gap: 10px; }
+table.grid.perm-matrix td > .cell .perm-old, .perm-old { font-size: 0.8em; color: var(--warn, #b60); white-space: normal; max-width: 18em; }
+.perm-follow { margin-bottom: 10px; }
+.perm-acts { font-size: 1.05em; }
+.perm-cap { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 6px 0; font-size: 0.9em; }
+.perm-person { margin-top: 8px; }
+table.grid.perm-person td > .cell { white-space: normal; max-width: 28em; }
+.perm-person td.perm-on { background: rgba(60, 160, 90, 0.12); }
+@media (max-width: 800px) { .perm-layout { flex-direction: column; } .perm-layout > .win:first-child { flex: none; width: 100%; } }

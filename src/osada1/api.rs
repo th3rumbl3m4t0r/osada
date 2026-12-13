@@ -257,7 +257,7 @@ async fn upload(
     if header_str(&headers, header::IF_NONE_MATCH) == Some("*") && cur.is_some() {
         return Err(precondition("the file exists already (If-None-Match: *)"));
     }
-    let w = quota::start(&app, t.owner, t.mount, cur.as_ref().map_or(0, |e| e.size), quota::length(&headers)).await?;
+    let w = quota::start_for(&app, &t, cur.as_ref().map_or(0, |e| e.size), quota::length(&headers)).await?;
     if q.mkdirs.is_some() {
         if let Some(parent) = t.path.parent() {
             files::mkdirs(t.backend.as_ref(), &t.root, &parent).await?;
@@ -405,8 +405,12 @@ struct CreateReq {
 
 /// The key is only ever in this answer; osada keeps its hash.
 async fn create_key(State(app): State<Arc<App>>, user: User, Json(req): Json<CreateReq>) -> Res<Json<Value>> {
-    if req.loc.starts_with('s') {
+    if req.loc.starts_with('s') || req.loc.starts_with('e') {
         return Err(AppError::bad("API keys are for your own folders, not ones shared with you"));
+    }
+    // a key keeps an owner and a mount, not a group: it would open the same path in your home
+    if req.loc.starts_with('g') {
+        return Err(AppError::bad("API keys are for your home or your mounts, not group folders"));
     }
     let t = files::resolve(&app, &user, &req.loc, &req.path).await?;
     if t.path.is_root() {

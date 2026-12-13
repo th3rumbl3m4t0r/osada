@@ -45,6 +45,11 @@ has the same program and `./osada-setup`, which puts the program at `/usr/local/
 | `osada-mail` | mail: pulls in `stalwart` and what `osada-setup mail` needs |
 | `stalwart` | Stalwart, the mail and groupware server, as released upstream (AGPL-3.0), in `/opt/stalwart` |
 | `osada-desktop` | the [desktop app](/desktop/), EL 9 and EL 10, for the people rather than the servers |
+| `osada-sync` | [synced folders](/using/sync) on a computer (EL, Fedora, Debian, Ubuntu) |
+| `maildot` | a mail and calendar app for the desktop (GTK 4) for Stalwart over JMAP, EL 10 and Fedora 44 ([source](https://github.com/th3rumbl3m4t0r/jmaildot)) |
+
+FreeBSD 15 has a pkg repository of its own with the desktop app, maildot and osada-sync (not the
+server): see [the desktop app](/desktop/#freebsd).
 
 Nothing starts by itself after the install. `osada-setup` (next pages) makes the node, its
 settings (`/etc/osada/osada.env`) and its services. `dnf upgrade` and `apt-get upgrade` bring new

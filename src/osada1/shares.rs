@@ -31,7 +31,8 @@ pub fn routes() -> Router<Arc<App>> {
 
 /// An item the user owns and may share: in their home or on one of their mounts.
 async fn own_item(app: &App, user: &User, loc: &str, path: &str) -> Res<(Target, bool)> {
-    if loc.starts_with('s') {
+    // shared with you, or with everyone: that is where the chain ends (round 55, F2)
+    if loc.starts_with('s') || loc.starts_with('e') {
         return Err(AppError::bad("things shared with you cannot be shared on"));
     }
     // a group's folder (D-U29): any member shares on from it (resolve checks membership)
