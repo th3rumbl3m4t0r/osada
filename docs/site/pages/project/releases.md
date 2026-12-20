@@ -3,6 +3,48 @@
 Every version of osada published on [repo.th3rumbl3.com](https://repo.th3rumbl3.com/), newest first, as its
 package's changelog says. Upgrading: [installation → upgrading](/installation/upgrading).
 
+## 0.3.39-1 (2026-12-20)
+
+- new installations get Stalwart 1.3.1 (the `stalwart` package and `osada-setup mail`): the
+  submission listener on 587 (STARTTLS), the webmail with the manifest 1.x asks for
+  (stalwart-app.json, also added to the packaged maildot), sign-in through osada with 1.x's
+  OIDC fields, and people of the server finding each other for calendar sharing
+  (x:Sharing allowDirectoryQueries)
+- the `stalwart` package does not replace a 0.16 that still has its 0.16 store (1.x cannot read
+  it): the upgrade stops with a message; [mail](/installation/mail) says how to move it with
+  stalwart-migrate ("Stalwart 0.16 to 1.x"). It now needs ca-certificates
+- Stalwart's logs in osada (admin → logs) with Stalwart 1.x: its webhook at level trace (1.x
+  left failed sign-ins and administration out at its default level), administration read from
+  1.x's command, and times from createdAt; the mail nodes set the webhook again
+- a node shows the Stalwart that runs (its program and store, also when a 1.x runs beside a
+  kept 0.16), and the nightly mail snapshot (deploy/production/stalwart-snapshot.sh) copies
+  that store and program
+
+## 0.3.38-1 (2026-12-19)
+
+- post-quantum key exchange: osada's TLS runs on aws-lc-rs and offers X25519MLKEM768 first
+  (HTTPS, the edge, ACME, outgoing requests, node links)
+- the cluster's own certificates can move to post-quantum ones: a CA on SLH-DSA-SHA2-256s, node
+  certificates on ML-DSA-87, each node's Classic McEliece key named in its certificate; node links
+  then agree on X25519 + ML-KEM-1024 + Classic McEliece. osada pki status, pq-init, pq-request,
+  pq-sign, pq-install, pq-trust; OSADA_PKI=pq-only, OSADA_LINK_PQ=require ([nodes](/admin/nodes#post-quantum-certificates))
+- once every node has moved, the old P-256 CA key can go: the node with the post-quantum CA's key
+  still makes join tokens, and a node that joins gets its post-quantum certificate at the join
+- links through other nodes take the post-quantum certificates (a larger handshake buffer)
+- mail: works with Stalwart 1.x as well as 0.16 (a domain's on/off)
+- web sites: a site's container from before the rename (shelf-web-<name>) starts again after a
+  reboot
+- advisories: serde_json 1.0.157, url 2.5.9, curve25519-dalek 5.1.0, p521 0.14.1
+
+## 0.3.34-1 (2026-12-13)
+
+- the office in a file's page (LibreOffice behind the page, kept for the folder's views and the
+  next file) no longer shows up at the bottom of the folder's page a while after leaving a file,
+  as a frame whose buttons did nothing: its look is in osada's main style sheet now, not in the
+  file page's, which goes 15 s after the page
+- [osada desktop](/desktop/) (0.3.1 and later) paints itself in the look the account chose in osada (x11 or
+  modern, night, day or as the device): /api/desktop/me says it
+
 ## 0.3.33-1 (2026-12-09)
 
 - admin → web, a site's card: turning on "also at /web/<name>/" now shows a warning: such a site
@@ -237,10 +279,13 @@ package's changelog says. Upgrading: [installation → upgrading](/installation/
 
 ## osada desktop
 
-The desktop app has versions of its own (its osada menu shows which):
+The desktop app has versions of its own (its menu's **about** shows which):
 
 | version | what it brought |
 |---|---|
+| 0.3.1 | osada's looks: x11 or modern, night or day, the accent, as the account has them in osada (or set in the app); the right button's menu as GTK's own (the file's; the folder's on no file); osada's office in the system's default browser (Firefox no longer pulled in) |
+| 0.3.0 | a GTK 4 app in Rust in place of the Electron one (no web engine of its own): the files window, files in programs here as before, office files in osada's office in Firefox; EL 10, Fedora 44, FreeBSD 15 (EL 9 keeps 0.2.5) |
+| 0.2.5 | synced folders (osada-sync) in the settings |
 | 0.2.4 | a right click in the files list is its menu: every way to open the file on this computer and the list's own actions; "ask each time" kept as a choice of its own |
 | 0.2.3 | open is reading (osada's office read only, or a read-only copy in a program), edit is changing |
 | 0.2.2 | the version at the top of the osada menu, with osada's, LibreOffice's, Electron's and Chromium's |

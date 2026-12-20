@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=osada
+GenericName=osada's files
+Comment=your osada's files on this computer; its office in the browser
+Exec=osada-desktop
+Icon=io.github.th3rumbl3m4t0r.osada
+Terminal=false
+Categories=Network;Office;FileTransfer;GTK;
+Keywords=osada;files;office;webdav;sync;
+StartupNotify=true
+Actions=settings;open-files;
+
+[Desktop Action settings]
+Name=Settings
+Exec=osada-desktop --settings
+
+[Desktop Action open-files]
+Name=Open files
+Exec=osada-desktop --open-files

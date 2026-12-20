@@ -51,7 +51,7 @@ cmd=${1:-}
 [ -n "$cmd" ] && shift || true
 
 NAME=""; HTTP=""; LINK="0.0.0.0:7441"; ISSUER=""; PEER=""; TOKEN=""; ROLES="edge-http,idp,store,blob,worker"; HOURS=1; AT=""; WAIT=30
-EDGE=0; SELINUX=0; FIREWALL=0; START=1; DRY=0; ROOT=""; PUBLIC=""; PUBLIC_NAME=""; NAMES=""; CERT=osada; CERT_ISSUER=""; EDGE_NAME=""; STALWART=0.16.27
+EDGE=0; SELINUX=0; FIREWALL=0; START=1; DRY=0; ROOT=""; PUBLIC=""; PUBLIC_NAME=""; NAMES=""; CERT=osada; CERT_ISSUER=""; EDGE_NAME=""; STALWART=1.3.1
 DOMAIN=""; MAILHOST=""; CONTACT=""; OIDC=1
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -594,7 +594,7 @@ mail)
                 echo "  would make $own (the webmail signing in at $ISSUER)"
             elif [ ! -e "$own" ]; then
                 python3 -I - "$wm" "$own" "$ISSUER" <<'PYEOF' || { echo "osada-setup: making the webmail for $ISSUER failed" >&2; exit 1; }
-import os, re, sys, zipfile
+import json, os, re, sys, zipfile
 src, dst, issuer = sys.argv[1], sys.argv[2], sys.argv[3].rstrip("/")
 name = re.sub(r"^https?://", "", issuer).split("/")[0]
 vals = {"maildot-issuer": issuer, "maildot-portal": issuer + "/", "maildot-portal-name": name}
@@ -610,6 +610,10 @@ with zipfile.ZipFile(src) as zi, zipfile.ZipFile(dst + ".tmp", "w", zipfile.ZIP_
                     html = html.replace('<meta name="maildot-version"', tag + '\n<meta name="maildot-version"', 1)
             data = html.encode("utf-8")
         zo.writestr(it, data)
+    # Stalwart 1.x loads a bundle only with its manifest (Round 61); maildot's zips before 0.4.3 have none
+    if "stalwart-app.json" not in zi.namelist():
+        m = re.match(r"maildot-webmail-([0-9][0-9.]*[0-9])", os.path.basename(src))
+        zo.writestr("stalwart-app.json", json.dumps({"id": "maildot", "version": m.group(1) if m else "0", "minServerVersion": "1.0.0"}))
 os.replace(dst + ".tmp", dst)
 PYEOF
                 chown stalwart:stalwart "$own" && chmod 444 "$own"
@@ -649,9 +653,14 @@ WantedBy=multi-user.target
 "
     run systemctl daemon-reload
     run systemctl enable --now stalwart.service
-    for _ in $(seq 1 30); do ss -Hltn 'sport = :8080' | grep -q . && break; sleep 1; done
+    for _ in $(seq 1 120); do ss -Hltn 'sport = :8080' | grep -q . && break; sleep 1; done
     say "Stalwart's settings: web listeners on 127.0.0.1 (the edge has 443), $MAILHOST, $DOMAIN, Let's Encrypt, DKIM${WEBMAIL:+, the webmail}${ISSUER:+, sign-in with osada}; this node's credential"
-    SW_DOMAIN=$DOMAIN SW_HOST=$MAILHOST SW_CONTACT=$CONTACT SW_ISSUER=$ISSUER SW_WEBMAIL=$WEBMAIL \
+    # 1.x names some settings anew (Round 61); a Stalwart 0.16 that was there and kept keeps its own
+    # (the program the unit runs: after a move to 1.x a drop-in may run stalwart-1.x beside the 0.16 one)
+    swprog=$(systemctl show -p ExecStart --value stalwart.service 2>/dev/null | sed -n 's/.*path=\([^ ;]*\).*/\1/p' | head -1)
+    [ -n "$swprog" ] && [ -x "$swprog" ] || swprog=/opt/stalwart/bin/stalwart
+    SW_MAJOR=$("$swprog" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1 | cut -d. -f1)
+    SW_MAJOR=${SW_MAJOR:-1} SW_DOMAIN=$DOMAIN SW_HOST=$MAILHOST SW_CONTACT=$CONTACT SW_ISSUER=$ISSUER SW_WEBMAIL=$WEBMAIL \
     STALWART_NODE_DATA=$ndata STALWART_NODE_USER=$nuser python3 -I - <<'EOF' || exit 1
 import base64, json, os, pwd, time, urllib.request
 cred = [l.split("=", 1)[1].strip() for l in open("/opt/stalwart/etc/stalwart.env") if l.startswith("STALWART_RECOVERY_ADMIN=")][0]
@@ -683,22 +692,29 @@ want = {"http": "127.0.0.1:8080", "https": "127.0.0.1:8443"}
 # the edge on this machine passes https for the mail name on with a PROXY v2 header first (the
 # client's address): Stalwart takes it from there only
 trusted = {"127.0.0.1/32": True, "::1/128": True}
+bare = lambda m: {k.removesuffix("/32").removesuffix("/128") for k in (m or {})}  # 1.x keeps them without
 upd = {}
-for l in call("x:NetworkListener/get", {}).get("list", []):
+lst = call("x:NetworkListener/get", {}).get("list", [])
+for l in lst:
     n = l.get("name")
     if n not in want:
         continue
     u = {}
     if list(l.get("bind", {})) != [want[n]]:
         u["bind"] = {want[n]: True}
-    if n == "https" and (l.get("overrideProxyTrustedNetworks") or {}) != trusted:
+    if n == "https" and bare(l.get("overrideProxyTrustedNetworks")) != bare(trusted):
         u["overrideProxyTrustedNetworks"] = trusted
     if u:
         upd[l["id"]] = u
 if upd:
     one("x:NetworkListener/set", {"update": upd}, "the listeners")
     print("  + listeners http 127.0.0.1:8080, https 127.0.0.1:8443 (PROXY header from the edge here)")
+# submission with STARTTLS on 587 (0.16 had it; a new 1.x has only 465)
+if not any(":587" in b for l in lst for b in (l.get("bind") or {})):
+    one("x:NetworkListener/set", {"create": {"s": {"name": "submission", "bind": {"[::]:587": True}, "protocol": "smtp", "useTls": True, "implicitTls": False}}}, "the listener on 587")
+    print("  + listener submission [::]:587 (STARTTLS)")
 dom, host, contact, issuer, webmail = (os.environ[k] for k in ("SW_DOMAIN", "SW_HOST", "SW_CONTACT", "SW_ISSUER", "SW_WEBMAIL"))
+v1 = os.environ.get("SW_MAJOR", "1") != "0"
 # the domain, and the server's name (its HELO, the MX it gives in its DNS records)
 doms = {d["name"]: d["id"] for d in call("x:Domain/get", {"properties": ["name"]}).get("list", [])}
 if dom not in doms:
@@ -708,13 +724,19 @@ did = doms[dom]
 one("x:SystemSettings/set", {"update": {"singleton": {"defaultHostname": host, "defaultDomainId": did,
                                                       "mailExchangers": {"0": {"hostname": host, "priority": 10}}}}}, "the server's name")
 print(f"  + the server's name {host} (MX of {dom})")
+# 1.x: people see each other (Principal/get), for sharing calendars; 0.16 always let them
+if v1:
+    sh = (call("x:Sharing/get", {"ids": ["singleton"]}).get("list") or [{}])[0]
+    if sh.get("allowDirectoryQueries") is not True:
+        one("x:Sharing/set", {"update": {"singleton": {"allowDirectoryQueries": True}}}, "the directory for sharing")
+        print("  + people of this server find each other (calendar sharing)")
 # Let's Encrypt for it: tls-alpn-01 on 443 (the edge passes {host}'s TLS on to Stalwart)
 LE = "https://acme-v02.api.letsencrypt.org/directory"
 prov = [a for a in call("x:AcmeProvider/get", {}).get("list", []) if a.get("directory") == LE]
 if prov:
     pid = prov[0]["id"]
 else:
-    pid = one("x:AcmeProvider/set", {"create": {"a": {"directory": LE, "challengeType": "TlsAlpn01", "contact": {contact: True}}}}, "Let's Encrypt")["created"]["a"]["id"]
+    pid = one("x:AcmeProvider/set", {"create": {"a": {"description": "Let's Encrypt", "directory": LE, "challengeType": "TlsAlpn01", "contact": {contact: True}}}}, "Let's Encrypt")["created"]["a"]["id"]
     print(f"  + Let's Encrypt (contact {contact})")
 cm = call("x:Domain/get", {"ids": [did], "properties": ["certificateManagement"]})["list"][0].get("certificateManagement") or {}
 if cm.get("@type") != "Automatic":
@@ -724,7 +746,7 @@ if cm.get("@type") != "Automatic":
 if webmail:
     mine = [a for a in call("x:Application/get", {}).get("list", []) if "/maildot" in (a.get("urlPrefix") or {})]
     if not mine:
-        one("x:Application/set", {"create": {"w": {"enabled": True, "description": "maildot webmail", "resourceUrl": webmail, "urlPrefix": {"/maildot": True}}}}, "the webmail")
+        one("x:Application/set", {"create": {"w": {("enable" if v1 else "enabled"): True, "description": "maildot webmail", "resourceUrl": webmail, "urlPrefix": {"/maildot": True}}}}, "the webmail")
         print(f"  + the webmail: https://{host}/maildot/")
     elif mine[0].get("resourceUrl") != webmail:
         one("x:Application/set", {"update": {mine[0]["id"]: {"resourceUrl": webmail}}}, "the webmail")
@@ -735,8 +757,11 @@ if issuer:
     if dirs:
         dirid = dirs[0]["id"]
     else:
-        dirid = one("x:Directory/set", {"create": {"o": {"@type": "Oidc", "description": f"osada ({issuer})", "issuerUrl": issuer, "claimUsername": "email",
-                                                          "claimName": "name", "requireAudience": "maildot", "requireScopes": {"email": True}}}}, "osada's sign-in")["created"]["o"]["id"]
+        o = {"@type": "Oidc", "description": f"osada ({issuer})", "issuerUrl": issuer, "claimUsername": "email", "claimName": "name"}
+        # 1.x: the audience the webmail's tokens carry; osada's tokens have no Stalwart scopes
+        o.update({"acceptedAudiences": {"maildot": True}, "unscopedTokens": "interoperable"} if v1 else
+                 {"requireAudience": "maildot", "requireScopes": {"email": True}})
+        dirid = one("x:Directory/set", {"create": {"o": o}}, "osada's sign-in")["created"]["o"]["id"]
     au = call("x:Authentication/get", {"ids": ["singleton"]})["list"][0]
     if au.get("directoryId") != dirid:
         one("x:Authentication/set", {"update": {"singleton": {"directoryId": dirid}}}, "osada's sign-in")

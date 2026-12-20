@@ -29,3 +29,5 @@ The [desktop app](/desktop/) shows its own version as the first item of its osad
 Upgrades are drop-in: settings and data stay, and anything that has to change in the data
 changes at the first start. The [releases](/project/releases) page says what each version brings.
 An upgrade of mail is a separate package (`stalwart`) and follows upstream's releases.
+Stalwart 0.16 to 1.x is a move of its data first: see [mail](/installation/mail), "Stalwart 0.16
+to 1.x".

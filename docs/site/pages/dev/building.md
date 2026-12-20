@@ -33,7 +33,10 @@ a site's folder.
 
 ## The desktop app
 
-`desktop/` is the Electron app and its RPM.
+`desktop-gtk/` is the desktop app since 0.3: GTK 4 in Rust, its RPM (`packaging/build-rpm.sh`, EL 10
+and Fedora 44), its FreeBSD package (`packaging/freebsd/pkg.sh`) and its end-to-end tests
+(`test/run.sh`, against an osada drop-in in a container with headless weston). `desktop/` is the
+Electron app (0.2), kept for EL 9.
 
 ## This wiki
 
@@ -53,7 +56,8 @@ python3 -I docs/site/build.py /tmp/wiki
 | `static/`, `static1/` | the pages (plain JavaScript, no build step) |
 | `web/zetaoffice/` | the office page around LibreOffice |
 | `deploy/office-engine/` | the office engine's build |
-| `desktop/` | the desktop app |
+| `desktop-gtk/` | the desktop app (GTK 4, Rust) |
+| `desktop/` | the desktop app 0.2 (Electron, EL 9) |
 | `packaging/` | `osada-setup`, the RPM specs, Debian packaging, the repository's build, INSTALL.md |
 | `deploy/selinux/` | an SELinux policy (not packaged yet) |
 | `docs/` | the design, the API, OIDC and federation documents, this wiki |

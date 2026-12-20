@@ -706,11 +706,11 @@ pub async fn serve(cfg: osada1::Config) -> Result<(), String> {
     if !dir.join("store.db").exists() {
         init(&dir, &node_name()?)?;
     }
-    let tls = NodeCert::load(&dir).and_then(|c| c.tls()).map_err(s)?;
+    let tls = NodeCert::load(&dir).and_then(|c| c.tls()).and_then(|t| t.with_pq(&dir)).map_err(s)?;
     let kv: Arc<dyn Kv> = Arc::new(SqliteKv::open(&dir.join("store.db")).map_err(s)?);
     let listen = address(&var("OSADA_LINK_BIND").unwrap_or_else(|| LINK_BIND.into()))?;
     let link = Link::bind(&tls, listen).map_err(s)?;
-    let ca = if dir.join("tls/ca.key").exists() { Some(Arc::new(Ca::load(&dir).map_err(s)?)) } else { None };
+    let ca = if Ca::held(&dir) { Some(Arc::new(Ca::load(&dir).map_err(s)?)) } else { None };
     let mut app = osada1::open_app(cfg).map_err(|e| e.to_string())?;
     // the guide this version ships, when it is not the one last imported (T9)
     if let Err(e) = osada1::wiki::guide(&app) {

@@ -1106,7 +1106,9 @@ async fn desktop_me(State(app): State<Arc<App>>, req: Request) -> Response {
     let top: Vec<Value> = pl.top.iter().filter_map(|(n, l)| l.as_ref().map(|l| json!({ "name": n, "loc": l, "href": format!("{ROOT}/{}/", enc(n)) }))).collect();
     let shared_name = pl.top.iter().find(|(_, l)| l.is_none()).map(|(n, _)| n.clone()).unwrap_or_else(|| SHARED.into());
     let shared: Vec<Value> = pl.shared.iter().map(|(n, l)| json!({ "name": n, "loc": l, "href": format!("{ROOT}/{}/{}", enc(&shared_name), enc(n)) })).collect();
-    Json(json!({ "user": user.username, "version": env!("CARGO_PKG_VERSION"), "dav": format!("{ROOT}/"), "places": top, "shared_folder": shared_name, "shared": shared })).into_response()
+    // Round 59: the look the account chose in osada (the app paints itself the same)
+    let look = crate::osada1::users::look_of(&app, &user);
+    Json(json!({ "user": user.username, "version": env!("CARGO_PKG_VERSION"), "dav": format!("{ROOT}/"), "places": top, "shared_folder": shared_name, "shared": shared, "look": look })).into_response()
 }
 
 /// A file's details for the desktop app before it opens it: who has it (`lock`) and who has it

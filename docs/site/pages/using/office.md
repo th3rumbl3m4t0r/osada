@@ -12,7 +12,7 @@ as Writer's pages, presentations and drawings as Impress and Draw show them) whi
 loads underneath. Once it has loaded, LibreOffice takes its place and **edit** is instant.
 
 The first time, the browser fetches LibreOffice (about 40 MB compressed) and keeps it. The
-[desktop app](/desktop/) carries these files itself.
+[desktop app](/desktop/) opens office files in the default browser, which keeps them the same way.
 
 ## Saving
 

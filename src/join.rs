@@ -83,7 +83,7 @@ pub fn make_token_for(kv: &dyn Kv, ca: &Ca, id: &NodeId, name: &str, roles: BTre
     let node = id.0.as_str();
     let mut secret = [0u8; 32];
     SystemRandom::new().fill(&mut secret).map_err(|_| "no randomness".to_string())?;
-    let token = Token { secret: hex::encode(secret), ca_fingerprint: ca.fingerprint().map_err(|e| e.to_string())? };
+    let token = Token { secret: hex::encode(secret), ca_fingerprint: ca.link_fingerprint().map_err(|e| e.to_string())? };
     let ticket = Ticket { node: node.into(), name: Some(name.into()), roles, expires };
     let mut b = Batch::new();
     b.put(ticket_key(&token.secret), serde_json::to_vec(&ticket).map_err(|e| e.to_string())?);
@@ -113,7 +113,24 @@ pub fn grant(kv: &dyn Kv, ca: &Ca, cluster: &mut Cluster, req: &JoinRequest, now
         return Err(format!("the token is for node {:?}", ticket.name.as_deref().unwrap_or(&ticket.node)));
     }
     let public_key = P256PublicKey::from_hex(&req.public_key).map_err(|e| e.to_string())?;
-    let cert_pem = ca.issue_for(&ticket.node, &public_key).map_err(|e| e.to_string())?;
+    // Round 60: a joining node (0.3.38 and later) brings its ML-DSA-87 key and its McEliece key's
+    // sha256; the post-quantum CA's node gives it its certificate at once
+    let pq_cert_pem = match &ca.pq {
+        Some(pq) if !req.ml_dsa_public.is_empty() => {
+            let ml = hex::decode(&req.ml_dsa_public).map_err(|_| "ml_dsa_public: not hex".to_string())?;
+            let mce: [u8; 32] = hex::decode(&req.mce_sha256).ok().and_then(|v| v.try_into().ok()).ok_or("mce_sha256: 32 bytes, hex")?;
+            pq.issue(&ticket.node, &ml, &mce).map_err(|e| e.to_string())?
+        }
+        _ => String::new(),
+    };
+    // a P-256 certificate while the CA has that key; without it the node signs its own
+    let cert_pem = if ca.has_p256() {
+        ca.issue_for(&ticket.node, &public_key).map_err(|e| e.to_string())?
+    } else if !pq_cert_pem.is_empty() {
+        String::new()
+    } else {
+        return Err("this cluster takes post-quantum nodes only: join with osada 0.3.38 or later".into());
+    };
 
     let node = NodeId(ticket.node.clone());
     let mut p = cluster.state().placement.clone();
@@ -131,7 +148,8 @@ pub fn grant(kv: &dyn Kv, ca: &Ca, cluster: &mut Cluster, req: &JoinRequest, now
     let mut b = Batch::new();
     b.delete(key);
     kv.write(b).map_err(|e| e.to_string())?;
-    Ok(JoinGrant { cert_pem, ca_pem: ca.cert_pem.clone(), node: ticket.node, by: String::new() })
+    let ca_pq_pem = ca.pq.as_ref().map(|p| p.cert_pem.clone()).unwrap_or_default();
+    Ok(JoinGrant { cert_pem, ca_pem: ca.cert_pem.clone(), node: ticket.node, by: String::new(), ca_pq_pem, pq_cert_pem })
 }
 
 #[cfg(test)]
@@ -145,7 +163,7 @@ mod tests {
 
     fn request(token: &Token, node: &str) -> JoinRequest {
         let key = rcgen::KeyPair::generate().unwrap();
-        JoinRequest { node: node.into(), token: token.secret.clone(), public_key: hex::encode(key.public_key_raw()) }
+        JoinRequest { node: node.into(), token: token.secret.clone(), public_key: hex::encode(key.public_key_raw()), ml_dsa_public: String::new(), mce_sha256: String::new() }
     }
 
     #[test]

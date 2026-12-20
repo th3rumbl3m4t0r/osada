@@ -1,5 +1,5 @@
 //! The calendar (Round 44): what maildot's calendar does and more, over each person's calendars
-//! at their mail server (JMAP for calendars, Stalwart 0.16), as them (`Node::mail_as`).
+//! at their mail server (JMAP for calendars, Stalwart 0.16 and 1.x), as them (`Node::mail_as`).
 //!
 //! - Events with all they carry: repeats (`recurrenceRule`), a reminder, where, notes, private,
 //!   and how the time shows to others: busy, tentative, free or not available (Stalwart keeps

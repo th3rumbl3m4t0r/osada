@@ -147,12 +147,13 @@ osada-setup node --name edge2 --token osada-join.… --edge --firewall</code></p
 osada-setup mail --firewall</code></pre>
 <p>It sets up Stalwart, its certificate and DKIM, the webmail (<code>https://mail.&lt;domain&gt;/maildot/</code>, signing in with osada) and the mail instance, and prints the DNS records to publish.</p>
 
-<h2>The desktop app (Rocky Linux, AlmaLinux, RHEL 9 and 10)</h2>
-<pre><code>curl -fsSL -o /etc/yum.repos.d/osada.repo {u}/osada.repo
-dnf install -y osada-desktop</code></pre>
-<p>Your osada in a window of its own (signed in once; documents, spreadsheets, presentations and
-drawings open in osada's office), and the same office for files on this computer: LibreOffice in
-WebAssembly with Basic and VBA, saving by itself. From the menu, or <code>osada-desktop FILE</code>.</p>
+<h2>The desktop app (EL 10, Fedora 44, FreeBSD 15)</h2>
+<pre><code>curl -fsSL -o /etc/yum.repos.d/osada.repo {u}/osada.repo     # Fedora: {u}/osada-fedora.repo
+dnf install -y osada-desktop firefox</code></pre>
+<p>Your osada's files on this computer, a GTK 4 app: a file opens in a program here, locked in osada
+while it is open, every save going back up at once; office files open in osada's office in Firefox,
+with everyone in them at once. osada in Files, synced folders (osada-sync), mail and calendar with
+maildot. EL 9 keeps 0.2.5 (Electron, osada's office built in).</p>
 
 {sync}{maildot}{freebsd}
 <h2>The whole guide</h2>

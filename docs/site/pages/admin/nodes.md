@@ -47,6 +47,24 @@ link reach each other **through other nodes**, by the shortest way. A node's car
 - per link: **prefer**, **normal**, **backup** or **off**. An only link turned off stays the last
   resort: a wrong setting never cuts a node off.
 
+## Post-quantum certificates
+
+Every TLS connection osada makes or takes offers the hybrid **X25519MLKEM768** first. A cluster made
+before 0.3.36 links with a P-256 CA; it moves to post-quantum certificates node by node, every node
+on 0.3.38 or later:
+
+1. on the node that holds the CA: `osada pki pq-init --data <dir>` (an SLH-DSA-SHA2-256s CA);
+2. on every other node: `osada pki pq-trust --data <dir> --file ca-pq.crt`; restart all;
+3. on every node `osada pki pq-request --data <dir> > req.json` (its ML-DSA-87 and Classic McEliece
+   keys), on the CA's node `osada pki pq-sign --data <dir> --file req.json > grant.json`, back on the
+   node `osada pki pq-install --data <dir> --file grant.json`; restart it;
+4. `OSADA_PKI=pq-only` and `OSADA_LINK_PQ=require` in every node's environment; restart.
+
+Links then agree on **X25519 + ML-KEM-1024 + Classic McEliece** (each node's McEliece key, 1 MB,
+is fetched once over a link and checked against its certificate). `osada pki status --data <dir>`
+shows where a node is. Afterwards the P-256 CA's key (`tls/ca.key`) can be deleted: the CA's node
+still makes join tokens, and a node that joins gets its post-quantum certificate at the join.
+
 ## Drives
 
 A node's card lists its drives. **keep files here** on a mounted volume of its own: the node's root

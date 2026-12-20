@@ -332,3 +332,9 @@ html.skin-modern .seg button:last-child { border-radius: 0 var(--radius-s) var(-
 /* a theme being written: the page shows through, the dialog at the side */
 .dlg-back.dlg-light { background: rgba(0, 0, 0, .12); justify-content: flex-end; padding: 10px; }
 .dlg-back.dlg-light .dlg { max-height: calc(100vh - 20px); }
+
+/* Round 34: the tab's LibreOffice (viewer.js OfficeFrame): out of sight (it still draws), then over
+   the whole window. Round 59: here, not in officeview.css: that part goes a while after the file's
+   page, the frame stays (a folder's views, the next file) and showed at the page's foot */
+.office-frame { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; opacity: 0; pointer-events: none; z-index: -1; background: var(--bg); }
+.office-frame.shown { opacity: 1; pointer-events: auto; z-index: 400; }

@@ -86,7 +86,7 @@ impl Edge {
             .to_string();
         let certs = CertificateDer::pem_file_iter(d.join("cert.pem"))?.collect::<Result<Vec<_>, _>>()?;
         let key = PrivateKeyDer::from_pem_file(d.join("key.pem"))?;
-        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(crate::pqtls::provider()))
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(certs, key)?;
@@ -424,7 +424,7 @@ impl Asns {
 /// The prefixes RIPEstat saw announced by an AS in the last two weeks.
 async fn fetch_asn(n: u32) -> anyhow::Result<Vec<Cidr>> {
     let url = format!("https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS{n}&sourceapp=osada");
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(60)).user_agent(concat!("osada/", env!("CARGO_PKG_VERSION"))).build()?;
+    let client = crate::pqtls::http().timeout(Duration::from_secs(60)).user_agent(concat!("osada/", env!("CARGO_PKG_VERSION"))).build()?;
     let body = client.get(url).send().await?.error_for_status()?.bytes().await?;
     let v: serde_json::Value = serde_json::from_slice(&body)?;
     let list = v["data"]["prefixes"].as_array().ok_or_else(|| anyhow::anyhow!("RIPEstat: unexpected answer"))?;

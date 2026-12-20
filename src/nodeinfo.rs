@@ -203,6 +203,27 @@ pub fn agent_round(data: &Path, results: &mut Vec<Value>) {
     }
 }
 
+/// stalwart.service's program and the store of its --config (RocksDB's path), by default
+/// /opt/stalwart/bin/stalwart and /opt/stalwart/data
+fn stalwart_running() -> (String, String) {
+    let mut prog = "/opt/stalwart/bin/stalwart".to_string();
+    let mut store = "/opt/stalwart/data".to_string();
+    let pid = run("systemctl", &["show", "-p", "MainPID", "--value", "stalwart"]).unwrap_or_default();
+    if let Ok(pid) = pid.trim().parse::<u32>() {
+        if pid > 0 {
+            if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+                prog = exe.to_string_lossy().trim_end_matches(" (deleted)").to_string();
+            }
+            let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let conf = cmd.split(|b| *b == 0).filter_map(|a| std::str::from_utf8(a).ok()).find_map(|a| a.strip_prefix("--config=").map(str::to_string));
+            if let Some(path) = conf.and_then(|c| std::fs::read(c).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["path"].as_str().map(str::to_string)) {
+                store = path;
+            }
+        }
+    }
+    (prog, store)
+}
+
 fn run(prog: &str, args: &[&str]) -> Result<String, String> {
     match crate::containers::spawn_capture(prog, args) {
         Ok((0, out, _)) => Ok(String::from_utf8_lossy(&out).trim().to_string()),
@@ -276,13 +297,13 @@ pub fn stalwart_round(data: &Path) {
         Err(_) => return,
     };
     let res: Result<Value, String> = rt.block_on(async {
-        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().map_err(|e| e.to_string())?;
+        let http = crate::pqtls::http().timeout(std::time::Duration::from_secs(20)).build().map_err(|e| e.to_string())?;
         let auth = format!("Bearer {}", key.trim());
         let s: Value = serde_json::from_slice(&http.get(format!("{url}/jmap/session")).header("authorization", &auth).send().await.map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         let acct = s["primaryAccounts"]["urn:stalwart:jmap"].as_str().map(str::to_string).or_else(|| s["accounts"].as_object().and_then(|a| a.keys().next().cloned())).ok_or("no account")?;
         let api = s["apiUrl"].as_str().ok_or("no apiUrl")?;
         let api = format!("{url}/{}", api.split("://").nth(1).and_then(|r| r.split_once('/')).map_or("jmap", |(_, p)| p));
-        let body = json!({ "using": ["urn:ietf:params:jmap:core", "urn:stalwart:jmap"], "methodCalls": [["x:Domain/get", { "accountId": acct, "properties": ["name", "dnsZoneFile", "isEnabled"] }, "0"]] });
+        let body = json!({ "using": ["urn:ietf:params:jmap:core", "urn:stalwart:jmap"], "methodCalls": [["x:Domain/get", { "accountId": acct, "properties": ["name", "dnsZoneFile"] }, "0"]] });
         let r = http.post(&api).header("authorization", &auth).header("content-type", "application/json").body(body.to_string()).send().await.map_err(|e| e.to_string())?;
         let v: Value = serde_json::from_slice(&r.bytes().await.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         let list = v["methodResponses"][0][1]["list"].as_array().cloned().unwrap_or_default();
@@ -290,9 +311,11 @@ pub fn stalwart_round(data: &Path) {
         Ok(json!({ "domains": domains }))
     });
     let active = run("systemctl", &["is-active", "stalwart"]).unwrap_or_default();
-    let version = run("/opt/stalwart/bin/stalwart", &["--version"]).unwrap_or_default();
-    let size = fs_of(Path::new("/opt/stalwart/data")).map(|(s, f)| s - f);
-    let du = run("du", &["-sb", "/opt/stalwart/data"]).ok().and_then(|o| o.split_whitespace().next().and_then(|x| x.parse::<u64>().ok()));
+    // the running server's program and store (after a move to 1.x the 0.16 ones may stay beside them)
+    let (prog, store) = stalwart_running();
+    let version = run(&prog, &["--version"]).unwrap_or_default();
+    let size = fs_of(Path::new(&store)).map(|(s, f)| s - f);
+    let du = run("du", &["-sb", &store]).ok().and_then(|o| o.split_whitespace().next().and_then(|x| x.parse::<u64>().ok()));
     let out = json!({ "at": now(), "active": active, "version": version, "data_bytes": du, "fs_used": size, "dns": res.as_ref().ok().map(|v| v["domains"].clone()), "error": res.err() });
     let file = data.join("web/stalwart.json");
     let tmp = data.join("web/.stalwart.json.tmp");

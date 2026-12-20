@@ -21,7 +21,7 @@ use std::{
 };
 
 use rustls::{
-    crypto::ring::sign::any_supported_type,
+    crypto::aws_lc_rs::sign::any_supported_type,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
@@ -320,7 +320,7 @@ impl Store {
 
     /// TLS with these certificates (http/1.1, as osada 0.1's).
     pub fn config(self: &Arc<Self>) -> Arc<rustls::ServerConfig> {
-        let mut c = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let mut c = rustls::ServerConfig::builder_with_provider(Arc::new(crate::pqtls::provider()))
             .with_safe_default_protocol_versions()
             .expect("tls versions")
             .with_no_client_auth()

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Two mail instances (Round 18): two real Stalwarts 0.16, each with a node of a fresh cluster of
+# Two mail instances (Round 18): two real Stalwarts (0.16 or 1.x), each with a node of a fresh cluster of
 # this build, in network namespaces of their own (each Stalwart has 127.0.0.1:8080 to itself),
 # joined by a veth pair; then tests/mail_instances.py (the API and the mail tab in headless
 # Chromium) from the first. As root, with $T/dl/stalwart and $T/cred as tests/stalwart-ns.sh:
@@ -31,7 +31,7 @@ for x in a b; do
 	STALWART_RECOVERY_ADMIN="$(cat "$T/cred")" ip netns exec $ns "$T/dl/stalwart" --config="$W/$x/config.json" > "$W/$x/stalwart.log" 2>&1 &
 done
 for ns in $A $B; do
-	for _ in $(seq 1 60); do ip netns exec $ns curl -s -o /dev/null http://127.0.0.1:8080/ && break; sleep 0.5; done
+	for _ in $(seq 1 240); do ip netns exec $ns curl -s -o /dev/null http://127.0.0.1:8080/ && break; sleep 0.5; done
 done
 "$BIN" init --data "$W/a/node" --node mail-a > /dev/null
 ip netns exec $A "$BIN" serve --data "$W/a/node" --listen 10.77.0.1:47301 --http 127.0.0.1:18301 > "$W/a/node.log" 2>&1 &

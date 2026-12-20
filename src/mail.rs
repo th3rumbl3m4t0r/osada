@@ -1,5 +1,5 @@
 //! Mail (D-U38): the mail instance's Stalwart, managed from admin → mail. The node that runs the
-//! instance talks to its Stalwart's management API (JMAP with Stalwart's `x:` objects, 0.16) with
+//! instance talks to its Stalwart's management API (JMAP with Stalwart's `x:` objects, 0.16 and 1.x) with
 //! a credential of its own, `<data>/mail/stalwart.auth` (an API key, or `Basic <base64>`), at
 //! OSADA_STALWART_URL (http://127.0.0.1:8080); home asks that node over the link (Call::Mail).
 //!
@@ -36,7 +36,7 @@ impl Stalwart {
         let raw = raw.trim();
         let auth = if raw.starts_with("Basic ") || raw.starts_with("Bearer ") { raw.to_string() } else { format!("Bearer {raw}") };
         let base = std::env::var("OSADA_STALWART_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into()).trim_end_matches('/').to_string();
-        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(8)).build().map_err(e)?;
+        let http = crate::pqtls::http().timeout(std::time::Duration::from_secs(8)).build().map_err(e)?;
         Ok(Stalwart { http, base, auth })
     }
 
@@ -133,7 +133,8 @@ impl Stalwart {
     pub async fn state(&self) -> Result<Value, String> {
         let r = self
             .call(vec![
-                ("x:Domain/get", json!({ "properties": ["name", "isEnabled", "catchAllAddress", "dnsZoneFile", "description"] })),
+                // Stalwart 0.16 says isEnabled, 1.x enable (Round 60); each leaves out the one it does not know
+                ("x:Domain/get", json!({ "properties": ["name", "isEnabled", "enable", "catchAllAddress", "dnsZoneFile", "description"] })),
                 ("x:Account/get", json!({ "properties": ["name", "emailAddress", "description", "quotas", "usedDiskQuota", "permissions", "domainId", "aliases"] })),
             ])
             .await?;
@@ -142,7 +143,7 @@ impl Stalwart {
             .cloned()
             .unwrap_or_default()
             .into_iter()
-            .map(|d| json!({ "id": d["id"], "name": d["name"], "enabled": d["isEnabled"].as_bool().unwrap_or(true), "catch_all": d["catchAllAddress"], "description": d["description"], "dns": d["dnsZoneFile"] }))
+            .map(|d| json!({ "id": d["id"], "name": d["name"], "enabled": d["isEnabled"].as_bool().or(d["enable"].as_bool()).unwrap_or(true), "catch_all": d["catchAllAddress"], "description": d["description"], "dns": d["dnsZoneFile"] }))
             .collect();
         let names: std::collections::BTreeMap<String, String> = r[0]["list"]
             .as_array()
@@ -188,7 +189,11 @@ impl Stalwart {
             }
             "domain_enable" => {
                 let on = op["on"].as_bool().ok_or("on: true or false")?;
-                self.call(vec![("x:Domain/set", json!({ "update": { id()?: { "isEnabled": on } } }))]).await?;
+                let id = id()?;
+                // the field this Stalwart has: isEnabled (0.16) or enable (1.x)
+                let r = self.call(vec![("x:Domain/get", json!({ "ids": [&id], "properties": ["isEnabled", "enable"] }))]).await?;
+                let field = if r[0]["list"][0].get("isEnabled").is_some() { "isEnabled" } else { "enable" };
+                self.call(vec![("x:Domain/set", json!({ "update": { id: { field: on } } }))]).await?;
                 Ok(json!({}))
             }
             "domain_remove" => {
@@ -333,7 +338,7 @@ fn alias_map(aliases: &[String], ids: &std::collections::BTreeMap<String, Value>
 /// accountId is filled in by kind (Calendar…, ContactCard / AddressBook, Email…).
 pub async fn jmap_as(token: &str, calls: &Value) -> Result<Value, String> {
     let base = std::env::var("OSADA_STALWART_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into()).trim_end_matches('/').to_string();
-    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build().map_err(e)?;
+    let http = crate::pqtls::http().timeout(std::time::Duration::from_secs(15)).build().map_err(e)?;
     let auth = format!("Bearer {token}");
     let get = |r: reqwest::RequestBuilder| async { 
         let r = r.header("authorization", &auth).send().await.map_err(e)?;
@@ -407,7 +412,7 @@ mod tests {
         let cred = std::fs::read_to_string(std::env::var("OSADA_TEST_STALWART_AUTH").unwrap()).unwrap();
         use base64::Engine;
         let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(cred.trim()));
-        let sw = Stalwart { http: reqwest::Client::new(), base, auth };
+        let sw = Stalwart { http: crate::pqtls::http().build().expect("an HTTP client"), base, auth };
         let acct = |st: &Value, addr: &str| st["accounts"].as_array().unwrap().iter().find(|a| a["email"].as_str() == Some(addr)).cloned();
         let none = sw.op(&json!({ "op": "account_create", "address": "anna@anna.ca.example.org", "make_domain": false })).await.unwrap_err();
         assert!(none.contains("no domain anna.ca.example.org"), "{none}");

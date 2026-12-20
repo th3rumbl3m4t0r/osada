@@ -316,7 +316,7 @@ fn upstream_token(app: &App, user: &User) -> Result<String, AppError> {
 fn client() -> &'static reqwest::Client {
     static C: OnceLock<reqwest::Client> = OnceLock::new();
     // no overall timeout: the event stream stays open
-    C.get_or_init(|| reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(15)).build().expect("http client"))
+    C.get_or_init(|| crate::pqtls::http().connect_timeout(std::time::Duration::from_secs(15)).build().expect("http client"))
 }
 
 const ASKED: [header::HeaderName; 6] =

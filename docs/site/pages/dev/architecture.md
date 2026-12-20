@@ -16,7 +16,9 @@ with a data folder of its own. Nodes form a **cluster**:
   its writes, and replicas that follow. A planned handover moves the authority without losing a
   write; a replica's divergent tail is cut into a recovery area;
 - **node links** over QUIC, with mutual TLS from the cluster's own CA (made at `init`; a node joins
-  with a one-time token and checks the CA by the token's fingerprint). Either side dials, one link per
+  with a one-time token and checks the CA by the token's fingerprint). Post-quantum (0.3.36): a CA on
+  SLH-DSA-SHA2-256s, node certificates on ML-DSA-87, key exchange X25519 + ML-KEM-1024 + Classic
+  McEliece (osada's own TLS group 0xFE60, pqkx.rs; the McEliece key fetched once over a link). Either side dials, one link per
   pair, with keep-alives. A link-state protocol finds routes **through** other nodes for nodes without
   a direct link.
 

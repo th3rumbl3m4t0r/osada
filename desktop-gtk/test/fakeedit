@@ -1,0 +1,16 @@
+#!/usr/bin/env -S python3 -I
+# a program holding the file open; appends a line at start and on /tmp/fe-<name>.again; ends on /tmp/fe-<name>.close
+import os, sys, time
+p = sys.argv[1]
+flag = "/tmp/fe-" + os.path.basename(p)
+f = open(p, "rb")
+time.sleep(1.5)
+if os.access(p, os.W_OK):
+    with open(p, "a") as g:
+        g.write("edited by fakeedit\n")
+while not os.path.exists(flag + ".close"):
+    if os.path.exists(flag + ".again"):
+        os.remove(flag + ".again")
+        with open(p, "a") as g:
+            g.write("again\n")
+    time.sleep(0.3)

@@ -31,11 +31,12 @@ or anywhere, and **edges** with public addresses that answer https and relay to 
   (Calc's grid, Writer's pages, Impress's and Draw's page) while LibreOffice loads under it, and
   "edit" is instant. Cells typed in a spreadsheet show in the others' copies within half a second;
   two people changing one cell at once are told, in red. osada's own toolbar goes around it.
-- **A desktop app** for EL9, EL10 and FreeBSD 15 (`osada-desktop`, Electron): your osada in a
-  window of its own, and the same office for files on the computer, saving by itself. A right
-  click in the files list opens a file in osada's office or in a program on the computer (read
-  only, or to edit). A file open in a program is locked, and osada's pages say who has it. Its
-  settings set up **synced folders**.
+- **A desktop app** (`osada-desktop`): since 0.3 a GTK 4 app in Rust (`desktop-gtk/`) for EL10,
+  Fedora 44 and FreeBSD 15, in osada's look. A file opens in a program on the computer, locked in
+  osada while it is open, and every save goes back up at once; office files open in osada's
+  office in the browser, with everyone in them at once; osada in GNOME Files, mail and calendar
+  with maildot. Its settings set up **synced folders**. EL9 keeps 0.2.5, the Electron app
+  (`desktop/`), with the same office for files on the computer.
 - **Synced folders** (`osada-sync`, a small program of its own, for Linux and FreeBSD): a folder
   on a computer kept the same as a folder in osada, both ways, on every computer (a KeePass
   database saved on one is on the others within seconds); the newer change wins, the other is
@@ -56,8 +57,9 @@ or anywhere, and **edges** with public addresses that answer https and relay to 
   OpenID Connect provider for other programs (webmail, mail clients, your own apps); sign-in
   from outside limited per account to networks you name; fail2ban-like bans on every edge.
 - **Chat**: rooms and direct messages, live, with pictures and files.
-- **Mail** through [Stalwart](https://stalw.art): `osada-setup mail` sets it up whole (the
-  domain, Let's Encrypt, the webmail, sign-in through osada); the webmail (maildot) opens inside
+- **Mail** through [Stalwart](https://stalw.art) 1.3: `osada-setup mail` sets it up whole (the
+  domain, Let's Encrypt, the submission port, the webmail, sign-in through osada; a Stalwart 0.16
+  moves to 1.x with stalwart-migrate, as packaging/INSTALL.md says); the webmail (maildot) opens inside
   osada's own page in your look; the mail server's own settings are in admin → mail; osada keeps
   the domains and mailboxes, every account's UPN is an address of its mailbox, and each person makes the app
   passwords for their mail programs on their account page. Stalwart's own logs, if you want them,
@@ -76,6 +78,10 @@ or anywhere, and **edges** with public addresses that answer https and relay to 
   network that sees only one node joins through it), the files service on several nodes (a
   leader and replicas, a node takes over), edges that cache, data on nodes without public
   addresses behind them, logs shipped to one place.
+- **Post-quantum**: osada's TLS (HTTPS, the edges, ACME, node links) offers X25519MLKEM768 first;
+  the cluster's own certificates can move to post-quantum ones (a CA on SLH-DSA, nodes on
+  ML-DSA-87 with a Classic McEliece key each, links agreeing on X25519 + ML-KEM-1024 + McEliece):
+  `osada pki status`, `pq-init`, `pq-request`, `pq-sign`, `pq-install`, `pq-trust`.
 
 ## Install
 
@@ -131,7 +137,8 @@ for EL9, EL10 and Fedora, .debs and the apt repository, and their page).
 | `static/`, `static1/` | the pages (vanilla JS, no build step) |
 | `web/zetaoffice/` | the office page (LibreOffice compiled to WebAssembly): autosave, the merge, macros; `deploy/zetaoffice-site.sh` puts it on a node |
 | `deploy/office-engine/` | the engine's build: LibreOffice for WebAssembly with Basic and VBA (patches to its WASM bridge) |
-| `desktop/` | the desktop app (Electron) and its RPM |
+| `desktop-gtk/` | the desktop app (GTK 4, Rust) from 0.3, its RPM and FreeBSD package |
+| `desktop/` | the desktop app 0.2 (Electron) and its RPM |
 | `packaging/` | `osada-setup`, the RPM specs and the Debian packaging, the repository's build, INSTALL.md |
 | `deploy/selinux/` | an SELinux policy (not packaged yet) |
 | `docs/` | ARCHITECTURE.md (the design), API.md, OIDC.md, FEDERATION.md, the wiki guide |

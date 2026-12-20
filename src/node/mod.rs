@@ -1528,7 +1528,7 @@ mod tests {
 
         let token = join::make_token_for(&*kv_a, &ca, &n("edge"), "edge", roles, now_ms() + 60_000).unwrap();
         let key = rcgen::KeyPair::generate().unwrap();
-        let req = JoinRequest { node: "edge".into(), token: token.secret, public_key: hex::encode(key.public_key_raw()) };
+        let req = JoinRequest { node: "edge".into(), token: token.secret, public_key: hex::encode(key.public_key_raw()), ml_dsa_public: String::new(), mce_sha256: String::new() };
         let grant = request_join(addr_a, &token.ca_fingerprint, req).await.unwrap();
         let cert = NodeCert { node: grant.node.clone(), cert_pem: grant.cert_pem, key_pem: key.serialize_pem(), ca_pem: grant.ca_pem };
 

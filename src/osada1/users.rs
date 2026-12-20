@@ -432,6 +432,15 @@ fn skin_pref(app: &App, user: i64) -> Option<String> {
         .and_then(|v| serde_json::from_str::<String>(&v).ok())
 }
 
+/// The account's look for the desktop app (Round 59): osada's base look (x11 or modern, a theme's
+/// base), night / day / auto, the left menu wide or narrow; as osada's pages paint it.
+pub fn look_of(app: &App, user: &User) -> Value {
+    let skin = themes::skin_of(app, user, skin_pref(app, user.id).as_deref());
+    let p = prefs_of(app, user.id).unwrap_or(Value::Null);
+    let mode = p.get("skin_mode").and_then(Value::as_str).filter(|m| matches!(*m, "night" | "day" | "auto"));
+    json!({ "base": skin.get("base").cloned().unwrap_or(json!("x11")), "mode": mode, "sidebar": p.get("sidebar").and_then(Value::as_str).unwrap_or("wide") })
+}
+
 fn prefs_of(app: &App, user: i64) -> Res<Value> {
     let rows: Vec<(String, String)> = app.db.with(|c| {
         let mut s = c.prepare("SELECT name, value FROM user_prefs WHERE user_id = ?1")?;

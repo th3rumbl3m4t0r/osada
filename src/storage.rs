@@ -433,7 +433,7 @@ pub async fn test_s3(s: &Storage) -> Result<String, String> {
     let headers = sign_get(&authority, &uri, &query, &amz_date(now), region, access_key, &s.secret.secret_key);
     let qs = query.iter().map(|(k, v)| format!("{}={}", uri_encode(k, true), uri_encode(v, true))).collect::<Vec<_>>().join("&");
     let url = format!("{}://{authority}{uri}?{qs}", if tls { "https" } else { "http" });
-    let client = reqwest::Client::builder()
+    let client = crate::pqtls::http()
         .timeout(Duration::from_secs(20))
         .user_agent(format!("osada/{}", crate::VERSION))
         .build()

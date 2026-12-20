@@ -68,7 +68,7 @@ fn plain(status: StatusCode, text: &str) -> Response {
 
 impl Web {
     pub fn new(data: &Path) -> Arc<Web> {
-        let http = reqwest::Client::builder()
+        let http = crate::pqtls::http()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .pool_idle_timeout(Duration::from_secs(60))

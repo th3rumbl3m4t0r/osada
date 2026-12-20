@@ -115,7 +115,7 @@ impl Apptab {
     pub fn new(name: &str, title: &str, host: &str, upstream: &str, secret: &str) -> anyhow::Result<Self> {
         let upstream = upstream.trim().trim_end_matches('/').to_string();
         anyhow::ensure!(upstream.starts_with("http://") || upstream.starts_with("https://"), "OSADA_APPTAB_UPSTREAM: http(s)://host[:port]");
-        let http = reqwest::Client::builder()
+        let http = crate::pqtls::http()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .pool_idle_timeout(Duration::from_secs(60))

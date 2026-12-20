@@ -21,7 +21,7 @@ OUT=$(realpath -m "${1:?the output folder}")
 KEY=${OSADA_SIGN_KEY:?OSADA_SIGN_KEY: fingerprint of the signing key (in GNUPGHOME)}
 VER=$(sed -n 's/^version = "\(.*\)"/\1/p' "$SRC/Cargo.toml" | head -1)
 REL=${OSADA_RELEASE:-1}
-STALWART=${STALWART_VERSION:-0.16.27}
+STALWART=${STALWART_VERSION:-1.3.1}
 STALWART_SHA256=${STALWART_SHA256:?STALWART_SHA256: sha256 of the release tarball}
 SITE_URL=${OSADA_REPO_URL:-https://repo.th3rumbl3.com}
 FEDORA=${OSADA_FEDORA:-44}
@@ -70,6 +70,19 @@ install -m 644 "$README" "$S/README.md"
 WEBMAIL=${OSADA_WEBMAIL:-$(ls "$CACHE"/dl/maildot-webmail-*.zip 2>/dev/null | sort -V | tail -1)}
 [ -s "$WEBMAIL" ] || { echo "OSADA_WEBMAIL: maildot's webmail zip (or one in $CACHE/dl)" >&2; exit 1; }
 install -m 644 "$WEBMAIL" "$S/"
+# Stalwart 1.x loads an application bundle only with its manifest (Round 61): added when maildot's
+# zip has none (before maildot-webmail 0.4.3)
+python3 -I - "$S/$(basename "$WEBMAIL")" <<'PYEOF'
+import json, os, re, sys, zipfile
+p = sys.argv[1]
+with zipfile.ZipFile(p) as z:
+    have = "stalwart-app.json" in z.namelist()
+if not have:
+    v = re.match(r"maildot-webmail-([0-9][0-9.]*[0-9])", os.path.basename(p))
+    with zipfile.ZipFile(p, "a", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("stalwart-app.json", json.dumps({"id": "maildot", "version": v.group(1) if v else "0", "minServerVersion": "1.0.0"}))
+    print("   the webmail: stalwart-app.json added")
+PYEOF
 cat > "$S/mail.txt" <<EOM
 osada-mail: Stalwart (the mail server) for an osada node. Set it up with
 

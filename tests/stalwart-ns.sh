@@ -12,7 +12,7 @@ rm -rf "$T/data" && mkdir -p "$T/data"
 printf '{"@type":"RocksDb","path":"%s/data"}\n' "$T" > "$T/config.json"
 STALWART_RECOVERY_ADMIN="$(cat "$T/cred")" "$T/dl/stalwart" --config="$T/config.json" > "$T/stalwart.log" 2>&1 &
 pid=$!
-for _ in $(seq 1 60); do curl -s -o /dev/null http://127.0.0.1:8080/ && break; sleep 0.5; done
+for _ in $(seq 1 240); do curl -s -o /dev/null http://127.0.0.1:8080/ && break; sleep 0.5; done
 OSADA_TEST_STALWART=http://127.0.0.1:8080 OSADA_TEST_STALWART_AUTH="$T/cred" "$@"
 rc=$?
 kill $pid; wait $pid 2>/dev/null

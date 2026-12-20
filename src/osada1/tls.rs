@@ -16,7 +16,7 @@ use std::{
 use axum::{extract::Request, middleware::Next, response::Response};
 use tokio_rustls::rustls::{
     self,
-    crypto::ring::{default_provider, sign::any_supported_type},
+    crypto::aws_lc_rs::sign::any_supported_type,
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
@@ -91,7 +91,7 @@ impl ResolvesServerCert for Files {
 pub fn config(dir: &Path) -> anyhow::Result<Arc<rustls::ServerConfig>> {
     let first = read(dir).map_err(|e| anyhow::anyhow!("https: {}: {e}", dir.display()))?;
     let files = Files { dir: dir.to_path_buf(), now: Mutex::new(Some(first)) };
-    let mut c = rustls::ServerConfig::builder_with_provider(Arc::new(default_provider()))
+    let mut c = rustls::ServerConfig::builder_with_provider(Arc::new(crate::pqtls::provider()))
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(files));

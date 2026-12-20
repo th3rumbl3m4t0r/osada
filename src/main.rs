@@ -11,6 +11,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use osada::pqpki::{self, NodeKeys, PqCa};
 use osada::{
     cluster::Cluster,
     join::{self, Token},
@@ -36,6 +37,12 @@ a node:
   init     --data <dir> --node <name>
            start a cluster: this node, alone, with every role
   token    --data <dir> --node <name> --roles <role,...> [--hours <n>] [--dial <host:port>]
+  pki      status|pq-init|pq-request|pq-sign|pq-install|pq-trust --data <dir> [--file <f>]
+           the cluster's post-quantum certificates (Round 60): pq-init makes the CA (SLH-DSA)
+           on the CA's node; pq-request (a node) makes its keys (ML-DSA-87, McEliece) and says
+           them; pq-sign --file <request> (the CA's node) gives the certificate; pq-install
+           --file <answer> (the node) keeps it; pq-trust --file <ca-pq.crt> trusts the CA only.
+           A node shows its new certificate once restarted.
            a one-time token for a node to join (on the node with the CA); with
            --dial, this node dials the new one there (it need not reach this one)
   join     --data <dir> [--node <name>] --token <token> [--peer <name>@<host:port>]
@@ -99,6 +106,8 @@ fn run(e: impl std::fmt::Display) -> Fail {
 }
 
 fn main() -> ExitCode {
+    // every TLS in the process (rustls, quinn, reqwest) on aws-lc-rs: hybrid X25519MLKEM768 first
+    osada::pqtls::install();
     // settings from before the rename (SHELF_*, e.g. /etc/shelf/shelf.env) count as OSADA_* ones
     // unless those are set; once, before any thread starts
     for (k, v) in std::env::vars_os() {
@@ -123,6 +132,7 @@ fn main() -> ExitCode {
         }
         Some("init") => init(rest),
         Some("token") => token(rest),
+        Some("pki") => pki(rest),
         Some("join") => runtime().and_then(|rt| rt.block_on(join_cluster(rest))),
         None => dropin(),
         Some("serve") if rest.is_empty() => dropin(),
@@ -424,6 +434,125 @@ fn init(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// `osada pki …` (Round 60): the cluster's post-quantum certificates, node by node.
+fn pki(args: &[String]) -> Result<()> {
+    let Some((sub, rest)) = args.split_first() else { return Err(usage("osada pki status|pq-init|pq-request|pq-sign|pq-install|pq-trust --data <dir>")) };
+    let o = Opts::parse(rest, &["--data", "--file"])?;
+    let dir = PathBuf::from(o.one("--data")?);
+    let tls = dir.join("tls");
+    let read_json = |o: &Opts| -> Result<serde_json::Value> {
+        let f = o.one("--file")?;
+        let text = if f == "-" { std::io::read_to_string(std::io::stdin()).map_err(run)? } else { std::fs::read_to_string(f).map_err(run)? };
+        serde_json::from_str(&text).map_err(run)
+    };
+    match sub.as_str() {
+        "status" => {
+            let node = NodeCert::load(&dir).map(|c| c.node).unwrap_or_default();
+            println!("node {node}, {}", tls.display());
+            for f in ["ca.crt", "node.crt", "ca-pq.crt", "node-pq.crt"] {
+                match std::fs::read_to_string(tls.join(f)).ok().and_then(|p| pqpki::cert_der(&p).ok()) {
+                    Some(d) => println!("  {f}: {}", pqpki::describe(&d)),
+                    None => println!("  {f}: none"),
+                }
+            }
+            for f in ["ca.key", "ca-pq.key", "node-pq.key", "mce.key"] {
+                println!("  {f}: {}", if tls.join(f).exists() { "here" } else { "none" });
+            }
+            if let Ok(p) = std::fs::read(tls.join("mce.pub")) {
+                println!("  mce.pub: mceliece6688128f, {} bytes, sha256 {}", p.len(), hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&p)));
+            }
+            let peers = std::fs::read_dir(tls.join("peers")).map(|d| d.flatten().count()).unwrap_or(0);
+            println!("  other nodes' McEliece keys known: {peers}");
+            println!("  OSADA_PKI={}, OSADA_LINK_PQ={}", std::env::var("OSADA_PKI").unwrap_or_default(), std::env::var("OSADA_LINK_PQ").unwrap_or_default());
+            Ok(())
+        }
+        "pq-init" => {
+            if !tls.join("ca.key").exists() {
+                return Err("this node does not hold the cluster CA (tls/ca.key)".into());
+            }
+            if tls.join("ca-pq.key").exists() {
+                return Err("there is a post-quantum CA here already (tls/ca-pq.key)".into());
+            }
+            eprintln!("making the CA's SLH-DSA-SHA2-256s key and certificate (a few seconds)…");
+            let ca = PqCa::new().map_err(run)?;
+            ca.save(&dir).map_err(run)?;
+            println!("the post-quantum CA: {}, fingerprint {}", tls.join("ca-pq.crt").display(), ca.fingerprint().map_err(run)?);
+            Ok(())
+        }
+        "pq-request" => {
+            let node = NodeCert::load(&dir).map_err(run)?.node;
+            let keys = if NodeKeys::exists(&dir) {
+                NodeKeys::load(&dir).map_err(run)?
+            } else {
+                eprintln!("making this node's ML-DSA-87 and Classic McEliece (mceliece6688128f) keys…");
+                let k = NodeKeys::generate().map_err(run)?;
+                k.save(&dir).map_err(run)?;
+                k
+            };
+            println!("{}", serde_json::json!({ "node": node, "ml_dsa_87": hex::encode(&keys.ml_dsa_public), "mce_sha256": hex::encode(keys.mce_sha256()) }));
+            Ok(())
+        }
+        "pq-sign" => {
+            let ca = PqCa::load(&dir).map_err(run)?;
+            let r = read_json(&o)?;
+            let node = r["node"].as_str().ok_or_else(|| usage("the request has no node"))?;
+            let ml = hex::decode(r["ml_dsa_87"].as_str().unwrap_or_default()).map_err(run)?;
+            let mce: [u8; 32] = hex::decode(r["mce_sha256"].as_str().unwrap_or_default()).map_err(run)?.try_into().map_err(|_| usage("mce_sha256: 32 bytes"))?;
+            eprintln!("signing with SLH-DSA-SHA2-256s (a few seconds)…");
+            let cert_pem = ca.issue(node, &ml, &mce).map_err(run)?;
+            println!("{}", serde_json::json!({ "node": node, "cert_pem": cert_pem, "ca_pq_pem": ca.cert_pem }));
+            Ok(())
+        }
+        "pq-install" | "pq-trust" => {
+            let (ca_pem, cert_pem) = if sub == "pq-trust" {
+                (std::fs::read_to_string(o.one("--file")?).map_err(run)?, None)
+            } else {
+                let g = read_json(&o)?;
+                (g["ca_pq_pem"].as_str().unwrap_or_default().to_string(), Some(g["cert_pem"].as_str().unwrap_or_default().to_string()))
+            };
+            let ca_der = pqpki::cert_der(&ca_pem).map_err(run)?;
+            if !pqpki::is_pq_ca(&ca_der) {
+                return Err("not a post-quantum (SLH-DSA) CA".into());
+            }
+            match std::fs::read_to_string(tls.join("ca-pq.crt")) {
+                Ok(have) if pqpki::cert_der(&have).map_err(run)? != ca_der => return Err("tls/ca-pq.crt is another CA".into()),
+                Ok(_) => {}
+                Err(_) => pqpki::write_new(&tls.join("ca-pq.crt"), ca_pem.as_bytes(), 0o644).map_err(run)?,
+            }
+            let Some(cert_pem) = cert_pem else {
+                println!("trusted: {} (restart the node)", tls.join("ca-pq.crt").display());
+                return Ok(());
+            };
+            let what = install_pq_cert(&dir, &ca_der, &cert_pem)?;
+            println!("installed {what}; restart the node to show it");
+            Ok(())
+        }
+        other => Err(usage(format!("osada pki {other}: status, pq-init, pq-request, pq-sign, pq-install or pq-trust"))),
+    }
+}
+
+/// Checks `cert_pem` (from the post-quantum CA `ca_der`, for this node and its keys) and keeps it as
+/// tls/node-pq.crt (an older one renamed): `osada pki pq-install`, and a join (Round 60).
+fn install_pq_cert(dir: &Path, ca_der: &[u8], cert_pem: &str) -> Result<String> {
+    let tls = dir.join("tls");
+    let node = NodeCert::load(dir).map_err(run)?.node;
+    let keys = NodeKeys::load(dir).map_err(run)?;
+    let der = pqpki::cert_der(cert_pem).map_err(run)?;
+    let v = pqpki::verify(ca_der, &der, pqpki::now()).map_err(run)?;
+    if !v.names.contains(&node) {
+        return Err(run(format!("the certificate names {:?}, this node is {node}", v.names)));
+    }
+    if v.mce_sha256 != Some(keys.mce_sha256()) || pqpki::public_key_of(&der).as_deref() != Some(keys.ml_dsa_public.as_slice()) {
+        return Err("the certificate is for other keys than this node's".into());
+    }
+    let path = tls.join("node-pq.crt");
+    if path.exists() {
+        std::fs::rename(&path, tls.join(format!("node-pq.crt.{}", now_ms() / 1000))).map_err(run)?;
+    }
+    pqpki::write_new(&path, cert_pem.as_bytes(), 0o644).map_err(run)?;
+    Ok(format!("{} ({})", path.display(), pqpki::describe(&der)))
+}
+
 fn token(args: &[String]) -> Result<()> {
     let o = Opts::parse(args, &["--data", "--node", "--roles", "--hours", "--dial"])?;
     let dir = PathBuf::from(o.one("--data")?);
@@ -440,8 +569,8 @@ fn token(args: &[String]) -> Result<()> {
         None => 1,
         Some(h) => h.parse().ok().filter(|h| (1..=168).contains(h)).ok_or_else(|| usage("--hours is 1 to 168"))?,
     };
-    if !dir.join("tls/ca.key").exists() {
-        return Err("this node does not hold the cluster CA (tls/ca.key)".into());
+    if !Ca::held(&dir) {
+        return Err("this node does not hold the cluster CA (tls/ca.key or tls/ca-pq.key)".into());
     }
     let ca = Ca::load(&dir).map_err(run)?;
     let me = NodeCert::load(&dir).map_err(run)?.node;
@@ -485,7 +614,16 @@ async fn join_cluster(args: &[String]) -> Result<()> {
         return Err(run(format!("{} already holds a node", dir.display())));
     }
     let key = rcgen::KeyPair::generate().map_err(run)?;
-    let req = JoinRequest { node: node.clone(), token: token.secret.clone(), public_key: hex::encode(key.public_key_raw()) };
+    // Round 60: its post-quantum keys too; the CA's node gives it its ML-DSA-87 certificate
+    eprintln!("making this node's ML-DSA-87 and Classic McEliece (mceliece6688128f) keys…");
+    let pq_keys = NodeKeys::generate().map_err(run)?;
+    let req = JoinRequest {
+        node: node.clone(),
+        token: token.secret.clone(),
+        public_key: hex::encode(key.public_key_raw()),
+        ml_dsa_public: hex::encode(&pq_keys.ml_dsa_public),
+        mce_sha256: hex::encode(pq_keys.mce_sha256()),
+    };
     let fp = token.ca_fingerprint.clone();
     // dialing: once without --listen (as ever); while also waiting, again every 10 s until a
     // refusal, which only the token's cluster can give
@@ -522,8 +660,23 @@ async fn join_cluster(args: &[String]) -> Result<()> {
     }
     fresh_dir(&dir)?;
     let (id, by) = (grant.node.clone(), NodeId(grant.by.clone()));
-    let cert = NodeCert { node: id.clone(), cert_pem: grant.cert_pem, key_pem: key.serialize_pem(), ca_pem: grant.ca_pem };
+    let ca_pq = grant.ca_pq_pem.clone();
+    if grant.cert_pem.is_empty() && grant.pq_cert_pem.is_empty() {
+        return Err(run("the cluster gave no certificate"));
+    }
+    // a cluster without its P-256 CA key gives only the post-quantum certificate: this one signs its own
+    let cert_pem = if grant.cert_pem.is_empty() { osada::pki::self_signed_node(&id, &key).map_err(run)? } else { grant.cert_pem };
+    let cert = NodeCert { node: id.clone(), cert_pem, key_pem: key.serialize_pem(), ca_pem: grant.ca_pem };
     cert.save(&dir).map_err(run)?;
+    // Round 60: the cluster's post-quantum CA, trusted from the start
+    if !ca_pq.is_empty() {
+        osada::pqpki::write_new(&dir.join("tls/ca-pq.crt"), ca_pq.as_bytes(), 0o644).map_err(run)?;
+    }
+    if !grant.pq_cert_pem.is_empty() {
+        pq_keys.save(&dir).map_err(run)?;
+        let ca_der = pqpki::cert_der(&ca_pq).map_err(run)?;
+        println!("its post-quantum certificate: {}", install_pq_cert(&dir, &ca_der, &grant.pq_cert_pem)?);
+    }
     node::remember_voter(&*store(&dir)?, &by)?;
     println!("joined the cluster of {by} as {} ({id}); its certificate is in {}", if node.is_empty() { "the token's node" } else { &node }, dir.join("tls").display());
     println!("next: osada serve --data {} --listen <host:port> (the cluster's node dials it, or --peer: it dials that)", dir.display());
@@ -537,10 +690,10 @@ async fn serve(args: &[String]) -> Result<()> {
     let dir = PathBuf::from(o.one("--data")?);
     let listen = address(o.one("--listen")?)?;
     let peers = o.all("--peer").into_iter().map(peer).collect::<Result<Vec<_>>>()?;
-    let tls = NodeCert::load(&dir).and_then(|c| c.tls()).map_err(run)?;
+    let tls = NodeCert::load(&dir).and_then(|c| c.tls()).and_then(|t| t.with_pq(&dir)).map_err(run)?;
     let kv = store(&dir)?;
     let link = Link::bind(&tls, listen).map_err(run)?;
-    let ca = if dir.join("tls/ca.key").exists() { Some(Arc::new(Ca::load(&dir).map_err(run)?)) } else { None };
+    let ca = if Ca::held(&dir) { Some(Arc::new(Ca::load(&dir).map_err(run)?)) } else { None };
     let node = Node::start(kv, link.clone(), ca, Some(dir.join("first-admin")))?;
     node.set_data(dir.clone());
     node.watch_web_import(dir.join("web-import.json"));

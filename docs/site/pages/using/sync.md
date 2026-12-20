@@ -15,7 +15,7 @@ for Linux and FreeBSD.
 
 ## Setting it up
 
-In [the desktop app](/desktop/#synced-folders) (0.2.5 and later), **settings → synced folders**
+In [the desktop app](/desktop/#synced-folders) (0.2.5 and later; 0.3 signs it in with the computer's own WebDAV password), **settings → synced folders**
 does all of this with buttons. By hand:
 
 1. In osada: **settings → desktop app and WebDAV → new password**, named after the computer

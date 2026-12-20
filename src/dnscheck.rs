@@ -116,7 +116,7 @@ pub async fn lookup(http: &reqwest::Client, name: &str, rtype: &str) -> Result<V
 
 /// Every wanted record looked up (16 at a time).
 pub async fn check(wants: Vec<Want>) -> Vec<Row> {
-    let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().expect("an http client");
+    let http = crate::pqtls::http().timeout(std::time::Duration::from_secs(10)).build().expect("an http client");
     // one lookup per name and type
     let mut keys: Vec<(String, String)> = wants.iter().map(|w| (w.name.clone(), w.rtype.clone())).collect();
     keys.sort();

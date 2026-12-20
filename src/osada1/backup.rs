@@ -554,7 +554,7 @@ const UPS_GRACE: i64 = 600;
 /// settings (`ups_down_since`), so `osada backup run` knows it too.
 async fn ups_read(app: &App, url: &str) -> Option<bool> {
     let read = async {
-        let client = reqwest::Client::builder()
+        let client = crate::pqtls::http()
             .timeout(Duration::from_secs(10))
             .user_agent(concat!("osada/", env!("CARGO_PKG_VERSION")))
             .build()?;
@@ -1453,9 +1453,15 @@ On the node in mail/<node>/ (Stalwart, the same version or newer):
 Its unit (stalwart.service): User=stalwart, ExecStart=/opt/stalwart/bin/stalwart
 --config=/opt/stalwart/etc/config.json, EnvironmentFile=-/opt/stalwart/etc/stalwart.env,
 AmbientCapabilities=CAP_NET_BIND_SERVICE; then `systemctl enable --now stalwart`.
-Should a newer Stalwart not read the data, Stalwart's own export makes a copy
-any version takes: `stalwart --config=<a config whose store is these files>
---export <folder>` with that Stalwart stopped, then `--import` on the new one.
+config.json only names the store: {{"@type":"RocksDb","path":"/opt/stalwart/data"}}
+(data/ and bin/stalwart are the store and program the server ran, also after
+a move to 1.x that kept the 0.16 ones beside them; a config-v1.json in etc/
+is not needed then). Should a newer Stalwart of the same major version not
+read the data, Stalwart's own export makes a copy it takes:
+`stalwart --config=<a config whose store is these files> --export <folder>`
+with that Stalwart stopped, then `--import` on the new one. A copy of a
+0.16 server goes to 1.x with stalwart-migrate (osada's INSTALL.md, "Stalwart
+0.16 to 1.x").
 For the next nights' snapshots install the snapshot helper again
 (deploy/stalwart-snapshot.sh in osada's sources says how).
 "#,

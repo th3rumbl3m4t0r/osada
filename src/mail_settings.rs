@@ -5,9 +5,9 @@
 //! the trash emptied after so many days, IMAP's plain-text sign-in, and the addresses Stalwart
 //! blocks (its own list: port scans, failed sign-ins; those that stay until they are removed).
 //!
-//! osada's names for them are its own and stay; this file maps them onto Stalwart 0.16's
+//! osada's names for them are its own and stay; this file maps them onto Stalwart's (0.16 and 1.x)
 //! management objects (`x:SpamSettings`, `x:SenderAuth`, `x:MtaStageData`, `x:MtaStageRcpt`,
-//! `x:DataRetention`, `x:Imap`, `x:BlockedIp`). Stalwart 1.x: another mapping here, nothing else.
+//! `x:DataRetention`, `x:Imap`, `x:BlockedIp`); 1.x has them as 0.16 had (Round 61).
 //!
 //! Some are expressions in Stalwart (`{match: {…}, else: …}`). Only the plain forms are read and
 //! written: one value for everything, or for incoming mail (`local_port == 25`) with the rest off.
@@ -117,7 +117,7 @@ impl Stalwart {
             .collect();
         blocked.sort_by(|a, b| b["since"].as_str().cmp(&a["since"].as_str()));
         Ok(json!({
-            "server": "Stalwart 0.16",
+            "server": "Stalwart",
             "spam": {
                 "enabled": spam["enable"].as_bool().unwrap_or(true),
                 "junk_score": spam["scoreSpam"],
@@ -240,7 +240,7 @@ mod tests {
         let cred = std::fs::read_to_string(std::env::var("OSADA_TEST_STALWART_AUTH").unwrap()).unwrap();
         use base64::Engine;
         let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(cred.trim()));
-        let sw = Stalwart { http: reqwest::Client::new(), base, auth };
+        let sw = Stalwart { http: crate::pqtls::http().build().expect("an HTTP client"), base, auth };
         let was = sw.settings().await.unwrap();
         eprintln!("before: {}", serde_json::to_string(&json!({"spam": was["spam"], "checks": was["checks"], "limits": was["limits"], "trash_days": was["trash_days"], "imap": was["imap_plain_login"]})).unwrap());
         let changes = json!({

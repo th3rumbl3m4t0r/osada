@@ -114,7 +114,7 @@ Architecture: amd64
 Maintainer: $MAINT
 Installed-Size: $n
 Pre-Depends: passwd
-Depends: libc6 (>= 2.28)
+Depends: libc6 (>= 2.28), ca-certificates
 Section: mail
 Priority: optional
 Homepage: https://stalw.art
@@ -129,6 +129,19 @@ set -e
 if [ "$1" = install ] || [ "$1" = upgrade ]; then
     getent group stalwart >/dev/null || groupadd -r stalwart
     getent passwd stalwart >/dev/null || useradd -r -g stalwart -d /opt/stalwart -s /usr/sbin/nologin stalwart
+fi
+# Stalwart 1.x does not read a 0.x store (as the RPM): over a 0.x with its data, stalwart-migrate first
+if { [ "$1" = install ] || [ "$1" = upgrade ]; } && [ "'"${SV%%.*}"'" != 0 ]; then
+    old=$(/opt/stalwart/bin/stalwart --version 2>/dev/null | grep -oE "[0-9]+\.[0-9]+" | head -1)
+    [ -n "$old" ] || [ "$1" != upgrade ] || old=$2
+    case "$old" in 0.*)
+        if [ -n "$(ls -A /opt/stalwart/data 2>/dev/null)" ] && [ ! -e /opt/stalwart/etc/v1-ready ]; then
+            echo "stalwart '"$SV"': /opt/stalwart/data is Stalwart $old'"'"'s, which '"$SV"' cannot read." >&2
+            echo "  Move it with stalwart-migrate first (INSTALL.md, \"Stalwart 0.16 to 1.x\"), then" >&2
+            echo "  touch /opt/stalwart/etc/v1-ready and upgrade again. $old stays as it is." >&2
+            exit 1
+        fi ;;
+    esac
 fi
 exit 0
 '

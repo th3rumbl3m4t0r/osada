@@ -46,21 +46,45 @@ fn err(e: impl fmt::Display) -> PkiError {
 /// The cluster's certificate authority, with its key.
 pub struct Ca {
     pub cert_pem: String,
-    key: KeyPair,
+    /// The P-256 key; none once it is gone (Round 60: a cluster on post-quantum certificates only).
+    key: Option<KeyPair>,
+    /// Round 60: the post-quantum CA, on the node that holds its key: joins get certificates from it.
+    pub pq: Option<crate::pqpki::PqCa>,
+    /// Round 60: the post-quantum CA's fingerprint, when this node shows a certificate from it.
+    pq_fp: Option<String>,
 }
 
 impl Ca {
     pub fn new() -> Result<Ca, PkiError> {
         let key = KeyPair::generate().map_err(err)?;
         let cert = ca_params()?.self_signed(&key).map_err(err)?;
-        Ok(Ca { cert_pem: cert.pem(), key })
+        Ok(Ca { cert_pem: cert.pem(), key: Some(key), pq: None, pq_fp: None })
     }
 
     pub fn load(dir: &Path) -> Result<Ca, PkiError> {
         let tls = dir.join("tls");
         let cert_pem = fs::read_to_string(tls.join("ca.crt")).map_err(err)?;
-        let key = KeyPair::from_pem(&fs::read_to_string(tls.join("ca.key")).map_err(err)?).map_err(err)?;
-        Ok(Ca { cert_pem, key })
+        let key = match fs::read_to_string(tls.join("ca.key")) {
+            Ok(k) => Some(KeyPair::from_pem(&k).map_err(err)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(PkiError(format!("ca.key: {e}"))),
+        };
+        let pq = if tls.join("ca-pq.key").exists() { Some(crate::pqpki::PqCa::load(dir).map_err(err)?) } else { None };
+        if key.is_none() && pq.is_none() {
+            return Err(PkiError("this node does not hold the cluster CA (tls/ca.key or tls/ca-pq.key)".into()));
+        }
+        let pq_fp = if tls.join("node-pq.crt").exists() { fs::read_to_string(tls.join("ca-pq.crt")).ok().and_then(|p| fingerprint(&p).ok()) } else { None };
+        Ok(Ca { cert_pem, key, pq, pq_fp })
+    }
+
+    /// Whether `dir`'s node holds the cluster CA: the P-256 key, the post-quantum one, or both.
+    pub fn held(dir: &Path) -> bool {
+        dir.join("tls/ca.key").exists() || dir.join("tls/ca-pq.key").exists()
+    }
+
+    /// Whether it still has the P-256 key (it signs P-256 node certificates).
+    pub fn has_p256(&self) -> bool {
+        self.key.is_some()
     }
 
     /// Writes `ca.crt` and the key, `ca.key` (0600); never over existing files.
@@ -68,12 +92,22 @@ impl Ca {
         let tls = dir.join("tls");
         fs::create_dir_all(&tls).map_err(err)?;
         write_new(&tls.join("ca.crt"), &self.cert_pem, 0o644)?;
-        write_new(&tls.join("ca.key"), &self.key.serialize_pem(), 0o600)
+        let key = self.key.as_ref().ok_or_else(|| PkiError("no P-256 CA key".into()))?;
+        write_new(&tls.join("ca.key"), &key.serialize_pem(), 0o600)
     }
 
     /// The sha256 of the CA certificate, which a joining node checks (§6.2).
     pub fn fingerprint(&self) -> Result<String, PkiError> {
         fingerprint(&self.cert_pem)
+    }
+
+    /// The fingerprint of the CA whose certificate this node shows on its links (the
+    /// post-quantum one once it has a certificate from it): what a join token carries.
+    pub fn link_fingerprint(&self) -> Result<String, PkiError> {
+        match &self.pq_fp {
+            Some(f) => Ok(f.clone()),
+            None => self.fingerprint(),
+        }
     }
 
     /// A certificate for `node`, with a new key.
@@ -96,15 +130,31 @@ impl Ca {
         // rcgen signs with an issuer certificate made from the same name and
         // key; the subject name and key identifier it takes from it are those
         // of the stored certificate.
-        let issuer = ca_params()?.self_signed(&self.key).map_err(err)?;
+        let key = self.key.as_ref().ok_or_else(|| PkiError("the P-256 CA key is gone (tls/ca.key): post-quantum certificates only".into()))?;
+        let issuer = ca_params()?.self_signed(key).map_err(err)?;
         let mut p = CertificateParams::new(vec![node.to_string()]).map_err(err)?;
         p.distinguished_name = DistinguishedName::new();
         p.distinguished_name.push(DnType::CommonName, node);
         p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth];
         set_validity(&mut p, NODE_YEARS);
-        Ok(p.signed_by(public_key, &issuer, &self.key).map_err(err)?.pem())
+        Ok(p.signed_by(public_key, &issuer, key).map_err(err)?.pem())
     }
+}
+
+/// A node's own P-256 certificate, signed by itself (Round 60): for a node that joins a cluster
+/// whose P-256 CA key is gone; its links show the post-quantum certificate, nobody checks this one.
+pub fn self_signed_node(node: &str, key: &KeyPair) -> Result<String, PkiError> {
+    if !valid_node_name(node) {
+        return Err(PkiError(format!("{node:?} is not a node name")));
+    }
+    let mut p = CertificateParams::new(vec![node.to_string()]).map_err(err)?;
+    p.distinguished_name = DistinguishedName::new();
+    p.distinguished_name.push(DnType::CommonName, node);
+    p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth];
+    set_validity(&mut p, NODE_YEARS);
+    Ok(p.self_signed(key).map_err(err)?.pem())
 }
 
 /// A node's public key as it travels in a join: P-256, the uncompressed
@@ -221,6 +271,11 @@ impl NodeCert {
             cert: CertificateDer::from_pem_slice(self.cert_pem.as_bytes()).map_err(err)?,
             key: PrivateKeyDer::from_pem_slice(self.key_pem.as_bytes()).map_err(err)?,
             ca: CertificateDer::from_pem_slice(self.ca_pem.as_bytes()).map_err(err)?,
+            ca_pq: None,
+            pq: None,
+            mce: None,
+            mce_public: None,
+            dir: None,
         })
     }
 }
@@ -230,6 +285,49 @@ pub struct NodeTls {
     pub cert: CertificateDer<'static>,
     pub key: PrivateKeyDer<'static>,
     pub ca: CertificateDer<'static>,
+    /// Round 60 (pqpki.rs): the post-quantum CA, trusted beside `ca`.
+    pub ca_pq: Option<CertificateDer<'static>>,
+    /// This node's post-quantum certificate and ML-DSA-87 key: shown instead of `cert`.
+    pub pq: Option<PqIdentity>,
+    /// Its Classic McEliece key, for links it takes (pqkx.rs).
+    pub mce: Option<crate::pqkx::OwnKey>,
+    pub mce_public: Option<std::sync::Arc<Vec<u8>>>,
+    /// The node's data directory (other nodes' McEliece keys in `tls/peers/`).
+    pub dir: Option<std::path::PathBuf>,
+}
+
+pub struct PqIdentity {
+    pub cert: CertificateDer<'static>,
+    pub key: PrivateKeyDer<'static>,
+}
+
+impl NodeTls {
+    /// The post-quantum parts there are in `dir`/tls.
+    pub fn with_pq(mut self, dir: &Path) -> Result<NodeTls, PkiError> {
+        let tls = dir.join("tls");
+        self.dir = Some(dir.to_path_buf());
+        if let Ok(p) = fs::read_to_string(tls.join("ca-pq.crt")) {
+            let ca = CertificateDer::from_pem_slice(p.as_bytes()).map_err(err)?;
+            if !crate::pqpki::is_pq_ca(ca.as_ref()) {
+                return Err(PkiError("tls/ca-pq.crt is no post-quantum CA".into()));
+            }
+            self.ca_pq = Some(ca);
+        }
+        if let (Ok(c), Ok(k)) = (fs::read_to_string(tls.join("node-pq.crt")), fs::read_to_string(tls.join("node-pq.key"))) {
+            if self.ca_pq.is_none() {
+                return Err(PkiError("tls/node-pq.crt without tls/ca-pq.crt".into()));
+            }
+            self.pq = Some(PqIdentity {
+                cert: CertificateDer::from_pem_slice(c.as_bytes()).map_err(err)?,
+                key: PrivateKeyDer::from_pem_slice(k.as_bytes()).map_err(err)?,
+            });
+        }
+        if let (Ok(p), Ok(s)) = (fs::read(tls.join("mce.pub")), fs::read(tls.join("mce.key"))) {
+            self.mce = Some(crate::pqkx::OwnKey::new(&p, &s).ok_or_else(|| PkiError("tls/mce.pub, mce.key: not mceliece6688128f keys".into()))?);
+            self.mce_public = Some(std::sync::Arc::new(p));
+        }
+        Ok(self)
+    }
 }
 
 #[cfg(test)]

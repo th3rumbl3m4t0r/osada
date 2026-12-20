@@ -113,7 +113,7 @@ impl Node {
         tokio::spawn(async move {
             // OSADA_SHIP_ROUND: seconds between rounds (15; tests use less)
             let every = std::env::var("OSADA_SHIP_ROUND").ok().and_then(|v| v.parse::<u64>().ok()).filter(|s| *s > 0).unwrap_or(15);
-            let client = match reqwest::Client::builder()
+            let client = match crate::pqtls::http()
                 .timeout(Duration::from_secs(30))
                 .user_agent(format!("osada/{}", crate::VERSION))
                 .build()

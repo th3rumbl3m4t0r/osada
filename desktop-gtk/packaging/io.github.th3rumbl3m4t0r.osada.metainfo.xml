@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.th3rumbl3m4t0r.osada</id>
+  <name>osada</name>
+  <summary>Your osada's files on this computer</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-only</project_license>
+  <description>
+    <p>osada desktop shows your osada's places and folders. A file opens in a program of this
+    computer: it is locked in osada while open, and each save goes back up at once. Office files
+    open in osada's office in the browser, with everyone in them at once. osada in Files, synced
+    folders (osada-sync), mail and calendar with maildot.</p>
+  </description>
+  <launchable type="desktop-id">io.github.th3rumbl3m4t0r.osada.desktop</launchable>
+  <url type="homepage">https://wiki.example.org/desktop/</url>
+  <releases>
+    <release version="0.3.1" date="2026-12-13"/>
+    <release version="0.3.0" date="2026-12-13"/>
+  </releases>
+</component>

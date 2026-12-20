@@ -159,8 +159,9 @@ pub const TRACE: &[&str] = &[
     "web-dav.patch",
 ];
 
-/// Bumped when the lists above change: the nodes then set their Stalwart's webhook again.
-const LISTS: u32 = 1;
+/// Bumped when the lists above (or the webhook's other fields) change: the nodes then set their
+/// Stalwart's webhook again. 2: level trace (Round 61; a hook moved to 1.x had info).
+const LISTS: u32 = 2;
 
 /// The events Stalwart posts at `level`.
 pub fn events(level: MailLogLevel) -> Vec<&'static str> {
@@ -278,8 +279,32 @@ fn text(v: &Value) -> Option<String> {
 
 /// When it happened (ms): an event's id is its time in microseconds.
 fn time_of(e: &Value) -> u64 {
+    // 0.16: the id is the microseconds; 1.x: an id of its own, the time is createdAt (seconds)
     let us = e["id"].as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| e["id"].as_u64());
-    us.map(|us| us / 1000).filter(|ms| (1_500_000_000_000..4_000_000_000_000).contains(ms)).unwrap_or_else(now_ms)
+    let ok = |ms: &u64| (1_500_000_000_000..4_000_000_000_000).contains(ms);
+    us.map(|us| us / 1000).filter(ok).or_else(|| e["createdAt"].as_str().and_then(utc_ms).filter(ok)).unwrap_or_else(now_ms)
+}
+
+/// "2026-12-20T15:31:53Z" (also with fractions of a second) as milliseconds since 1970.
+fn utc_ms(t: &str) -> Option<u64> {
+    let t = t.strip_suffix('Z')?;
+    let (date, time) = t.split_once('T')?;
+    let mut d = date.splitn(3, '-').map(|x| x.parse::<i64>().ok());
+    let (y, m, day) = (d.next()??, d.next()??, d.next()??);
+    let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
+    let mut h = hms.splitn(3, ':').map(|x| x.parse::<i64>().ok());
+    let (hh, mm, ss) = (h.next()??, h.next()??, h.next()??);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&day) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    let ms: i64 = format!("{frac:0<3}").get(..3)?.parse().ok()?;
+    // days from 1970-01-01 (H. Hinnant's days_from_civil)
+    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    u64::try_from(((days * 24 + hh) * 60 + mm) * 60_000 + ss * 1000 + ms).ok()
 }
 
 /// What a message's line says happened to it.
@@ -350,7 +375,8 @@ pub fn lines(post: &Value, level: MailLogLevel, known: &mut Known) -> Vec<(&'sta
             .or_else(|| account.and_then(|a| known.names.get(&a).cloned()));
         let (_, what) = t.split_once('.').unwrap_or((t, ""));
         if t == "jmap.method-call" {
-            let method = d["id"].as_str().unwrap_or("");
+            // 0.16 says id, 1.x command
+            let method = d["id"].as_str().or(d["command"].as_str()).unwrap_or("");
             // Stalwart's administration: what it changed
             if method.starts_with("x:") && method.ends_with("/set") {
                 out.push(("mail_auth", 1, time, json!({ "event": "admin", "user": user, "account": account, "sid": sid, "protocol": d["listenerId"], "addr": d["remoteIp"], "method": method })));
@@ -540,8 +566,10 @@ async fn apply(data: &Path, level: MailLogLevel) -> Result<Value, String> {
     } else {
         let key = key(data)?;
         let ev: Map<String, Value> = events(level).into_iter().map(|e| (e.to_string(), Value::Bool(true))).collect();
+        // Stalwart 1.x also filters a webhook's events by level (default info: no auth.failed, no
+        // jmap.method-call); the events list says which
         let hook = json!({
-            "url": url, "enable": true, "events": ev, "eventsPolicy": "include",
+            "url": url, "enable": true, "level": "trace", "events": ev, "eventsPolicy": "include",
             "signatureKey": { "@type": "Value", "secret": key },
             "discardAfter": 1_800_000, "throttle": 1000, "timeout": 30_000, "lossy": false, "allowInvalidCerts": false,
         });
@@ -655,6 +683,16 @@ mod tests {
         let mut k = Known::default();
         let basic = lines(&p, MailLogLevel::Basic, &mut k);
         assert_eq!(basic.iter().map(|l| l.0).collect::<Vec<_>>(), ["mail_auth", "mail_auth"]);
+        // as Stalwart 1.3.1 posts them: the id is not the time, a method call's name is command
+        let v1 = post(json!([
+            { "id": "17977807162207", "createdAt": "2026-12-20T15:31:56Z", "type": "jmap.method-call", "data": { "command": "x:Account/set", "spanId": 9u64, "accountId": 4294967295u64, "elapsed": 23, "listenerId": "http", "localPort": 8080, "remoteIp": "127.0.0.1" } },
+        ]));
+        let l1 = lines(&v1, MailLogLevel::Basic, &mut Known::default());
+        assert_eq!((l1.len(), l1[0].3["event"].as_str(), l1[0].3["method"].as_str()), (1, Some("admin"), Some("x:Account/set")));
+        assert_eq!(l1[0].2, 1_797_780_716_000);
+        assert_eq!(utc_ms("1970-01-01T00:00:01.5Z"), Some(1500));
+        assert_eq!(utc_ms("2000-03-01T00:00:00Z"), Some(951_868_800_000));
+        assert_eq!(utc_ms("2026-12-20 15:31:56"), None);
         assert_eq!(basic[0].3["event"], "sign_in");
         assert_eq!(basic[0].3["sid"], "344338533835604992");
         assert_eq!(basic[0].2, 1_796_473_407_000);
@@ -781,7 +819,7 @@ i.login(u, pw); i.select("INBOX"); i.fetch("1", "(RFC822)"); i.store("1", "+FLAG
         assert_eq!(REFUSED.load(Ordering::Relaxed), 0);
 
         // a post not signed with the key is refused
-        let c = reqwest::Client::new();
+        let c = crate::pqtls::http().build().expect("an HTTP client");
         let r = c.post(url()).header("x-signature", "AAAA").body(r#"{"events":[]}"#).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 401);
 

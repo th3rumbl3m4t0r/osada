@@ -65,7 +65,7 @@ impl Jmap {
     pub async fn open(app: &App, user: &User, scope: &str) -> Result<Jmap, String> {
         let base = base(app).ok_or("there is no mail server")?;
         let token = oidc::mint_access(app, user, CLIENT, scope, 300).map_err(|e| format!("{e:?}"))?;
-        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().map_err(|e| e.to_string())?;
+        let http = crate::pqtls::http().timeout(std::time::Duration::from_secs(20)).build().map_err(|e| e.to_string())?;
         let r = http.get(format!("{base}/.well-known/jmap")).bearer_auth(&token).send().await.map_err(|e| format!("the mail server: {e}"))?;
         let r = r.error_for_status().map_err(|e| format!("the mail server: {e}"))?;
         let session: Value = serde_json::from_slice(&r.bytes().await.map_err(|e| e.to_string())?).map_err(|e| format!("the mail server's session: {e}"))?;

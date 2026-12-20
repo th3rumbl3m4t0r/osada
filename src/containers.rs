@@ -462,7 +462,8 @@ pub fn agent_round(data: &Path, log: &mut BTreeMap<String, Value>, egress: &mut 
         }
         match action {
             "restart" => {
-                let r = podman(&["restart", &sites::container_name(site)]);
+                // the container podman has: a site's from before the rename keeps its old name
+                let r = podman(&["restart", &have.get(site).map(|h| h.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| sites::container_name(site))]);
                 note(site, format!("restarted: {}", r.err().unwrap_or_else(|| "ok".into())));
             }
             "upgrade" => upgrade.push(site.to_string()),
@@ -527,7 +528,9 @@ pub fn agent_round(data: &Path, log: &mut BTreeMap<String, Value>, egress: &mut 
         match have.get(site) {
             Some(h) if h.spec == spec && h.state == "running" => {}
             Some(h) if h.spec == spec => {
-                let r = podman(&["start", &name]);
+                // by the name it has (Round 60: shelf-web-<site>, from before the rename, was started
+                // as osada-web-<site> after a reboot and stayed down)
+                let r = podman(&["start", if h.name.is_empty() { &name } else { &h.name }]);
                 note(site, format!("started: {}", r.err().unwrap_or_else(|| "ok".into())));
             }
             other => {

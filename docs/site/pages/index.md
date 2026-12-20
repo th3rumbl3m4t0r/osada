@@ -30,7 +30,7 @@ them.
 | **Chat** | rooms and direct messages, live, with pictures and files |
 | **Mail, calendar, contacts** | through [Stalwart](https://stalw.art): mailboxes osada keeps, the webmail, calendars with availability and status, contacts |
 | **Sign-in** | accounts, groups, organisational units, roles; TOTP and security keys; an OpenID Connect provider for other programs |
-| **Desktop app** | osada in a window of its own, the office for files on the computer, WebDAV |
+| **Desktop app** | your files on the computer: opened in its programs and saved back, office files in osada's office, WebDAV, synced folders |
 | **Running it** | a cluster of nodes with replicated logs, edges that cache, certificates by themselves, sites (static and containers), backups of the whole cluster, logs with a query language, rules and bans |
 
 ## The pages

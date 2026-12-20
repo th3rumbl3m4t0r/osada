@@ -18,7 +18,8 @@ The AGPL means: if you run a changed osada for others over a network, offer them
 | the office engine: LibreOffice compiled to WebAssembly | MPL-2.0 |
 | zetajs (the office page's bridge) | MIT |
 | pdf.js (the PDF viewer) | Apache-2.0 |
-| Electron (in the desktop app) | MIT |
+| Electron (in the desktop app 0.2, EL 9) | MIT |
+| gtk-rs (the desktop app 0.3) | MIT |
 | Cytoscape.js (the maps and chains in the admin pages) | MIT |
 
 ## This wiki

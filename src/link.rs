@@ -33,11 +33,7 @@ use quinn::{
     Connection, Endpoint, RecvStream, SendStream,
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
 };
-use rustls::{
-    RootCertStore,
-    pki_types::{CertificateDer, ServerName},
-    server::WebPkiClientVerifier,
-};
+use rustls::pki_types::{CertificateDer, ServerName};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -54,6 +50,20 @@ const IDLE: Duration = Duration::from_secs(15);
 /// A routed link (crate::overlay) lives through a path being replaced (a gateway gone: the others
 /// learn within 5 to 15 s).
 const ROUTED_IDLE: Duration = Duration::from_secs(40);
+/// Handshake data held out of order (Round 60): a post-quantum chain is ~85 KB (two SLH-DSA
+/// signatures), past quinn's 16 KiB, and a routed path (1200-byte packets) reorders it.
+const CRYPTO_BUFFER: usize = 1 << 20;
+
+/// Whether a McEliece dial failed in TLS itself (an alert, 0x100-0x1ff), the other side refusing
+/// the key: then it is fetched again; not for a lost path or a transport error.
+fn key_refused(e: &quinn::ConnectionError) -> bool {
+    let code = match e {
+        quinn::ConnectionError::TransportError(t) => t.code,
+        quinn::ConnectionError::ConnectionClosed(c) => c.error_code,
+        _ => return false,
+    };
+    (0x100..0x200).contains(&u64::from(code))
+}
 /// How long an invitation's handshake may take ([`Link::invite`]).
 const CONNECT: Duration = Duration::from_secs(10);
 /// Closing codes.
@@ -85,7 +95,16 @@ enum Frame {
     Hello { node: String, version: String },
     Ping { n: u64 },
     Pong { n: u64 },
-    Join { node: String, token: String, public_key: String },
+    Join {
+        node: String,
+        token: String,
+        public_key: String,
+        /// Round 60: the joining node's ML-DSA-87 public key (hex) and its McEliece key's sha256.
+        #[serde(default)]
+        ml_dsa_public: String,
+        #[serde(default)]
+        mce_sha256: String,
+    },
     /// The CA's node dialing a node that waits to join (`Link::invite`, `wait_join`): who it is
     /// and the cluster's CA, which must be the token's before the waiting node says more.
     Invite { by: String, ca_pem: String },
@@ -96,6 +115,12 @@ enum Frame {
         node: String,
         #[serde(default)]
         by: String,
+        /// Round 60: the cluster's post-quantum CA (PEM), trusted from the start.
+        #[serde(default)]
+        ca_pq_pem: String,
+        /// Round 60: the node's post-quantum certificate (PEM; empty: none asked or given).
+        #[serde(default)]
+        pq_cert_pem: String,
     },
     Call { body: serde_json::Value },
     Reply { body: serde_json::Value },
@@ -141,6 +166,9 @@ pub struct JoinRequest {
     pub node: String,
     pub token: String,
     pub public_key: String,
+    /// Round 60: its ML-DSA-87 public key and McEliece key's sha256 (hex; empty: an older node).
+    pub ml_dsa_public: String,
+    pub mce_sha256: String,
 }
 
 /// Its certificate and the cluster CA's, PEM.
@@ -152,6 +180,10 @@ pub struct JoinGrant {
     pub node: String,
     /// The node that let it in (the voter it learns the cluster from).
     pub by: String,
+    /// The post-quantum CA (PEM; empty: none, or the node that let it in is older).
+    pub ca_pq_pem: String,
+    /// Its post-quantum certificate (PEM; empty: none).
+    pub pq_cert_pem: String,
 }
 
 /// What the CA's node does with a join request; `Err` says why not, to the
@@ -164,11 +196,53 @@ struct Live {
     dialer: NodeId,
 }
 
+/// Round 60: what dialing with McEliece needs.
+struct Pq {
+    base: Arc<rustls::crypto::CryptoProvider>,
+    cas: Arc<Vec<CertificateDer<'static>>>,
+    my_cert: CertificateDer<'static>,
+    my_key: rustls::pki_types::PrivateKeyDer<'static>,
+    transport: Arc<quinn::TransportConfig>,
+    rtransport: Arc<quinn::TransportConfig>,
+    /// This node's McEliece public key (other nodes fetch it: the stream kind `mce-key`).
+    mce_public: Option<Arc<Vec<u8>>>,
+    dir: Option<std::path::PathBuf>,
+    /// Other nodes' McEliece keys (on disk in `tls/peers/<node>.mce`).
+    peer_keys: Mutex<BTreeMap<NodeId, crate::pqkx::PeerKey>>,
+    /// Client configurations by the key they dial with, and whether routed.
+    dialers: Mutex<BTreeMap<([u8; 32], bool), quinn::ClientConfig>>,
+    /// Links this node dialed with McEliece, since it started.
+    mce_links: AtomicU64,
+}
+
+/// A link's TLS as a dialer: the cluster's CAs, this node's certificate.
+fn client_tls(
+    provider: &Arc<rustls::crypto::CryptoProvider>,
+    cas: &Arc<Vec<CertificateDer<'static>>>,
+    cert: &CertificateDer<'static>,
+    key: &rustls::pki_types::PrivateKeyDer<'static>,
+) -> Result<rustls::ClientConfig, LinkError> {
+    let mut c = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(err)?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(ClusterCa { cas: cas.clone(), provider: provider.clone() }))
+        .with_client_auth_cert(vec![cert.clone()], key.clone_key())
+        .map_err(err)?;
+    c.alpn_protocols = vec![ALPN.to_vec()];
+    Ok(c)
+}
+
 pub struct Link {
     me: NodeId,
     endpoint: Endpoint,
-    /// The cluster CA (PEM), shown to a node waiting to join ([`Link::invite`]).
+    /// The cluster CA (PEM) whose certificate this node shows, shown to a node waiting to join
+    /// ([`Link::invite`]).
     ca_pem: String,
+    /// The post-quantum CA (PEM; empty: none), for a node that joins (Round 60).
+    ca_pq_pem: String,
+    /// Round 60: what dials with osada's McEliece key exchange takes (pqkx.rs).
+    pq: Pq,
     /// For [`Link::invite`]: this node's certificate, any server certificate (a node waiting to
     /// join has none from the CA yet; it is trusted for nothing but answering the invitation).
     invite_client: quinn::ClientConfig,
@@ -193,50 +267,61 @@ pub struct Link {
 impl Link {
     /// A node's end of its links, listening on `addr` (UDP).
     pub fn bind(tls: &NodeTls, addr: SocketAddr) -> Result<Arc<Link>, LinkError> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut roots = RootCertStore::empty();
-        roots.add(tls.ca.clone()).map_err(err)?;
-        let roots = Arc::new(roots);
+        let base = crate::pqtls::link_provider();
+        // Round 60: the post-quantum CA trusted beside the P-256 one (OSADA_PKI=pq-only: alone)
+        let pq_only = tls.ca_pq.is_some() && std::env::var("OSADA_PKI").is_ok_and(|v| v.trim() == "pq-only");
+        let mut cas = Vec::new();
+        if !pq_only {
+            cas.push(tls.ca.clone());
+        }
+        cas.extend(tls.ca_pq.clone());
+        let cas = Arc::new(cas);
+        // what this node shows: its post-quantum certificate (ML-DSA-87) once it has one
+        let (my_cert, my_ca, my_key) = match (&tls.pq, &tls.ca_pq) {
+            (Some(p), Some(ca)) => (p.cert.clone(), ca.clone(), p.key.clone_key()),
+            _ => (tls.cert.clone(), tls.ca.clone(), tls.key.clone_key()),
+        };
+        // links it takes: osada's own key exchange with Classic McEliece first (pqkx.rs)
+        let taking = match &tls.mce {
+            Some(k) => {
+                let mut p = (*base).clone();
+                let g: &'static dyn rustls::crypto::SupportedKxGroup = Box::leak(Box::new(crate::pqkx::Taker(k.clone())));
+                p.kx_groups.insert(0, g);
+                Arc::new(p)
+            }
+            None => base.clone(),
+        };
 
         // A dialer without a certificate gets through the handshake only to
         // be refused at its hello: this way a joining node (later) can reach
         // the CA's node on the same port.
-        let verifier = WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone())
-            .allow_unauthenticated()
-            .build()
-            .map_err(err)?;
-        let mut server = rustls::ServerConfig::builder_with_provider(provider.clone())
+        let verifier = Arc::new(ClusterClients { cas: cas.clone(), provider: base.clone() });
+        let mut server = rustls::ServerConfig::builder_with_provider(taking)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(err)?
             .with_client_cert_verifier(verifier)
-            .with_single_cert(vec![tls.cert.clone(), tls.ca.clone()], tls.key.clone_key())
+            .with_single_cert(vec![my_cert.clone(), my_ca.clone()], my_key.clone_key())
             .map_err(err)?;
         server.alpn_protocols = vec![ALPN.to_vec()];
         let routed_server = server.clone();
 
         // any node of the cluster: which one, its hello says and its certificate must name (D-U19)
-        let mut client = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(err)?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(ClusterCa { ca: tls.ca.clone(), provider: provider.clone() }))
-            .with_client_auth_cert(vec![tls.cert.clone()], tls.key.clone_key())
-            .map_err(err)?;
-        client.alpn_protocols = vec![ALPN.to_vec()];
+        let client = client_tls(&base, &cas, &my_cert, &my_key)?;
         let routed_client = client.clone();
 
-        let mut invite = rustls::ClientConfig::builder_with_provider(provider.clone())
+        let mut invite = rustls::ClientConfig::builder_with_provider(base.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(err)?
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AnyCert { provider: provider.clone() }))
-            .with_client_auth_cert(vec![tls.cert.clone()], tls.key.clone_key())
+            .with_custom_certificate_verifier(Arc::new(AnyCert { provider: base.clone() }))
+            .with_client_auth_cert(vec![my_cert.clone()], my_key.clone_key())
             .map_err(err)?;
         invite.alpn_protocols = vec![ALPN.to_vec()];
 
         let mut transport = quinn::TransportConfig::default();
         transport.keep_alive_interval(Some(KEEP_ALIVE));
         transport.max_idle_timeout(Some(IDLE.try_into().map_err(err)?));
+        transport.crypto_buffer_size(CRYPTO_BUFFER);
         // BBR: a bulk transfer over a slow line (home's uplink) does not fill the router's queue,
         // so the small answers beside it stay quick (load test 2026-11-17: Cubic, 66 → 306 ms)
         transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
@@ -246,7 +331,7 @@ impl Link {
         let mut client = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(client).map_err(err)?));
         client.transport_config(transport.clone());
         let mut invite_client = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(invite).map_err(err)?));
-        invite_client.transport_config(transport);
+        invite_client.transport_config(transport.clone());
 
         let mut endpoint = Endpoint::new(quinn::EndpointConfig::default(), Some(server), udp_socket(addr).map_err(err)?, Arc::new(quinn::TokioRuntime)).map_err(err)?;
         endpoint.set_default_client_config(client);
@@ -258,13 +343,14 @@ impl Link {
         rt.keep_alive_interval(Some(KEEP_ALIVE));
         rt.max_idle_timeout(Some(ROUTED_IDLE.try_into().map_err(err)?));
         rt.initial_mtu(1200);
+        rt.crypto_buffer_size(CRYPTO_BUFFER);
         rt.mtu_discovery_config(None);
         rt.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
         let rt = Arc::new(rt);
         let mut rserver = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(routed_server).map_err(err)?));
         rserver.transport_config(rt.clone());
         let mut rclient = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(routed_client).map_err(err)?));
-        rclient.transport_config(rt);
+        rclient.transport_config(rt.clone());
         let socket: Arc<dyn quinn::AsyncUdpSocket> = Arc::new(VirtSocket::new(router.clone()));
         let mut overlay = Endpoint::new_with_abstract_socket(quinn::EndpointConfig::default(), Some(rserver), socket, Arc::new(quinn::TokioRuntime)).map_err(err)?;
         overlay.set_default_client_config(rclient);
@@ -277,7 +363,8 @@ impl Link {
             bulk_dialing: Mutex::new(Default::default()),
             overlay,
             router,
-            ca_pem: pem_of(&tls.ca),
+            ca_pem: pem_of(&my_ca),
+            ca_pq_pem: tls.ca_pq.as_ref().map(pem_of).unwrap_or_default(),
             invite_client,
             links: Mutex::new(BTreeMap::new()),
             pings: AtomicU64::new(0),
@@ -285,6 +372,19 @@ impl Link {
             calls: Mutex::new(None),
             inbox: Mutex::new(None),
             streams: Mutex::new(None),
+            pq: Pq {
+                base,
+                cas,
+                my_cert,
+                my_key,
+                transport,
+                rtransport: rt,
+                mce_public: tls.mce_public.clone(),
+                dir: tls.dir.clone(),
+                peer_keys: Mutex::new(BTreeMap::new()),
+                dialers: Mutex::new(BTreeMap::new()),
+                mce_links: AtomicU64::new(0),
+            },
         }))
     }
 
@@ -309,14 +409,14 @@ impl Link {
         let (mut send, mut recv) = conn.open_bi().await.map_err(err)?;
         write_frame(&mut send, &Frame::Invite { by: self.me.0.clone(), ca_pem: self.ca_pem.clone() }).await?;
         let req = match tokio::time::timeout(IDLE, read_frame(&mut recv)).await {
-            Ok(Ok(Frame::Join { node, token, public_key })) => JoinRequest { node, token, public_key },
+            Ok(Ok(Frame::Join { node, token, public_key, ml_dsa_public, mce_sha256 })) => JoinRequest { node, token, public_key, ml_dsa_public, mce_sha256 },
             Ok(Ok(other)) => return Err(refuse(format!("expected a join request, got {other:?}"))),
             Ok(Err(e)) => return Err(e),
             Err(_) => return Err(refuse("nothing said".into())),
         };
         let grant = handler(req).map_err(&refuse)?;
         let node = grant.node.clone();
-        write_frame(&mut send, &Frame::Joined { cert_pem: grant.cert_pem, ca_pem: grant.ca_pem, node: grant.node, by: self.me.0.clone() }).await?;
+        write_frame(&mut send, &Frame::Joined { cert_pem: grant.cert_pem, ca_pem: grant.ca_pem, node: grant.node, by: self.me.0.clone(), ca_pq_pem: if grant.ca_pq_pem.is_empty() { self.ca_pq_pem.clone() } else { grant.ca_pq_pem }, pq_cert_pem: grant.pq_cert_pem }).await?;
         send.finish().map_err(err)?;
         // the new node closes the connection once it has the answer
         let _ = tokio::time::timeout(IDLE, conn.closed()).await;
@@ -392,6 +492,11 @@ impl Link {
         &self.me
     }
 
+    /// Links this node dialed with osada's McEliece key exchange since it started (Round 60).
+    pub fn mce_links(&self) -> u64 {
+        self.pq.mce_links.load(Ordering::Relaxed)
+    }
+
     pub fn local_addr(&self) -> Result<SocketAddr, LinkError> {
         self.endpoint.local_addr().map_err(err)
     }
@@ -437,16 +542,17 @@ impl Link {
                 node
             }
             (None, Frame::Join { .. }) if routed => return Err(refuse("no joins through other nodes".into())),
-            (None, Frame::Join { node, token, public_key }) => {
+            (None, Frame::Join { node, token, public_key, ml_dsa_public, mce_sha256 }) => {
                 let handler = self.joins.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let req = JoinRequest { node: node.clone(), token, public_key };
+                let req = JoinRequest { node: node.clone(), token, public_key, ml_dsa_public, mce_sha256 };
                 let grant = match handler {
                     Some(h) => JoinGrant { by: self.me.0.clone(), ..h(req).map_err(&refuse)? },
                     // a node that reaches only this one (a private network behind it): the join goes
                     // on to the node that takes joins, over this node's link to it
                     None => self.pass_join(req).await.map_err(&refuse)?,
                 };
-                write_frame(&mut send, &Frame::Joined { cert_pem: grant.cert_pem, ca_pem: grant.ca_pem, node: grant.node, by: grant.by }).await?;
+                let ca_pq_pem = if grant.ca_pq_pem.is_empty() { self.ca_pq_pem.clone() } else { grant.ca_pq_pem };
+                write_frame(&mut send, &Frame::Joined { cert_pem: grant.cert_pem, ca_pem: grant.ca_pem, node: grant.node, by: grant.by, ca_pq_pem, pq_cert_pem: grant.pq_cert_pem }).await?;
                 send.finish().map_err(err)?;
                 // The new node closes the connection once it has the answer.
                 let _ = tokio::time::timeout(IDLE, conn.closed()).await;
@@ -459,6 +565,7 @@ impl Link {
         send.finish().map_err(err)?;
         let peer = NodeId(node);
         if self.register(peer.clone(), conn.clone(), peer.clone(), routed) {
+            self.after_hello(&peer, &conn, routed, false, false);
             self.serve(peer, conn, routed).await;
         }
         Ok(())
@@ -483,12 +590,122 @@ impl Link {
         if live(self.routed_map(class), peer).is_some() {
             return Ok(());
         }
+        self.routed_connect(peer, class).await
+    }
+
+    async fn routed_connect(self: &Arc<Self>, peer: &NodeId, class: u8) -> Result<(), LinkError> {
         if self.router.next_hop_class(peer, class).is_none() {
             return Err(LinkError(format!("no path to {peer}")));
         }
-        let connecting = self.overlay.connect(crate::overlay::addr_of_class(crate::overlay::hash(peer), class), &peer.0).map_err(err)?;
+        let at = crate::overlay::addr_of_class(crate::overlay::hash(peer), class);
+        if let Some(key) = self.peer_key(peer) {
+            let connecting = self.overlay.connect_with(self.dialer(&key, true)?, at, &peer.0).map_err(err)?;
+            match tokio::time::timeout(CONNECT, connecting).await {
+                Ok(Ok(conn)) => return self.hello(conn, Some(peer), true, true).await.map(|_| ()),
+                Ok(Err(quinn::ConnectionError::TimedOut)) | Err(_) => return Err(LinkError("no answer through the path".into())),
+                Ok(Err(e)) if key_refused(&e) => {
+                    eprintln!("{}: dialing {peer} (routed) with McEliece: {e}; its key is fetched again", self.me);
+                    self.forget_peer_key(peer);
+                }
+                Ok(Err(e)) => eprintln!("{}: dialing {peer} (routed) with McEliece: {e}; dialed without it", self.me),
+            }
+        }
+        let connecting = self.overlay.connect(at, &peer.0).map_err(err)?;
         let conn = tokio::time::timeout(CONNECT, connecting).await.map_err(|_| LinkError("no answer through the path".into()))?.map_err(err)?;
-        self.hello(conn, Some(peer), true).await.map(|_| ())
+        self.hello(conn, Some(peer), true, false).await.map(|_| ())
+    }
+
+    /// A client configuration that dials with `key`, the other's McEliece key.
+    fn dialer(&self, key: &crate::pqkx::PeerKey, routed: bool) -> Result<quinn::ClientConfig, LinkError> {
+        let id = (key.sha256(), routed);
+        if let Some(c) = self.pq.dialers.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
+            return Ok(c.clone());
+        }
+        let mut p = (*self.pq.base).clone();
+        let g: &'static dyn rustls::crypto::SupportedKxGroup = Box::leak(Box::new(crate::pqkx::Dialer(key.clone())));
+        p.kx_groups.insert(0, g);
+        let tls = client_tls(&Arc::new(p), &self.pq.cas, &self.pq.my_cert, &self.pq.my_key)?;
+        let mut c = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).map_err(err)?));
+        c.transport_config(if routed { self.pq.rtransport.clone() } else { self.pq.transport.clone() });
+        self.pq.dialers.lock().unwrap_or_else(|e| e.into_inner()).insert(id, c.clone());
+        Ok(c)
+    }
+
+    fn peer_key_file(&self, peer: &NodeId) -> Option<std::path::PathBuf> {
+        crate::pki::valid_node_name(&peer.0).then_some(())?;
+        Some(self.pq.dir.as_ref()?.join("tls/peers").join(format!("{}.mce", peer.0)))
+    }
+
+    /// `peer`'s McEliece key, when this node knows it.
+    fn peer_key(&self, peer: &NodeId) -> Option<crate::pqkx::PeerKey> {
+        if let Some(k) = self.pq.peer_keys.lock().unwrap_or_else(|e| e.into_inner()).get(peer) {
+            return Some(k.clone());
+        }
+        let k = crate::pqkx::PeerKey::new(&std::fs::read(self.peer_key_file(peer)?).ok()?)?;
+        self.pq.peer_keys.lock().unwrap_or_else(|e| e.into_inner()).insert(peer.clone(), k.clone());
+        Some(k)
+    }
+
+    fn forget_peer_key(&self, peer: &NodeId) {
+        self.pq.peer_keys.lock().unwrap_or_else(|e| e.into_inner()).remove(peer);
+        if let Some(f) = self.peer_key_file(peer) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    /// After the hellos (Round 60): a node whose certificate names a McEliece key this one does not
+    /// know yet: fetched over the link, checked against the certificate, kept; and a link this
+    /// node dialed without it is dialed again with it (the new link replaces the old one).
+    fn after_hello(self: &Arc<Self>, peer: &NodeId, conn: &Connection, routed: bool, dialer: bool, mce: bool) {
+        if mce {
+            self.pq.mce_links.fetch_add(1, Ordering::Relaxed);
+            println!("{}: link to {peer}{}: X25519 + ML-KEM-1024 + Classic McEliece", self.me, if routed { " (routed)" } else { "" });
+        }
+        let Some(want) = peer_cert(conn).and_then(|c| crate::pqpki::mce_sha256_of(c.as_ref())) else { return };
+        if self.pq.dir.is_none() {
+            return;
+        }
+        let (link, peer, addr) = (self.clone(), peer.clone(), conn.remote_address());
+        tokio::spawn(async move {
+            // only just fetched: a link dialed with the key known and without it fell back (a
+            // transport error, link.rs dial_at); dialing it again would go round
+            if link.peer_key(&peer).map(|k| k.sha256()) == Some(want) {
+                return;
+            }
+            if let Err(e) = link.fetch_peer_key(&peer, &want).await {
+                eprintln!("{}: {peer}'s McEliece key: {e}", link.me);
+                return;
+            }
+            if dialer && !mce {
+                let r = if routed { link.routed_connect(&peer, crate::overlay::class_of(&addr)).await } else { link.dial_at(Some(&peer), addr).await.map(|_| ()) };
+                if let Err(e) = r {
+                    eprintln!("{}: dialing {peer} again with McEliece: {e}", link.me);
+                }
+            }
+        });
+    }
+
+    async fn fetch_peer_key(&self, peer: &NodeId, want: &[u8; 32]) -> Result<(), LinkError> {
+        let (mut send, mut recv) = self.open_stream(peer, "mce-key", serde_json::json!({})).await?;
+        let _ = send.finish();
+        let head = tokio::time::timeout(CALL_TIMEOUT, read_head(&mut recv)).await.map_err(|_| LinkError("no answer".into()))??;
+        if head["bytes"].as_u64() != Some(crate::pqkx::MCE_PUBLIC_BYTES as u64) {
+            return Err(LinkError(format!("an answer of {} bytes", head["bytes"])));
+        }
+        let mut b = vec![0u8; crate::pqkx::MCE_PUBLIC_BYTES];
+        tokio::time::timeout(Duration::from_secs(60), recv.read_exact(&mut b)).await.map_err(|_| LinkError("too slow".into()))?.map_err(err)?;
+        let key = crate::pqkx::PeerKey::new(&b).ok_or_else(|| LinkError("not a McEliece key".into()))?;
+        if &key.sha256() != want {
+            return Err(LinkError("not the key its certificate names".into()));
+        }
+        if let Some(f) = self.peer_key_file(peer) {
+            std::fs::create_dir_all(f.parent().expect("a folder")).map_err(err)?;
+            let tmp = f.with_extension("tmp");
+            std::fs::write(&tmp, &b).and_then(|()| std::fs::rename(&tmp, &f)).map_err(err)?;
+        }
+        self.pq.peer_keys.lock().unwrap_or_else(|e| e.into_inner()).insert(peer.clone(), key);
+        println!("{}: {peer}'s McEliece key fetched and checked against its certificate", self.me);
+        Ok(())
     }
 
     /// Dials whichever node of the cluster is at `addr` (D-U19: ids are
@@ -499,12 +716,24 @@ impl Link {
 
     async fn dial_at(self: &Arc<Self>, expect: Option<&NodeId>, addr: SocketAddr) -> Result<NodeId, LinkError> {
         let sni = expect.map_or("shelf-node", |p| p.0.as_str());
+        // Round 60: with the other's McEliece key, osada's own key exchange (pqkx.rs)
+        if let Some((p, key)) = expect.and_then(|p| self.peer_key(p).map(|k| (p, k))) {
+            match self.endpoint.connect_with(self.dialer(&key, false)?, addr, sni).map_err(err)?.await {
+                Ok(conn) => return self.hello(conn, expect, false, true).await,
+                Err(quinn::ConnectionError::TimedOut) => return Err(LinkError("timed out".into())),
+                Err(e) if key_refused(&e) => {
+                    eprintln!("{}: dialing {p} with McEliece: {e}; its key is fetched again", self.me);
+                    self.forget_peer_key(p);
+                }
+                Err(e) => eprintln!("{}: dialing {p} with McEliece: {e}; dialed without it", self.me),
+            }
+        }
         let conn = self.endpoint.connect(addr, sni).map_err(err)?.await.map_err(err)?;
-        self.hello(conn, expect, false).await
+        self.hello(conn, expect, false, false).await
     }
 
     /// The dialer's side of the hellos on a new connection; the link kept when all is well.
-    async fn hello(self: &Arc<Self>, conn: Connection, expect: Option<&NodeId>, routed: bool) -> Result<NodeId, LinkError> {
+    async fn hello(self: &Arc<Self>, conn: Connection, expect: Option<&NodeId>, routed: bool, mce: bool) -> Result<NodeId, LinkError> {
         let refuse = |why: String| {
             conn.close(REFUSED.into(), why.as_bytes());
             LinkError(why)
@@ -529,6 +758,7 @@ impl Link {
         }
         let peer = NodeId(node);
         if self.register(peer.clone(), conn.clone(), self.me.clone(), routed) {
+            self.after_hello(&peer, &conn, routed, true, mce);
             let link = self.clone();
             let peer = peer.clone();
             tokio::spawn(async move { link.serve(peer, conn, routed).await });
@@ -756,6 +986,19 @@ impl Link {
 
     async fn answer(&self, peer: &NodeId, mut send: SendStream, mut recv: RecvStream) {
         let reply = match read_frame(&mut recv).await {
+            Ok(Frame::Stream { kind, .. }) if kind == "mce-key" => {
+                match &self.pq.mce_public {
+                    Some(pk) => {
+                        if write_head(&mut send, serde_json::json!({ "bytes": pk.len() })).await.is_ok() && send.write_all(pk).await.is_ok() {
+                            let _ = send.finish();
+                        }
+                    }
+                    None => {
+                        let _ = send.reset(REFUSED.into());
+                    }
+                }
+                return;
+            }
             Ok(Frame::Stream { kind, head }) => {
                 let handler = self.streams.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 match handler {
@@ -802,7 +1045,7 @@ impl Link {
                 Ok(v) if v["takes_joins"] == serde_json::json!(true) => {}
                 _ => continue,
             }
-            let body = serde_json::json!({ "osada_join": { "node": req.node, "token": req.token, "public_key": req.public_key } });
+            let body = serde_json::json!({ "osada_join": { "node": req.node, "token": req.token, "public_key": req.public_key, "ml_dsa_public": req.ml_dsa_public, "mce_sha256": req.mce_sha256 } });
             let v = self.call(&p, body).await.map_err(|e| format!("passing the join on to {p}: {e}"))?;
             if let Some(e) = v["error"].as_str() {
                 println!("{}: the join of {:?} passed on to {p}: refused: {e}", self.me, req.node);
@@ -810,7 +1053,7 @@ impl Link {
             }
             let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
             println!("{}: the join of {:?} passed on to {p}: let in", self.me, req.node);
-            return Ok(JoinGrant { cert_pem: s("cert_pem"), ca_pem: s("ca_pem"), node: s("node"), by: s("by") });
+            return Ok(JoinGrant { cert_pem: s("cert_pem"), ca_pem: s("ca_pem"), node: s("node"), by: s("by"), ca_pq_pem: s("ca_pq_pem"), pq_cert_pem: s("pq_cert_pem") });
         }
         Err("this node takes no joins, and no node it has a link to does".into())
     }
@@ -820,10 +1063,10 @@ impl Link {
         let handler = self.joins.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(handler) = handler else { return serde_json::json!({ "error": "this node takes no joins" }) };
         let s = |k: &str| j[k].as_str().unwrap_or_default().to_string();
-        match handler(JoinRequest { node: s("node"), token: s("token"), public_key: s("public_key") }) {
+        match handler(JoinRequest { node: s("node"), token: s("token"), public_key: s("public_key"), ml_dsa_public: s("ml_dsa_public"), mce_sha256: s("mce_sha256") }) {
             Ok(g) => {
                 println!("{}: a join passed on by {from}", self.me);
-                serde_json::json!({ "cert_pem": g.cert_pem, "ca_pem": g.ca_pem, "node": g.node, "by": self.me.0 })
+                serde_json::json!({ "cert_pem": g.cert_pem, "ca_pem": g.ca_pem, "node": g.node, "by": self.me.0, "ca_pq_pem": if g.ca_pq_pem.is_empty() { &self.ca_pq_pem } else { &g.ca_pq_pem }, "pq_cert_pem": g.pq_cert_pem })
             }
             Err(e) => serde_json::json!({ "error": e }),
         }
@@ -869,7 +1112,7 @@ pub async fn request_join(
         .ok()
         .and_then(|v| v.try_into().ok())
         .ok_or_else(|| LinkError("not a CA fingerprint".into()))?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::pqtls::link_provider();
     let mut client = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(err)?
@@ -882,7 +1125,7 @@ pub async fn request_join(
     let endpoint = Endpoint::client(local).map_err(err)?;
     let conn = endpoint.connect_with(client, addr, "shelf-node").map_err(err)?.await.map_err(err)?;
     let (mut send, mut recv) = conn.open_bi().await.map_err(err)?;
-    write_frame(&mut send, &Frame::Join { node: req.node, token: req.token, public_key: req.public_key }).await?;
+    write_frame(&mut send, &Frame::Join { node: req.node, token: req.token, public_key: req.public_key, ml_dsa_public: req.ml_dsa_public, mce_sha256: req.mce_sha256 }).await?;
     send.finish().map_err(err)?;
     let answer = read_frame(&mut recv).await;
     let why = match conn.close_reason() {
@@ -892,12 +1135,11 @@ pub async fn request_join(
     conn.close(0u32.into(), b"thanks");
     endpoint.wait_idle().await;
     match answer {
-        Ok(Frame::Joined { cert_pem, ca_pem, node, by }) => {
-            let got = crate::pki::fingerprint(&ca_pem).map_err(err)?;
-            if got != ca_fingerprint {
+        Ok(Frame::Joined { cert_pem, ca_pem, node, by, ca_pq_pem, pq_cert_pem }) => {
+            if !token_ca(ca_fingerprint, &ca_pem, &ca_pq_pem) {
                 return Err(LinkError("the CA sent is not the token's".into()));
             }
-            Ok(JoinGrant { cert_pem, ca_pem, node, by })
+            Ok(JoinGrant { cert_pem, ca_pem, node, by, ca_pq_pem, pq_cert_pem })
         }
         Ok(other) => Err(LinkError(format!("unexpected answer {other:?}"))),
         Err(e) if !why.is_empty() => Err(LinkError(format!("refused: {why} ({e})"))),
@@ -912,7 +1154,7 @@ pub async fn request_join(
 /// CA whose fingerprint the token carries and a certificate that CA signed for it; only then is
 /// the token's secret sent. Dialers that are not are refused, and the wait goes on.
 pub async fn wait_join(listen: SocketAddr, ca_fingerprint: &str, req: JoinRequest) -> Result<JoinGrant, LinkError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::pqtls::link_provider();
     let me = rcgen::generate_simple_self_signed(vec!["shelf-join".to_string()]).map_err(err)?;
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(me.key_pair.serialize_der().into());
     let mut server = rustls::ServerConfig::builder_with_provider(provider.clone())
@@ -992,7 +1234,7 @@ async fn answer_invite(incoming: quinn::Incoming, fp: &str, req: JoinRequest, pr
     let now = rustls::pki_types::UnixTime::now();
     chain_to(&ca, &cert, provider, now, webpki::KeyUsage::client_auth()).map_err(|e| refuse(e.to_string()))?;
     names(&cert, &by).map_err(|e| refuse(format!("says it is {by:?}, its certificate does not: {e}")))?;
-    write_frame(&mut send, &Frame::Join { node: req.node, token: req.token, public_key: req.public_key })
+    write_frame(&mut send, &Frame::Join { node: req.node, token: req.token, public_key: req.public_key, ml_dsa_public: req.ml_dsa_public, mce_sha256: req.mce_sha256 })
         .await
         .map_err(|e| stranger(e.0))?;
     let _ = send.finish();
@@ -1003,17 +1245,23 @@ async fn answer_invite(incoming: quinn::Incoming, fp: &str, req: JoinRequest, pr
     };
     conn.close(0u32.into(), b"thanks");
     match answer {
-        Ok(Ok(Frame::Joined { cert_pem, ca_pem, node, by })) => {
-            if crate::pki::fingerprint(&ca_pem).ok().as_deref() != Some(fp) {
+        Ok(Ok(Frame::Joined { cert_pem, ca_pem, node, by, ca_pq_pem, pq_cert_pem })) => {
+            if !token_ca(fp, &ca_pem, &ca_pq_pem) {
                 return Err(Invite::Stranger("the CA sent is not the token's".into()));
             }
-            Ok(JoinGrant { cert_pem, ca_pem, node, by })
+            Ok(JoinGrant { cert_pem, ca_pem, node, by, ca_pq_pem, pq_cert_pem })
         }
         Ok(Ok(other)) => Err(Invite::Stranger(format!("unexpected answer {other:?}"))),
         Ok(Err(e)) if !why.is_empty() => Err(Invite::Refused(format!("{why} ({e})"))),
         Ok(Err(e)) => Err(Invite::Stranger(e.0)),
         Err(_) => Err(Invite::Stranger("no answer".into())),
     }
+}
+
+/// Whether the token's CA fingerprint is one of the CAs a node that joined got (the P-256 one, or
+/// the post-quantum one: the one the CA's node shows on its links).
+fn token_ca(fp: &str, ca_pem: &str, ca_pq_pem: &str) -> bool {
+    crate::pki::fingerprint(ca_pem).ok().as_deref() == Some(fp) || (!ca_pq_pem.is_empty() && crate::pki::fingerprint(ca_pq_pem).ok().as_deref() == Some(fp))
 }
 
 /// A certificate as PEM.
@@ -1114,12 +1362,32 @@ impl rustls::server::danger::ClientCertVerifier for AnyCert {
 /// the handshake, as for nodes that dial in (D-U19).
 #[derive(Debug)]
 struct ClusterCa {
-    ca: CertificateDer<'static>,
+    cas: Arc<Vec<CertificateDer<'static>>>,
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
 
-/// Whether the CA `ca` signed `ee` for `usage` (a server, a client), now.
+/// Whether one of the cluster's CAs signed `ee` for `usage`, now (Round 60: the P-256 CA and the
+/// post-quantum one while nodes move over).
+fn chain_to_any(cas: &[CertificateDer<'static>], ee: &CertificateDer<'_>, provider: &rustls::crypto::CryptoProvider, now: rustls::pki_types::UnixTime, server: bool) -> Result<(), rustls::Error> {
+    let mut last = rustls::Error::General("no CA to check against".into());
+    for ca in cas {
+        let usage = if server { webpki::KeyUsage::server_auth() } else { webpki::KeyUsage::client_auth() };
+        match chain_to(ca, ee, provider, now, usage) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// Whether the CA `ca` signed `ee` for `usage` (a server, a client), now. A post-quantum CA's
+/// (SLH-DSA, which webpki does not check): pqpki.rs.
 fn chain_to(ca: &CertificateDer<'_>, ee: &CertificateDer<'_>, provider: &rustls::crypto::CryptoProvider, now: rustls::pki_types::UnixTime, usage: webpki::KeyUsage) -> Result<(), rustls::Error> {
+    if crate::pqpki::is_pq_ca(ca.as_ref()) {
+        return crate::pqpki::verify(ca.as_ref(), ee.as_ref(), now.as_secs())
+            .map(|_| ())
+            .map_err(|e| rustls::Error::General(format!("not a node of this cluster: {e}")));
+    }
     let anchor = webpki::anchor_from_trusted_cert(ca).map_err(|e| rustls::Error::General(format!("the CA: {e}")))?;
     let cert = webpki::EndEntityCert::try_from(ee).map_err(|e| rustls::Error::General(format!("the certificate: {e}")))?;
     cert.verify_for_usage(provider.signature_verification_algorithms.all, &[anchor], &[], now, usage, None, None)
@@ -1136,7 +1404,60 @@ impl rustls::client::danger::ServerCertVerifier for ClusterCa {
         _ocsp_response: &[u8],
         now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        chain_to(&self.ca, end_entity, &self.provider, now, webpki::KeyUsage::server_auth()).map(|()| rustls::client::danger::ServerCertVerified::assertion())
+        chain_to_any(&self.cas, end_entity, &self.provider, now, true).map(|()| rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Takes a dialer whose certificate one of the cluster's CAs signed, or one without (a joining
+/// node: refused at its hello unless it asks to join).
+#[derive(Debug)]
+struct ClusterClients {
+    cas: Arc<Vec<CertificateDer<'static>>>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::server::danger::ClientCertVerifier for ClusterClients {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        false
+    }
+
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        chain_to_any(&self.cas, end_entity, &self.provider, now, false).map(|()| rustls::server::danger::ClientCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -1534,12 +1855,12 @@ mod tests {
             }
             let key = P256PublicKey::from_hex(&req.public_key).map_err(|e| e.to_string())?;
             let cert_pem = issuer.issue_for(&req.node, &key).map_err(|e| e.to_string())?;
-            Ok(JoinGrant { cert_pem, ca_pem: issuer.cert_pem.clone(), node: req.node.clone(), by: String::new() })
+            Ok(JoinGrant { cert_pem, ca_pem: issuer.cert_pem.clone(), node: req.node.clone(), by: String::new(), ca_pq_pem: String::new(), pq_cert_pem: String::new() })
         }));
         let addr = home.local_addr().unwrap();
         let fp = ca.fingerprint().unwrap();
         let key = rcgen::KeyPair::generate().unwrap();
-        let req = |token: &str| JoinRequest { node: "edge".into(), token: token.into(), public_key: hex::encode(key.public_key_raw()) };
+        let req = |token: &str| JoinRequest { node: "edge".into(), token: token.into(), public_key: hex::encode(key.public_key_raw()), ml_dsa_public: String::new(), mce_sha256: String::new() };
 
         let e = request_join(addr, &fp, req("guess")).await.unwrap_err();
         assert!(e.0.contains("unknown or used token"), "{e}");
@@ -1574,11 +1895,11 @@ mod tests {
             }
             let key = P256PublicKey::from_hex(&req.public_key).map_err(|e| e.to_string())?;
             let cert_pem = issuer.issue_for(&req.node, &key).map_err(|e| e.to_string())?;
-            Ok(JoinGrant { cert_pem, ca_pem: issuer.cert_pem.clone(), node: req.node.clone(), by: String::new() })
+            Ok(JoinGrant { cert_pem, ca_pem: issuer.cert_pem.clone(), node: req.node.clone(), by: String::new(), ca_pq_pem: String::new(), pq_cert_pem: String::new() })
         }));
         let fp = ca.fingerprint().unwrap();
         let key = rcgen::KeyPair::generate().unwrap();
-        let req = |token: &str| JoinRequest { node: "branch".into(), token: token.into(), public_key: hex::encode(key.public_key_raw()) };
+        let req = |token: &str| JoinRequest { node: "branch".into(), token: token.into(), public_key: hex::encode(key.public_key_raw()), ml_dsa_public: String::new(), mce_sha256: String::new() };
         // gw has no link yet: nobody to pass it on to
         let e = request_join(gw.local_addr().unwrap(), &fp, req("s3cret")).await.unwrap_err();
         assert!(e.0.contains("no node it has a link to"), "{e}");
@@ -1610,7 +1931,7 @@ mod tests {
             }
             let key = P256PublicKey::from_hex(&req.public_key).map_err(|e| e.to_string())?;
             let cert_pem = issuer.issue_for(&req.node, &key).map_err(|e| e.to_string())?;
-            Ok(JoinGrant { cert_pem, ca_pem: issuer.cert_pem.clone(), node: req.node.clone(), by: String::new() })
+            Ok(JoinGrant { cert_pem, ca_pem: issuer.cert_pem.clone(), node: req.node.clone(), by: String::new(), ca_pq_pem: String::new(), pq_cert_pem: String::new() })
         }));
         // another cluster's CA node, which takes joins as well
         let other_ca = Arc::new(Ca::new().unwrap());
@@ -1619,11 +1940,11 @@ mod tests {
         other.take_joins(Arc::new(move |req: JoinRequest| {
             os.lock().unwrap().push(format!("stranger got {}", req.token));
             let key = P256PublicKey::from_hex(&req.public_key).map_err(|e| e.to_string())?;
-            Ok(JoinGrant { cert_pem: oi.issue_for(&req.node, &key).map_err(|e| e.to_string())?, ca_pem: oi.cert_pem.clone(), node: req.node.clone(), by: String::new() })
+            Ok(JoinGrant { cert_pem: oi.issue_for(&req.node, &key).map_err(|e| e.to_string())?, ca_pem: oi.cert_pem.clone(), node: req.node.clone(), by: String::new(), ca_pq_pem: String::new(), pq_cert_pem: String::new() })
         }));
         let fp = ca.fingerprint().unwrap();
         let key = rcgen::KeyPair::generate().unwrap();
-        let req = |token: &str| JoinRequest { node: "edge".into(), token: token.into(), public_key: hex::encode(key.public_key_raw()) };
+        let req = |token: &str| JoinRequest { node: "edge".into(), token: token.into(), public_key: hex::encode(key.public_key_raw()), ml_dsa_public: String::new(), mce_sha256: String::new() };
         let free = || {
             let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             s.local_addr().unwrap()
@@ -1661,4 +1982,52 @@ mod tests {
         edge.ping(&n("home")).await.unwrap();
         home.ping(&n("edge")).await.unwrap();
     }
+
+    /// Round 60: two nodes with post-quantum certificates (SLH-DSA CA, ML-DSA-87) and McEliece keys:
+    /// the first link fetches the other's McEliece key, checks it, and dials again with it; calls
+    /// work; a node that trusts the P-256 CA alone takes neither.
+    #[tokio::test]
+    async fn post_quantum_links() {
+        use crate::pqpki::{NodeKeys, PqCa, cert_der};
+        let ca = Ca::new().unwrap();
+        let pq = PqCa::new().unwrap();
+        let pq_der = CertificateDer::from(cert_der(&pq.cert_pem).unwrap());
+        let dirs: Vec<_> = (0..2).map(|i| crate::testutil::TempDir::new(&format!("pqlink{i}"))).collect();
+        let mk = |name: &str, dir: &std::path::Path| {
+            let keys = NodeKeys::generate().unwrap();
+            let mut t = ca.issue(name).unwrap().tls().unwrap();
+            t.ca_pq = Some(pq_der.clone());
+            t.pq = Some(crate::pki::PqIdentity {
+                cert: CertificateDer::from(cert_der(&pq.issue(name, &keys.ml_dsa_public, &keys.mce_sha256()).unwrap()).unwrap()),
+                key: rustls::pki_types::PrivateKeyDer::Pkcs8(keys.ml_dsa_pkcs8.clone().into()),
+            });
+            t.mce = crate::pqkx::OwnKey::new(&keys.mce_public, &keys.mce_secret);
+            t.mce_public = Some(Arc::new(keys.mce_public.clone()));
+            t.dir = Some(dir.to_path_buf());
+            t
+        };
+        let a = Link::bind(&mk("pa", dirs[0].path()), local()).unwrap();
+        a.spawn_accept();
+        let b = Link::bind(&mk("pb", dirs[1].path()), local()).unwrap();
+        b.spawn_accept();
+        a.take_calls(Arc::new(|_, v| v));
+        b.dial(&n("pa"), a.local_addr().unwrap()).await.unwrap();
+        until_long("b dials a again with McEliece", || b.mce_links() >= 1).await;
+        assert!(dirs[1].path().join("tls/peers/pa.mce").exists());
+        until("the link", || b.connection(&n("pa")).is_some()).await;
+        let r = b.call(&n("pa"), serde_json::json!({ "x": 1 })).await.unwrap();
+        assert_eq!(r, serde_json::json!({ "x": 1 }));
+        // a node that trusts the P-256 CA alone: a's certificate is not from it
+        let old = Link::bind(&ca.issue("pc").unwrap().tls().unwrap(), local()).unwrap();
+        old.spawn_accept();
+        assert!(old.dial(&n("pa"), a.local_addr().unwrap()).await.is_err());
+        // a node with a P-256 certificate that trusts both: a takes it, it takes a
+        let mut mixed = ca.issue("pd").unwrap().tls().unwrap();
+        mixed.ca_pq = Some(pq_der.clone());
+        let mixed = Link::bind(&mixed, local()).unwrap();
+        mixed.spawn_accept();
+        mixed.dial(&n("pa"), a.local_addr().unwrap()).await.unwrap();
+        assert!(mixed.ping(&n("pa")).await.is_ok());
+    }
+
 }
