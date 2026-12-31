@@ -1,7 +1,5 @@
 use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    sync::Arc,
 };
 
 use argon2::{
@@ -107,6 +105,11 @@ pub struct DirPerson {
 /// inside 0.2. Without one (`App::bridge` None), it keeps its own sessions,
 /// as osada 0.1 did.
 pub trait Bridge: Send + Sync {
+    /// The account a name typed at a sign-in is (a mail address of theirs too), for counting.
+    fn login_name(&self, name: &str) -> String {
+        name.to_string()
+    }
+
     /// A storage group to keep files in (Round 26): its nodes, this node's pieces, the link.
     fn group_ctx(&self, _group: &str) -> Option<crate::groups::Ctx> {
         None
@@ -122,7 +125,8 @@ pub trait Bridge: Send + Sync {
     /// A sign-in with a password alone: the session's token, or what to tell.
     fn sign_in(&self, name: String, password: String, addr: String) -> futures_util::future::BoxFuture<'static, Result<String, String>>;
     fn sign_out(&self, token: &str, addr: &str);
-    fn change_password(&self, token: String, old: String, new: String) -> futures_util::future::BoxFuture<'static, Result<(), String>>;
+    /// The new session's token: every session from before ends with the old password.
+    fn change_password(&self, token: String, old: String, new: String) -> futures_util::future::BoxFuture<'static, Result<String, String>>;
     /// Everyone in the directory, to keep this module's users table in step.
     fn people(&self) -> Vec<Person>;
     /// Whether the person may use the module instance `module` (a proxy).
@@ -340,11 +344,22 @@ pub fn session_cookie(app: &App, token: &str, max_age: i64, https: bool) -> Stri
     format!("{}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}", cookie_name())
 }
 
+/// What a desktop / WebDAV password opens besides WebDAV itself (Round 62): files and the editing of
+/// them, for documents open in the Craft apps on a computer. The password reaches the person's files
+/// anyway; accounts, sharing, administration and everything else stay with the session cookie.
+fn for_desktop(path: &str) -> bool {
+    ["/api/room/", "/api/edit/", "/api/raw/", "/api/ls/", "/api/checkout/", "/api/comments/"].iter().any(|p| path.starts_with(p)) || ["/api/live", "/api/craft", "/api/checkout"].contains(&path)
+}
+
 impl FromRequestParts<Arc<App>> for User {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Self::Rejection> {
-        let token = cookie_token(&parts.headers).ok_or_else(AppError::unauthorized)?;
+        let Some(token) = cookie_token(&parts.headers) else {
+            // osada's desktop program with this computer's password: the office's requests, no others
+            let from = parts.extensions.get::<Remote>().map(|r| r.0);
+            return Some(parts.uri.path()).filter(|p| for_desktop(p)).and_then(|_| crate::osada1::dav::person(app, &parts.headers, from)).ok_or_else(AppError::unauthorized);
+        };
         let user = session_user(app, &token)?.ok_or_else(AppError::unauthorized)?;
         if let Some(Remote(ip)) = parts.extensions.get::<Remote>() {
             if !edge::allowed(app, &user.cidrs, *ip) {
@@ -367,37 +382,4 @@ impl FromRequestParts<Arc<App>> for Admin {
     }
 }
 
-/// Failed logins per username: 10 within 15 minutes and that name is locked
-/// until the window has passed.
-#[derive(Default)]
-pub struct Limiter(Mutex<HashMap<String, (u32, Instant)>>);
-
-const WINDOW: Duration = Duration::from_secs(15 * 60);
-const MAX_FAILS: u32 = 10;
-
-impl Limiter {
-    pub fn allowed(&self, key: &str) -> bool {
-        let mut m = self.0.lock().unwrap();
-        match m.get(key) {
-            Some((_, since)) if since.elapsed() > WINDOW => {
-                m.remove(key);
-                true
-            }
-            Some((n, _)) => *n < MAX_FAILS,
-            None => true,
-        }
-    }
-
-    pub fn fail(&self, key: &str) {
-        let mut m = self.0.lock().unwrap();
-        let e = m.entry(key.to_string()).or_insert((0, Instant::now()));
-        if e.1.elapsed() > WINDOW {
-            *e = (0, Instant::now());
-        }
-        e.0 += 1;
-    }
-
-    pub fn clear(&self, key: &str) {
-        self.0.lock().unwrap().remove(key);
-    }
-}
+pub use crate::limiter::Limiter;

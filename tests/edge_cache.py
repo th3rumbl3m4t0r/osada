@@ -146,6 +146,11 @@ try:
     for e in EDGES:
         s, h, _ = api(f"https://{HOST}:{EDGES[e][1]}", "POST", "/api/signin", {"name": "alice", "password": "alice-pass-123456"}, resolve=EDGES[e][1])
         cookies[e] = h.get("set-cookie", "").split(";")[0]
+        # Round 66: the host's own cookie, which no site next to it can set, and it wins
+        k, tok = cookies[e].split("=", 1)
+        check(f"{e}: the session's cookie is the host's own", k.startswith("__Host-"), cookies[e])
+        mine = lambda c: curl(edge_url(e, "/api/account"), "-H", "x-shelf: 1", "-H", f"cookie: {c}", resolve=EDGES[e][1])[0]
+        check("... and goes before one with the plain name", mine(f"{k[7:]}={'0' * 64}; {k}={tok}") == 200 and mine(f"{k[7:]}={tok}; {k}={'0' * 64}") == 401)
 
     def raw(e, name, *extra):
         return curl(edge_url(e, f"/api/raw/home/{name}.bin"), "-H", f"cookie: {cookies[e]}", *extra, resolve=EDGES[e][1])

@@ -334,15 +334,16 @@ impl Backend for Group {
         }
         let gone = self.cat.with(|c| {
             let t = c.unchecked_transaction()?;
-            let like = format!("{}/%", k.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+            // (what is in the folder: `<folder>/` up to `<folder>0`, the character after '/'. LIKE takes
+            // "Docs" and "docs" for the same and deleted both: Round 66)
             let ms: Vec<String> = {
                 let mut s = t.prepare(
-                    "SELECT manifest FROM entries WHERE root = ?1 AND manifest IS NOT NULL AND (?4 OR path = ?2 OR path LIKE ?3 ESCAPE '\\')",
+                    "SELECT manifest FROM entries WHERE root = ?1 AND manifest IS NOT NULL AND (?3 OR path = ?2 OR (path > ?2 || '/' AND path < ?2 || '0'))",
                 )?;
-                let rows = s.query_map(params![root, k, like, all], |r| r.get::<_, String>(0))?;
+                let rows = s.query_map(params![root, k, all], |r| r.get::<_, String>(0))?;
                 rows.filter_map(|x| x.ok()).collect()
             };
-            t.execute("DELETE FROM entries WHERE root = ?1 AND (?4 OR path = ?2 OR path LIKE ?3 ESCAPE '\\')", params![root, k, like, all])?;
+            t.execute("DELETE FROM entries WHERE root = ?1 AND (?3 OR path = ?2 OR (path > ?2 || '/' AND path < ?2 || '0'))", params![root, k, all])?;
             let ms: Vec<Manifest> = ms.iter().filter_map(|m| serde_json::from_str(m).ok()).collect();
             for m in &ms {
                 refs(&t, m, -1)?;
@@ -375,13 +376,12 @@ impl Backend for Group {
         let name = to.name().unwrap_or("").to_string();
         self.cat.with(|c| {
             let t = c.unchecked_transaction()?;
-            let like = format!("{}/%", f.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
             // the children first (their path and parent start with the old path)
             t.execute(
                 "UPDATE entries SET path = ?3 || substr(path, length(?2) + 1),
                    parent = CASE WHEN parent = ?2 THEN ?3 ELSE ?3 || substr(parent, length(?2) + 1) END
-                 WHERE root = ?1 AND path LIKE ?4 ESCAPE '\\'",
-                params![root, f, t_, like],
+                 WHERE root = ?1 AND path > ?2 || '/' AND path < ?2 || '0'",
+                params![root, f, t_],
             )?;
             t.execute("UPDATE entries SET path = ?3, parent = ?4, name = ?5 WHERE root = ?1 AND path = ?2", params![root, f, t_, parent, name])?;
             t.commit()
@@ -416,11 +416,10 @@ impl Backend for Group {
 
     async fn du(&self, p: &RelPath) -> Result<u64, FsError> {
         let (root, k, all) = (self.root.clone(), key(p), p.is_root());
-        let like = format!("{}/%", k.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
         self.cat.with(|c| {
             c.query_row(
-                "SELECT COALESCE(SUM(size), 0) FROM entries WHERE root = ?1 AND is_dir = 0 AND (?4 OR path = ?2 OR path LIKE ?3 ESCAPE '\\')",
-                params![root, k, like, all],
+                "SELECT COALESCE(SUM(size), 0) FROM entries WHERE root = ?1 AND is_dir = 0 AND (?3 OR path = ?2 OR (path > ?2 || '/' AND path < ?2 || '0'))",
+                params![root, k, all],
                 |r| r.get::<_, i64>(0),
             )
             .map(|n| n as u64)

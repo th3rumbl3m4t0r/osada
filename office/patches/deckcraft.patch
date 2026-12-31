@@ -1,0 +1,306 @@
+diff --git a/apps/deckcraft-web/src/web.rs b/apps/deckcraft-web/src/web.rs
+index 86e5e651..1fe94a09 100644
+--- a/apps/deckcraft-web/src/web.rs
++++ b/apps/deckcraft-web/src/web.rs
+@@ -40,7 +40,15 @@ pub fn start() {
+         {
+             create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
+         }
+-        let result = eframe::WebRunner::new()
++        let runner = eframe::WebRunner::new();
++        // a hidden page draws nothing, and has to hear the others all the same
++        let behind = runner.clone();
++        osada_deck::ticker(move || {
++            if let Some(mut s) = behind.app_mut::<WebShell>() {
++                osada_deck::tick(&mut s.app.session);
++            }
++        });
++        let result = runner
+             .start(
+                 canvas,
+                 options,
+@@ -127,6 +135,9 @@ struct WebShell {
+ }
+ 
+ impl eframe::App for WebShell {
++    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
++        Some(self)
++    }
+     /// Delegate one eframe logic pass to the wrapped application, opening the files the parent
+     /// page sent first and telling it about unsaved changes after.
+     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+diff --git a/crates/engine/src/cmd/edit.rs b/crates/engine/src/cmd/edit.rs
+index 9b615bfd..959ab295 100644
+--- a/crates/engine/src/cmd/edit.rs
++++ b/crates/engine/src/cmd/edit.rs
+@@ -49,6 +49,9 @@ pub fn specs() -> Vec<CommandSpec> {
+ fn restore(s: &mut Session, redo: bool) -> Result<Value> {
+     let vertex_kind = s.tool.vertex_kind.clone();
+     let st = s.doc_mut()?;
++    if !(if redo { &st.history.redo } else { &st.history.undo }).is_empty() {
++        crate::note_step(redo, &st.history);
++    }
+     let (from, to) = if redo { (&mut st.history.redo, &mut st.history.undo) } else { (&mut st.history.undo, &mut st.history.redo) };
+     let Some(e) = from.pop() else { return ok() };
+     to.push(HistoryEntry { label: e.label.clone(), doc: st.doc.clone(), selection: st.selection.clone(), vertex_kind });
+@@ -306,13 +309,13 @@ fn bring_media(cmd: &str, doc: &mut deckcraft_model::Presentation, media: &[deck
+     let mut map = HashMap::new();
+     for m in media {
+         match doc.media(m.id) {
+-            None => {
++            None if !deckcraft_model::in_room() => {
+                 // Keeps the foreign id, so later ids must start past it.
+                 doc.media.push(m.clone());
+                 doc.next_id = doc.next_id.max(m.id.0);
+             }
+             Some(x) if x.data == m.data => {}
+-            Some(_) => {
++            _ => {
+                 let id = doc.add_media(&m.name, &m.content_type, m.data.as_ref().clone()).ok_or_else(|| bad(cmd, NO_ID_SPACE))?;
+                 map.insert(m.id, id);
+             }
+diff --git a/crates/engine/src/compare.rs b/crates/engine/src/compare.rs
+index cb89d08f..b073b4f4 100644
+--- a/crates/engine/src/compare.rs
++++ b/crates/engine/src/compare.rs
+@@ -394,13 +394,13 @@ pub fn adopt(doc: &mut Presentation, rev: &Presentation, slide: &Slide, replacin
+         let Some(m) = rev_at.get(&id).and_then(|&i| rev.media.get(i)) else { continue };
+         match doc_at.get(&id).and_then(|&i| doc.media.get(i)) {
+             Some(x) if x.data == m.data => {}
+-            None => {
++            None if !deckcraft_model::in_room() => {
+                 // Keeps the revision's id, so later ids must start past it.
+                 doc_at.insert(id, doc.media.len());
+                 doc.media.push(m.clone());
+                 doc.next_id = doc.next_id.max(id.0);
+             }
+-            Some(_) => {
++            _ => {
+                 let before = doc.media.len();
+                 let new = doc
+                     .add_media(&m.name, &m.content_type, m.data.as_ref().clone())
+@@ -431,7 +431,7 @@ pub fn adopt(doc: &mut Presentation, rev: &Presentation, slide: &Slide, replacin
+             return Ok(());
+         }
+         for s in shapes {
+-            if taken.contains(&s.id.0) {
++            if taken.contains(&s.id.0) || deckcraft_model::in_room() {
+                 let new = ShapeId(doc.alloc_id().ok_or_else(|| crate::cmd::bad("review.accept", crate::cmd::NO_ID_SPACE))?);
+                 ids.insert(s.id, new);
+                 s.id = new;
+@@ -489,7 +489,7 @@ pub fn adopt(doc: &mut Presentation, rev: &Presentation, slide: &Slide, replacin
+     match replacing {
+         Some(id) => sl.id = id,
+         None => {
+-            if doc.slides.iter().any(|s| s.id == sl.id) || sl.id.0 == 0 {
++            if doc.slides.iter().any(|s| s.id == sl.id) || sl.id.0 == 0 || deckcraft_model::in_room() {
+                 sl.id = SlideId(doc.alloc_id().ok_or_else(|| crate::cmd::bad("review.accept", crate::cmd::NO_ID_SPACE))?);
+             }
+             doc.next_id = doc.next_id.max(sl.id.0);
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 26b88ebf..f7f506cc 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -183,6 +183,30 @@ pub struct History {
+     /// Estimated bytes each undo step keeps that the document after it doesn't share, by the
+     /// step's document address.
+     pub costs: std::collections::HashMap<usize, usize>,
++    /// osada: undo steps that were dropped as too old.
++    pub evicted: u64,
++}
++
++/// osada: the open presentation is only looked at; commands that change it are refused.
++pub static LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++thread_local! {
++    static STEPS: std::cell::RefCell<Vec<(bool, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
++}
++
++/// osada: the undos and redos (true) since the last call, each with the number of undo steps
++/// (dropped ones too) before it: in a shared presentation they take back this person's changes only.
++pub fn take_steps() -> Vec<(bool, u64)> {
++    STEPS.with(|s| std::mem::take(&mut *s.borrow_mut()))
++}
++
++pub(crate) fn note_step(redo: bool, h: &History) {
++    let mark = h.evicted.saturating_add(h.undo.len() as u64);
++    STEPS.with(|s| {
++        let mut s = s.borrow_mut();
++        if s.len() < 1000 {
++            s.push((redo, mark));
++        }
++    });
+ }
+ 
+ /// A live pointer interaction: the document before it began (one undo step at the end).
+@@ -641,6 +665,9 @@ impl Session {
+     /// failed outer command, and committing the resulting undo entry or journal record.
+     fn execute_unguarded(&mut self, id: &str, params: &Value) -> Result<Value> {
+         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.into()))?;
++        if (spec.undoable || matches!(id, "edit.undo" | "edit.redo")) && LOOKING.load(std::sync::atomic::Ordering::Relaxed) {
++            return Err(EngineError::Disabled(id.into(), "this presentation is only looked at".into()));
++        }
+         // Any other edit (or a click, a key, undo) settles an input method's composition first.
+         if self.depth == 0 && (spec.journal || spec.undoable) && !matches!(id, "text.compose" | "text.commit") {
+             self.settle_composition();
+@@ -887,6 +914,7 @@ pub(crate) fn push_undo(st: &mut DocState, e: HistoryEntry) {
+     h.redo.clear();
+     if h.undo.len() > h.limit.max(1) {
+         h.undo.remove(0);
++        h.evicted = h.evicted.saturating_add(1);
+     }
+     // Memory too: drop the oldest steps while the kept ones pass the budget (the newest always
+     // stays, however big). A deck-wide edit keeps a copy of every slide, so 500 of them on a big
+@@ -901,6 +929,7 @@ pub(crate) fn push_undo(st: &mut DocState, e: HistoryEntry) {
+     }
+     if drop > 0 {
+         h.undo.drain(..drop);
++        h.evicted = h.evicted.saturating_add(drop as u64);
+     }
+     // Costs of steps that are gone (dropped, or redo steps cleared above).
+     if h.costs.len() > h.undo.len() + 16 {
+diff --git a/crates/model/src/lib.rs b/crates/model/src/lib.rs
+index 713cc7b6..ee3e49c8 100644
+--- a/crates/model/src/lib.rs
++++ b/crates/model/src/lib.rs
+@@ -39,11 +39,29 @@ pub(crate) fn yes() -> bool {
+     true
+ }
+ 
++type Rename = Box<dyn Fn(&str, u32) -> u32>;
++thread_local! {
++    static RENAME: std::cell::RefCell<Option<Rename>> = const { std::cell::RefCell::new(None) };
++}
++/// osada: `v` as JSON with each id as `f` has it, by its type's name: the ids of a file read again
++/// made those of the presentation it is a later version of.
++pub fn renamed<T: Serialize>(v: &T, f: Rename) -> std::result::Result<serde_json::Value, serde_json::Error> {
++    RENAME.set(Some(f));
++    let r = serde_json::to_value(v);
++    RENAME.set(None);
++    r
++}
++
+ macro_rules! id_type {
+     ($name:ident) => {
+-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
++        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+         #[serde(transparent)]
+         pub struct $name(pub u32);
++        impl Serialize for $name {
++            fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
++                s.serialize_u32(RENAME.with_borrow(|r| r.as_ref().map_or(self.0, |r| r(stringify!($name), self.0))))
++            }
++        }
+         impl std::fmt::Display for $name {
+             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                 write!(f, "{}", self.0)
+@@ -1043,12 +1061,47 @@ impl Default for Presentation {
+     }
+ }
+ 
++/// osada: where this client's own band of 2^20 ids begins; 0 for a presentation nobody shares.
++pub static ID_BAND: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++/// The last id taken of each band.
++static ID_LAST: std::sync::Mutex<std::collections::BTreeMap<u32, u32>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
++/// This id is taken: its band goes on after it.
++pub fn id_taken(id: u32) {
++    let mut m = ID_LAST.lock().unwrap_or_else(|e| e.into_inner());
++    let last = m.entry(id >> 20).or_insert(id);
++    *last = id.max(*last);
++}
++/// A new id from the band of the room this is in; none when it is in none.
++pub fn band_id() -> Option<u32> {
++    let band = ID_BAND.load(std::sync::atomic::Ordering::Relaxed);
++    if band == 0 {
++        return None;
++    }
++    let mut m = ID_LAST.lock().unwrap_or_else(|e| e.into_inner());
++    let last = m.entry(band >> 20).or_insert(band);
++    *last = last.checked_add(1).filter(|n| n >> 20 == band >> 20)?;
++    Some(*last)
++}
++/// Ids of another file are not kept in what comes from it: another person can have used them.
++pub fn in_room() -> bool {
++    ID_BAND.load(std::sync::atomic::Ordering::Relaxed) > 0
++}
++
+ impl Presentation {
+     /// A fresh id, unique across slides, shapes, layouts, masters and media in this deck. `None`
+     /// once every id is in use (a hostile file can arrive that way): the deck cannot grow
+     /// further, and callers must refuse the change rather than duplicate ids (#407).
+     pub fn alloc_id(&mut self) -> Option<u32> {
+-        let next = self.next_id.max(1).checked_add(1)?;
++        let next = if in_room() {
++            // osada: people in one presentation at once each take new ids from a band of their own
++            let band = ID_BAND.load(std::sync::atomic::Ordering::Relaxed);
++            if self.next_id >> 20 == band >> 20 {
++                id_taken(self.next_id);
++            }
++            band_id()?
++        } else {
++            self.next_id.max(1).checked_add(1)?
++        };
+         self.next_id = next;
+         Some(next)
+     }
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 845f591f..b06a3c6c 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -223,6 +223,9 @@ impl SlideApp {
+             log::debug!("ignoring SlideApp::logic for render-only viewport {:?}", ctx.viewport_id());
+             return;
+         }
++        if osada_deck::frame(ctx, &mut self.session) {
++            self.backstage = None;
++        }
+         self.tick_hidden_show(ctx, web_time::Instant::now());
+         // `raw_input_hook` runs before `App::logic`. In a full pass egui has already built
+         // `PointerState` and `keys_down` from every injected event, so retracting the events after
+diff --git a/crates/ui-egui/src/canvas/overlays.rs b/crates/ui-egui/src/canvas/overlays.rs
+index ff59a8e3..3766bb73 100644
+--- a/crates/ui-egui/src/canvas/overlays.rs
++++ b/crates/ui-egui/src/canvas/overlays.rs
+@@ -158,6 +158,7 @@ pub(super) fn overlays(app: &mut SlideApp, ui: &Ui, painter: &egui::Painter, xf:
+     let Some(st) = app.session.active() else { return };
+     selection_handles(app, st, painter, xf, t);
+     text_overlays(st, ui, painter, xf, t);
++    osada_deck::others(painter, st, |q| xf.to_screen(q));
+     // Smart guides, marquee, previews.
+     for g in &app.session.tool.guides {
+         let (a, b) =
+diff --git a/crates/ui-egui/src/dialogs/updates_ui.rs b/crates/ui-egui/src/dialogs/updates_ui.rs
+index 63102f2a..0314962b 100644
+--- a/crates/ui-egui/src/dialogs/updates_ui.rs
++++ b/crates/ui-egui/src/dialogs/updates_ui.rs
+@@ -28,7 +28,8 @@ pub(crate) struct Runtime {
+ impl Default for Runtime {
+     fn default() -> Self {
+         Self {
+-            updater: Updater::new(&crate::UPDATE_APP, VERSION),
++            // osada: it brings this app, and a newer one with a newer osada
++            updater: Updater::new(&crate::UPDATE_APP, VERSION).with_source(std::sync::Arc::new(|| Err("DeckCraft comes with osada here, and is updated with it.".to_string().into()))),
+             enabled: false,
+             check_requested: false,
+             stable_services: crate::os_window::stable_services_allowed(),
+@@ -37,7 +38,7 @@ impl Default for Runtime {
+ }
+ 
+ pub(crate) fn enable(app: &mut SlideApp) {
+-    app.updates_rt.enabled = true;
++    app.updates_rt.enabled = cfg!(test);
+ }
+ 
+ /// Help > Check for Updates…: runs a check and reports the outcome either way. Nightly has no
+diff --git a/crates/ui-egui/src/os_window.rs b/crates/ui-egui/src/os_window.rs
+index 540ad705..cbadcd46 100644
+--- a/crates/ui-egui/src/os_window.rs
++++ b/crates/ui-egui/src/os_window.rs
+@@ -36,7 +36,7 @@ pub const fn id_for(identity: LaunchIdentity) -> &'static str {
+ }
+ 
+ pub fn app_id() -> &'static str {
+-    id_for(identity())
++    osada_deck::app_id(id_for(identity()))
+ }
+ 
+ pub const fn name_for(identity: LaunchIdentity) -> &'static str {

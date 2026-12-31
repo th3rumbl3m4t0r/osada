@@ -220,9 +220,14 @@ async fn login(
 ) -> Res<Response> {
     let name = req.username.trim().to_lowercase();
     let remote = remote.map(|Extension(Remote(ip))| ip);
-    // strangers on the internet can only lock the account's outside logins
-    let key = if remote.is_some() { format!("{name}@edge") } else { name.clone() };
-    if !app.limiter.allowed(&key) {
+    let from = match (remote, &peer) {
+        (Some(ip), _) => ip,
+        (None, Some(Extension(axum::extract::ConnectInfo(edge::PeerAddr(a))))) => a.ip().to_canonical(),
+        (None, None) => std::net::IpAddr::from([127, 0, 0, 1]),
+    };
+    // (an address of theirs is no other account)
+    let counted = app.bridge.as_ref().map_or_else(|| name.clone(), |b| b.login_name(&name));
+    if !app.limiter.take(&counted, from, || false) {
         return Err(AppError::new(
             axum::http::StatusCode::TOO_MANY_REQUESTS,
             "too many failed logins, try again in 15 minutes",
@@ -238,20 +243,16 @@ async fn login(
         };
         let token = match b.sign_in(name.clone(), req.password.clone(), addr.clone()).await {
             Ok(t) => t,
-            Err(e) => {
-                app.limiter.fail(&key);
-                return Err(AppError::new(axum::http::StatusCode::UNAUTHORIZED, e));
-            }
+            Err(e) => return Err(AppError::new(axum::http::StatusCode::UNAUTHORIZED, e)),
         };
         let user = auth::session_user(&app, &token)?.ok_or_else(AppError::unauthorized)?;
         if let Some(ip) = remote {
             if !edge::allowed(&app, &user.cidrs, ip) {
                 b.sign_out(&token, &addr);
-                app.limiter.fail(&key);
                 return Err(AppError::new(axum::http::StatusCode::UNAUTHORIZED, format!("wrong username or password, or this account cannot be used from {ip}")));
             }
         }
-        app.limiter.clear(&key);
+        app.limiter.right(&counted, from);
         let cookie = auth::session_cookie(&app, &token, auth::SESSION_SECS, remote.is_some() || https.is_some());
         return Ok(([(header::SET_COOKIE, cookie)], Json(json!({ "ok": true }))).into_response());
     }
@@ -266,10 +267,9 @@ async fn login(
     let (id, hash, cidrs) =
         row.unwrap_or((0, "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$ybmUEjYvh7/XyCCs2FcxKtWYfy9pgh8OpeAGf6QgOYg".into(), String::new()));
     let pw = req.password;
-    let ok = tokio::task::spawn_blocking(move || auth::verify_password(&pw, &hash)).await.unwrap_or(false);
+    let ok = crate::limiter::slow(move || auth::verify_password(&pw, &hash)).await.unwrap_or(false);
     let from_ok = remote.is_none_or(|ip| edge::allowed(&app, &cidrs, ip));
     if !ok || id == 0 || !from_ok {
-        app.limiter.fail(&key);
         // the same answer either way: no hint which names exist or are allowed out
         let (msg, via) = match remote {
             Some(ip) => (format!("wrong username or password, or this account cannot be used from {ip}"), format!(" from {ip} (edge)")),
@@ -278,7 +278,7 @@ async fn login(
         tracing::warn!("failed login for {name:?}{via}");
         return Err(AppError::new(axum::http::StatusCode::UNAUTHORIZED, msg));
     }
-    app.limiter.clear(&key);
+    app.limiter.right(&counted, from);
     if let Some(ip) = remote {
         tracing::info!("{name} logged in from {ip} (edge)");
     }
@@ -387,6 +387,8 @@ async fn me(State(app): State<Arc<App>>, remote: Option<Extension<Remote>>, head
         "versions": db::get_setting(&app.db, "backup")?.is_some(),
         // inside osada 0.2: the office suite's page, when a site is one (Round 18)
         "office": app.bridge.as_ref().and_then(|b| b.office()),
+        // the Craft apps here: the editors for docx, xlsx and pptx (Round 62, craft.rs)
+        "craft": super::craft::about(),
         // inside osada 0.2: its account page, and the admin portal for those with a role
         "portal": app.bridge.is_some(),
         // the header's "osada // <instance>" (Round 24)
@@ -427,8 +429,9 @@ fn pref_ok(name: &str, v: &Value) -> bool {
 
 fn skin_pref(app: &App, user: i64) -> Option<String> {
     app.db
-        .with(|c| c.query_row("SELECT value FROM user_prefs WHERE user_id = ?1 AND name = 'skin'", [user], |r| r.get::<_, String>(0)))
+        .opt(|c| c.query_row("SELECT value FROM user_prefs WHERE user_id = ?1 AND name = 'skin'", [user], |r| r.get::<_, String>(0)))
         .ok()
+        .flatten()
         .and_then(|v| serde_json::from_str::<String>(&v).ok())
 }
 
@@ -486,26 +489,34 @@ struct PasswordReq {
     new: String,
 }
 
-async fn password(State(app): State<Arc<App>>, user: User, headers: HeaderMap, Json(req): Json<PasswordReq>) -> Res<Json<Value>> {
+async fn password(State(app): State<Arc<App>>, user: User, https: Option<Extension<tls::Https>>, remote: Option<Extension<Remote>>, headers: HeaderMap, Json(req): Json<PasswordReq>) -> Res<Response> {
     auth::check_password_rules(&req.new)?;
+    // the current one is guessed no faster here than at the sign-in page
+    let (key, from) = (format!("own:{}", user.id), std::net::IpAddr::from([127, 0, 0, 1]));
+    if !app.limiter.take(&key, from, || true) {
+        return Err(AppError::new(axum::http::StatusCode::TOO_MANY_REQUESTS, "too many wrong passwords, try again in 15 minutes"));
+    }
     if let Some(b) = app.bridge.clone() {
         // Inside 0.2: its password; this table's too, so that osada 0.1 could
         // still be started on this data.
         let token = auth::cookie_token(&headers).ok_or_else(AppError::unauthorized)?;
-        b.change_password(token, req.old.clone(), req.new.clone()).await.map_err(AppError::bad)?;
-        let new_hash = tokio::task::spawn_blocking(move || auth::hash_password(&req.new)).await.map_err(AppError::internal)?;
+        let token = b.change_password(token, req.old.clone(), req.new.clone()).await.map_err(AppError::bad)?;
+        app.limiter.right(&key, from);
+        let new_hash = crate::limiter::slow(move || auth::hash_password(&req.new)).await.map_err(AppError::bad)?;
         app.db.with(|c| {
             c.execute("UPDATE users SET pw_hash = ?1 WHERE id = ?2", params![new_hash, user.id])?;
             c.execute("DELETE FROM oidc_tokens WHERE user_id = ?1", [user.id])
         })?;
-        return Ok(Json(json!({ "ok": true })));
+        let cookie = auth::session_cookie(&app, &token, auth::SESSION_SECS, remote.is_some() || https.is_some());
+        return Ok(([(header::SET_COOKIE, cookie)], Json(json!({ "ok": true }))).into_response());
     }
     let hash: String = app.db.with(|c| c.query_row("SELECT pw_hash FROM users WHERE id = ?1", [user.id], |r| r.get(0)))?;
     let old = req.old;
-    if !tokio::task::spawn_blocking(move || auth::verify_password(&old, &hash)).await.unwrap_or(false) {
+    if !crate::limiter::slow(move || auth::verify_password(&old, &hash)).await.unwrap_or(false) {
         return Err(AppError::bad("current password is wrong"));
     }
-    let new_hash = tokio::task::spawn_blocking(move || auth::hash_password(&req.new)).await.map_err(AppError::internal)?;
+    app.limiter.right(&key, from);
+    let new_hash = crate::limiter::slow(move || auth::hash_password(&req.new)).await.map_err(AppError::bad)?;
     let keep = auth::cookie_token(&headers).map(|t| crypto::sha256_hex(&t)).unwrap_or_default();
     app.db.with(|c| {
         c.execute("UPDATE users SET pw_hash = ?1 WHERE id = ?2", params![new_hash, user.id])?;
@@ -513,7 +524,7 @@ async fn password(State(app): State<Arc<App>>, user: User, headers: HeaderMap, J
         c.execute("DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2", params![user.id, keep])?;
         c.execute("DELETE FROM oidc_tokens WHERE user_id = ?1", [user.id])
     })?;
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true })).into_response())
 }
 
 async fn usernames(State(app): State<Arc<App>>, _user: User) -> Res<Json<Value>> {
@@ -589,7 +600,7 @@ async fn update(State(app): State<Arc<App>>, Admin(a): Admin, Path(id): Path<i64
     let hash = match req.password {
         Some(pw) => {
             auth::check_password_rules(&pw)?;
-            Some(tokio::task::spawn_blocking(move || auth::hash_password(&pw)).await.map_err(AppError::internal)?)
+            Some(crate::limiter::slow(move || auth::hash_password(&pw)).await.map_err(AppError::bad)?)
         }
         None => None,
     };

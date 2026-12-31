@@ -6,7 +6,8 @@
   Stream), Fedora 44, Debian 12 and 13, Ubuntu 22.04, 24.04 and 26.04. Elsewhere the tarball
   needs glibc 2.34 or newer.
 - Memory and disk as your files need: osada itself is one program of a few tens of MB. The office's
-  files (LibreOffice in WebAssembly) are served from a site of about 380 MB.
+  files are served as they are, nothing of it runs on the server: `osada-office` (about 170 MB on
+  disk), and LibreOffice in WebAssembly from a site of about 380 MB.
 - SELinux may stay **enforcing**. osada's services run unconfined (`unconfined_service_t`).
   Debian's and Ubuntu's AppArmor leaves osada alone.
 - For sites with containers (admin → web): `podman` on the node that runs them

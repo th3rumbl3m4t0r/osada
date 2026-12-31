@@ -93,12 +93,19 @@ pub fn norm(rtype: &str, v: &str) -> String {
                 v.to_string()
             }
         }
+        // three numbers and the hash: a resolver may put it in parentheses, or in pieces
+        "TLSA" => {
+            let v = v.replace(['(', ')'], " ").to_ascii_lowercase();
+            let p: Vec<&str> = v.split_whitespace().collect();
+            let (n, hash) = p.split_at(p.len().min(3));
+            format!("{} {}", n.join(" "), hash.concat())
+        }
         "A" | "AAAA" => v.parse::<std::net::IpAddr>().map(|a| a.to_string()).unwrap_or_else(|_| v.to_ascii_lowercase()),
         _ => v.split_whitespace().map(|p| p.trim_end_matches('.').to_ascii_lowercase()).collect::<Vec<_>>().join(" "),
     }
 }
 
-const TYPES: &[(&str, u16)] = &[("A", 1), ("NS", 2), ("CNAME", 5), ("MX", 15), ("TXT", 16), ("AAAA", 28), ("SRV", 33), ("CAA", 257)];
+const TYPES: &[(&str, u16)] = &[("A", 1), ("NS", 2), ("CNAME", 5), ("MX", 15), ("TXT", 16), ("AAAA", 28), ("SRV", 33), ("TLSA", 52), ("CAA", 257)];
 
 /// The answers of type `rtype` for `name`, by DNS over HTTPS.
 pub async fn lookup(http: &reqwest::Client, name: &str, rtype: &str) -> Result<Vec<String>, String> {
@@ -154,7 +161,8 @@ pub async fn check(wants: Vec<Want>) -> Vec<Row> {
 /// The state of a wanted record, given what public DNS has for its name and
 /// type and every value wanted there (by this row and others): found → ok;
 /// nothing found, or only what other rows want (two edges' A records, one
-/// published) → missing; something nobody wants → differs.
+/// published) → missing; something nobody wants, or a second DMARC or SPF
+/// policy → differs.
 pub fn state(w: &Want, found: &[String], wanted: &[String]) -> &'static str {
     if let Some(nets) = &w.any_of {
         let ips: Vec<std::net::IpAddr> = found.iter().filter_map(|a| a.parse().ok()).collect();
@@ -167,6 +175,14 @@ pub fn state(w: &Want, found: &[String], wanted: &[String]) -> &'static str {
         };
     }
     let mine = norm(&w.rtype, &w.value);
+    // two DMARC (or SPF) policies at one name count as none at all, whatever they say
+    if w.rtype == "TXT" {
+        for policy in ["v=DMARC1", "v=spf1"] {
+            if mine.starts_with(policy) && found.iter().filter(|f| norm("TXT", f).starts_with(policy)).count() > 1 {
+                return "differs";
+            }
+        }
+    }
     if found.iter().any(|f| norm(&w.rtype, f) == mine) {
         "ok"
     } else if found.iter().all(|f| wanted.contains(&norm(&w.rtype, f))) {
@@ -219,6 +235,15 @@ mod tests {
         assert_eq!(state(&a("5.6.7.8"), &["1.2.3.4".into(), "9.9.9.9".into()], &wanted), "differs");
         let mx = Want { name: "e.eu".into(), rtype: "MX".into(), value: "10 mail.example.org.".into(), why: "".into(), any_of: None };
         assert_eq!(state(&mx, &["10 Mail.example.org.".into()], &["10 mail.example.org".into()]), "ok");
+        // TLSA as Cloudflare's resolver writes it
+        let t = Want { name: "_25._tcp.m.eu".into(), rtype: "TLSA".into(), value: "3 1 1 a7b3f51d".into(), why: "".into(), any_of: None };
+        assert_eq!(state(&t, &["2 1 1 ( 6EBCEFB4 )".into(), "3 1 1 ( A7B3 F51D )".into()], &["3 1 1 a7b3f51d".into()]), "ok");
+        assert_eq!(state(&t, &["2 1 1 ( 6EBCEFB4 )".into()], &["3 1 1 a7b3f51d".into()]), "differs");
+        assert!(TYPES.iter().any(|(t, _)| *t == "TLSA"));
+        // two DMARC policies: receivers use neither
+        let d = Want { name: "_dmarc.e.eu".into(), rtype: "TXT".into(), value: "\"v=DMARC1; p=reject\"".into(), why: "".into(), any_of: None };
+        assert_eq!(state(&d, &["\"v=DMARC1; p=reject\"".into()], &["v=DMARC1; p=reject".into()]), "ok");
+        assert_eq!(state(&d, &["\"v=DMARC1; p=reject\"".into(), "\"v=DMARC1; p=none\"".into()], &["v=DMARC1; p=reject".into()]), "differs");
         assert!(zf.contains("e.eu. 300 IN MX 10 mail.example.org.") && zf.contains("; Stalwart: e.eu"));
     }
 }

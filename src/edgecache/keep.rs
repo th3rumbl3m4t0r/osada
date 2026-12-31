@@ -43,9 +43,71 @@ pub struct Keep {
 #[derive(Default)]
 struct State {
     /// what -> when home last gave it, and for a file the ETag of its copy
-    items: HashMap<String, (SystemTime, String)>,
+    items: HashMap<String, Item>,
+    /// how many of each kind, and their bytes
+    by: HashMap<&'static str, (usize, u64)>,
     /// the public links that work: token -> expires (0: never); None until osada first said
     links: Option<HashMap<String, i64>>,
+}
+
+struct Item {
+    at: SystemTime,
+    etag: String,
+    size: u64,
+}
+
+/// What is kept of a kind at most: how many, how many bytes. The names come from visitors (their
+/// Host, a link's paths), who shall not fill the disk (Round 66); over it the oldest go.
+fn most(kind: &str) -> (&'static str, usize, u64) {
+    match kind {
+        "page" => ("page", 4, 32 << 20),
+        "page2" => ("page2", 50, 64 << 20),
+        "static" => ("static", 2000, 256 << 20),
+        "static2" => ("static2", 2000, 256 << 20),
+        "link" => ("link", 20_000, 256 << 20),
+        "file" => ("file", 50_000, 128 << 20),
+        _ => ("other", 100, 16 << 20),
+    }
+}
+
+impl State {
+    fn add(&mut self, what: String, it: Item) {
+        self.take_out(&what);
+        let b = self.by.entry(most(what.split(':').next().unwrap_or("")).0).or_default();
+        b.0 += 1;
+        b.1 += it.size;
+        self.items.insert(what, it);
+    }
+
+    fn take_out(&mut self, what: &str) -> bool {
+        let Some(it) = self.items.remove(what) else { return false };
+        if let Some(b) = self.by.get_mut(most(what.split(':').next().unwrap_or("")).0) {
+            b.0 = b.0.saturating_sub(1);
+            b.1 = b.1.saturating_sub(it.size);
+        }
+        true
+    }
+
+    /// The oldest of a kind that has too much, down to nine tenths of what it may have.
+    fn over(&mut self, kind: &str) -> Vec<String> {
+        let (kind, n, bytes) = most(kind);
+        let have = self.by.get(kind).copied().unwrap_or_default();
+        if have.0 <= n && have.1 <= bytes {
+            return Vec::new();
+        }
+        let mut all: Vec<(SystemTime, String)> = self.items.iter().filter(|(w, _)| most(w.split(':').next().unwrap_or("")).0 == kind).map(|(w, i)| (i.at, w.clone())).collect();
+        all.sort();
+        let mut out = Vec::new();
+        for (_, w) in all {
+            let now = self.by.get(kind).copied().unwrap_or_default();
+            if now.0 <= n / 10 * 9 && now.1 <= bytes / 10 * 9 {
+                break;
+            }
+            self.take_out(&w);
+            out.push(w);
+        }
+        out
+    }
 }
 
 pub struct Kept {
@@ -94,6 +156,11 @@ fn token_in(what: &str) -> Option<&str> {
     token_of(what.split_once(':')?.1)
 }
 
+fn file_of(dir: &std::path::Path, what: &str) -> PathBuf {
+    let k = hex::encode(Sha256::digest(what));
+    dir.join(&k[..2]).join(k)
+}
+
 impl Keep {
     pub fn open(dir: PathBuf) -> anyhow::Result<Keep> {
         fs::create_dir_all(dir.join("tmp"))?;
@@ -108,7 +175,8 @@ impl Keep {
                 let at = fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
                 match fs::read(&p).ok().as_deref().and_then(parse) {
                     Some((what, k)) => {
-                        st.items.insert(what, (at, k.object.map(|o| o.1).unwrap_or_default()));
+                        let size = k.body.len() as u64 + 1024;
+                        st.add(what, Item { at, etag: k.object.map(|o| o.1).unwrap_or_default(), size });
                     }
                     None => {
                         let _ = fs::remove_file(&p);
@@ -119,6 +187,10 @@ impl Keep {
         if let Ok(t) = fs::read_to_string(dir.join("links")) {
             st.links = Some(links(&t));
         }
+        let gone: Vec<String> = ["page", "page2", "static", "static2", "link", "file", "other"].iter().flat_map(|k| st.over(k)).collect();
+        for w in gone {
+            let _ = fs::remove_file(file_of(&dir, &w));
+        }
         tracing::info!("kept for when home is away: {} answers, {} links", st.items.len(), st.links.as_ref().map_or(0, |l| l.len()));
         Ok(Keep { dir, state: Mutex::new(st) })
     }
@@ -128,8 +200,7 @@ impl Keep {
     }
 
     fn path(&self, what: &str) -> PathBuf {
-        let k = hex::encode(Sha256::digest(what));
-        self.dir.join(&k[..2]).join(k)
+        file_of(&self.dir, what)
     }
 
     pub fn has(&self, what: &str) -> bool {
@@ -138,7 +209,7 @@ impl Keep {
 
     /// a file's copy known with this ETag, and not long ago
     pub fn knows(&self, what: &str, etag: &str) -> bool {
-        self.lock().items.get(what).is_some_and(|(at, e)| e == etag && at.elapsed().is_ok_and(|d| d < REFRESH))
+        self.lock().items.get(what).is_some_and(|i| i.etag == etag && i.at.elapsed().is_ok_and(|d| d < REFRESH))
     }
 
     pub async fn put(&self, what: &str, status: StatusCode, headers: &HeaderMap, body: &[u8], object: Option<(&str, &str, u64)>) {
@@ -168,11 +239,18 @@ impl Keep {
             let _ = tokio::fs::remove_file(&tmp).await;
             return;
         }
-        self.lock().items.insert(what.to_string(), (SystemTime::now(), object.map(|o| o.1.to_string()).unwrap_or_default()));
+        let gone = {
+            let mut st = self.lock();
+            st.add(what.to_string(), Item { at: SystemTime::now(), etag: object.map(|o| o.1.to_string()).unwrap_or_default(), size: body.len() as u64 + 1024 });
+            st.over(what.split(':').next().unwrap_or(""))
+        };
+        for w in gone {
+            let _ = tokio::fs::remove_file(self.path(&w)).await;
+        }
     }
 
     pub async fn get(&self, what: &str) -> Option<Kept> {
-        let at = self.lock().items.get(what)?.0;
+        let at = self.lock().items.get(what)?.at;
         let raw = tokio::fs::read(self.path(what)).await.ok()?;
         let (w, mut k) = parse(&raw)?;
         (w == what).then(|| {
@@ -181,8 +259,12 @@ impl Keep {
         })
     }
 
+    fn forgot(&self, what: &str) -> bool {
+        self.lock().take_out(what)
+    }
+
     pub async fn forget(&self, what: &str) {
-        if self.lock().items.remove(what).is_some() {
+        if self.forgot(what) {
             let _ = tokio::fs::remove_file(self.path(what)).await;
         }
     }
@@ -192,7 +274,7 @@ impl Keep {
             let mut st = self.lock();
             let gone: Vec<String> = st.items.keys().filter(|w| f(w)).cloned().collect();
             for w in &gone {
-                st.items.remove(w);
+                st.take_out(w);
             }
             gone
         };
@@ -269,6 +351,16 @@ mod tests {
         assert_eq!((k.link("Tok1"), k.link("Tok2"), k.link("Tok3")), (Some(true), Some(false), Some(false)));
         assert!(k.has("link:/s/Tok1/ls") && !k.has("file:/s/Tok2/raw/a.txt"));
         assert_eq!(Keep::open(dir.clone()).unwrap().link("Tok1"), Some(true));
+        // a visitor's names do not fill the disk
+        for i in 0..120 {
+            k.put(&format!("page2:h{i}.example"), StatusCode::OK, &h, b"page", None).await;
+        }
+        let n = |k: &Keep| k.lock().items.keys().filter(|w| w.starts_with("page2:")).count();
+        assert!(n(&k) <= 50 && k.has("page2:h119.example") && !k.has("page2:h0.example"));
+        assert!(!k.path("page2:h0.example").exists() && k.path("page2:h119.example").exists());
+        assert!(k.has("link:/s/Tok1/ls"), "of another kind: stays");
+        let k = Keep::open(dir.clone()).unwrap();
+        assert!(n(&k) <= 50 && k.has("page2:h119.example"));
         assert_eq!(token_of("/s/abc/raw/x"), Some("abc"));
         assert_eq!(token_of("/s/"), None);
         let _ = fs::remove_dir_all(&dir);

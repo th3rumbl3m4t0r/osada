@@ -107,7 +107,7 @@ rpms() {
         dnf -q -y install rpm-build systemd-rpm-macros >/dev/null
         mkdir -p /tmp/rb/SOURCES /work/$dir
         cp /work/osada-$VER.tar.gz /work/stalwart-x86_64-unknown-linux-gnu.tar.gz /tmp/rb/SOURCES/
-        rpmbuild -bb --quiet --define '_topdir /tmp/rb' --define 'ver $VER' --define 'rel $REL' /spec/osada.spec
+        rpmbuild -bb --quiet --define '_topdir /tmp/rb' --define 'ver $VER' --define 'rel $REL' --define 'craft_pin $(sed -n s/^PIN=//p "$SRC/deploy/craft/craft.lock")' /spec/osada.spec
         if [ $sw = 1 ]; then rpmbuild -bb --quiet --define '_topdir /tmp/rb' --define 'ver $STALWART' /spec/stalwart.spec; fi
         cp /tmp/rb/RPMS/x86_64/*.rpm /work/$dir/"
 }

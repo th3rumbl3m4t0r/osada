@@ -326,7 +326,16 @@ async function settingsPage() {
     phones.el,
     dav ? davWin(dav, again) : null,
     // Round 28: where documents open, for this browser
-    S.me.office ? win(tx('editing documents'), [
+    S.me.office || S.me.craft ? win(tx('editing documents'), [
+      // Round 62: Word's, Excel's and PowerPoint's own formats
+      S.me.craft && craftRuns() ? h('div', {}, h('p', { text: tx('Word, Excel and PowerPoint files (docx, xlsx, pptx):') }),
+        ...[['on', tx('in WordCraft, GridCraft and DeckCraft: several people at once, and without a connection too')],
+          ...(S.me.office ? [['off', tx('in LibreOffice, as all the other formats')]] : [['off', tx('only looked at, in osada\'s own view')]])].map(([v, label]) => {
+          const r = h('input', { type: 'radio', name: 'craft', value: v, checked: (localStorage.getItem('osada.craft') === 'off' ? 'off' : 'on') === v });
+          r.addEventListener('change', () => { if (r.checked) { localStorage.setItem('osada.craft', v); toast(tx('set for this browser')); } });
+          return h('label', { class: 'chk block' }, r, ' ', label);
+        }), S.me.office ? h('p', { text: tx('all other documents:') }) : null) : null,
+      ...(S.me.office ? [
       h('div', {}, ...[['office', tx('in the office: LibreOffice in the browser, everything it has, macros too (needs a big screen and 2 GB of memory)')],
         ['quick', tx('in the quick editors: light, for phones and small changes (odt, ods, odp, rtf; other formats become a copy)')]].map(([v, label]) => {
         const r = h('input', { type: 'radio', name: 'editor', value: v, checked: (localStorage.getItem('osada.editor') || 'office') === v });
@@ -343,7 +352,7 @@ async function settingsPage() {
         f.addEventListener('change', () => localStorage.setItem('osada.officeFirst', f.checked ? 'on' : 'off'));
         return h('div', {}, h('label', { class: 'chk block' }, c, ' ', tx('open LibreOffice behind a document\'s view, so that edit is at once (about 1 GB of memory while the view is open; computers only)')),
           h('label', { class: 'chk block' }, f, ' ', tx('open documents and spreadsheets in the office at once (else osada\'s page of them first)')));
-      })()]) : null,
+      })()] : [])]) : null,
     // Round 33: the width a csv's columns open with, for the person in every browser
     win(tx('csv files'), [field(tx('default column width'), colWidthSelect(S.me.prefs ? S.me.prefs.csv_col_width : undefined,
       v => setPref('csv_col_width', v).then(() => toast(tx('csv files open with this column width now'))).catch(fail))),

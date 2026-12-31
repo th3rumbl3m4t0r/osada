@@ -9,6 +9,14 @@ table lists every place: each node and each **other storage**, the roles it has 
 OUs' files it keeps, what it holds, its space, and whether the nightly backup covers it. A home
 or a group folder can be **moved** to another place, as a job.
 
+Links (symbolic links) on the disk are followed only while they stay inside the person's own home or
+the storage's folder. To put a folder from elsewhere on the machine into a home with a link, name
+that folder in osada's environment file and restart it; several are separated by `:`
+
+```
+OSADA_LINKS_TO=/srv/media:/srv/archive
+```
+
 ## Other storage
 
 Storage outside the cluster, for the cluster: **SFTP** servers and **S3** buckets, each with a

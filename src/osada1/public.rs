@@ -73,7 +73,7 @@ fn find(app: &App, token: &str) -> Res<Link> {
     // out of a group's folder (D-U29)
     let g = app.db.opt(|c| {
         c.query_row(
-            "SELECT id, group_id, path, is_dir, IFNULL(by_id, 0) FROM group_links WHERE token = ?1 AND (expires IS NULL OR expires > ?2)",
+            "SELECT id, group_id, path, is_dir, IFNULL(by_id, 0) FROM group_links s WHERE token = ?1 AND (expires IS NULL OR expires > ?2) AND (s.by_id IS NULL OR s.by_id NOT IN (SELECT id FROM users WHERE disabled = 1))",
             rusqlite::params![token, now()],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, bool>(3)?, r.get::<_, i64>(4)?)),
         )

@@ -1,0 +1,17 @@
+[package]
+name = "osada-sync"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "osada's live editing: a document's model as a Loro document, and the client of an osada room"
+publish = false
+
+[dependencies]
+loro = { version = "=1.21.2", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+log = "0.4"
+
+[lib]
+name = "osada_sync"

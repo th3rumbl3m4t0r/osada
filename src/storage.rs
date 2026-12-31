@@ -313,13 +313,23 @@ impl Storage {
     }
 }
 
+/// Whether the secret of `a` is for the server `b` names too: a kept password went to whatever
+/// server somebody typed in its place (Round 66).
+fn same_server(a: &Target, b: &Target) -> bool {
+    match (a, b) {
+        (Target::Sftp { host: h, port: p, username: u, .. }, Target::Sftp { host, port, username, .. }) => h == host && p == port && u == username,
+        (Target::S3 { endpoint: e, access_key: k, .. }, Target::S3 { endpoint, access_key, .. }) => e == endpoint && k == access_key,
+        _ => false,
+    }
+}
+
 /// `new` (from the page) over `old`: secret parts left empty keep the old
-/// ones of the same kind unless `clear`; a pinned host key stays while the
+/// ones, of the same server and login, unless `clear`; a pinned host key stays while the
 /// host and port do, unless `reset`.
 pub fn merged(mut new: Storage, old: Option<&Storage>, clear: bool, reset: bool) -> Storage {
     new.tidy();
-    let same_kind = old.is_some_and(|o| o.kind() == new.kind());
-    if let (Some(old), true, false) = (old, same_kind, clear) {
+    let same = old.is_some_and(|o| same_server(&o.target, &new.target));
+    if let (Some(old), true, false) = (old, same, clear) {
         let (n, o) = (&mut new.secret, &old.secret);
         for (nv, ov) in [(&mut n.password, &o.password), (&mut n.key, &o.key), (&mut n.passphrase, &o.passphrase), (&mut n.secret_key, &o.secret_key)] {
             if nv.is_empty() {
@@ -553,6 +563,8 @@ mod tests {
         }
         let m = merged(page, Some(&old), false, false);
         assert!(matches!(m.target, Target::Sftp { host_key: None, .. }));
+        // another server does not get this one's password (Round 66)
+        assert!(m.secret.password.is_empty());
         // another kind keeps nothing
         let m = merged(s3(), Some(&old), false, false);
         assert!(m.secret.password.is_empty());

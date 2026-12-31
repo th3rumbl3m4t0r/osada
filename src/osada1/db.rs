@@ -398,7 +398,7 @@ pub fn now() -> i64 {
 
 /// Shares, links and API keys follow their item when it is renamed or moved ...
 pub fn repath(c: &Connection, owner: i64, mount: Option<i64>, from: &str, to: &str) -> rusqlite::Result<()> {
-    for t in ["shares", "links", "api_keys"] {
+    for t in ["shares", "links", "api_keys", "fed_out"] {
         c.execute(
             &format!(
                 "UPDATE {t} SET path = ?1 || substr(path, length(?2) + 1)
@@ -411,9 +411,27 @@ pub fn repath(c: &Connection, owner: i64, mount: Option<i64>, from: &str, to: &s
     Ok(())
 }
 
+/// The same for what is shared out of a group's folder (Round 66).
+pub fn group_repath(c: &Connection, group: &str, from: &str, to: &str) -> rusqlite::Result<()> {
+    for t in ["group_shares", "group_links"] {
+        c.execute(
+            &format!("UPDATE OR REPLACE {t} SET path = ?1 || substr(path, length(?2) + 1) WHERE group_id = ?3 AND (path = ?2 OR substr(path, 1, length(?2) + 1) = ?2 || '/')"),
+            rusqlite::params![to, from, group],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn group_unshare(c: &Connection, group: &str, path: &str) -> rusqlite::Result<()> {
+    for t in ["group_shares", "group_links"] {
+        c.execute(&format!("DELETE FROM {t} WHERE group_id = ?1 AND (path = ?2 OR substr(path, 1, length(?2) + 1) = ?2 || '/')"), rusqlite::params![group, path])?;
+    }
+    Ok(())
+}
+
 /// ... and go away with it when it is deleted.
 pub fn unshare(c: &Connection, owner: i64, mount: Option<i64>, path: &str) -> rusqlite::Result<()> {
-    for t in ["shares", "links", "api_keys"] {
+    for t in ["shares", "links", "api_keys", "fed_out"] {
         c.execute(
             &format!(
                 "DELETE FROM {t} WHERE owner_id = ?1 AND IFNULL(mount_id, 0) = ?2

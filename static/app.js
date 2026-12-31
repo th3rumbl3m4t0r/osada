@@ -94,7 +94,36 @@ function homeState() {
   else el.hidden = true;
 }
 
+// a second factor or a key is added or taken off by who knows the password, not by whoever finds the
+// page open (Round 66): osada asks for it when the sign-in is not a new one
+function askPassword() {
+  return new Promise((done, no) => {
+    const pw = h('input', { type: 'password', autocomplete: 'current-password', required: true, id: 'confirm-password' });
+    const msg = h('div', { class: 'msg' });
+    let ok = false;
+    const go = async () => {
+      try { await api1('POST', '/api/account/confirm', { password: pw.value }); ok = true; m.close(); done(); }
+      catch (e) { msg.className = 'msg bad'; msg.textContent = e.message; pw.select(); }
+    };
+    const m = modal('your password', h('form', { class: 'stack', onsubmit: e => { e.preventDefault(); go(); } },
+      h('p', {}, 'This changes how you sign in. Give your password once more.'), pw, msg), [
+      h('button', { type: 'button', onclick: () => m.close() }, 'cancel'),
+      h('button', { type: 'button', class: 'primary', onclick: go }, 'go on'),
+    ], { onclose: () => { if (!ok) no(new Error('not changed: the password was not given')); } });
+    pw.focus();
+  });
+}
+
 async function api(method, path, body) {
+  try { return await api1(method, path, body); }
+  catch (e) {
+    if (e.message !== 'confirm your password first') throw e;
+    await askPassword();
+    return api1(method, path, body);
+  }
+}
+
+async function api1(method, path, body) {
   const opt = { method, headers: { 'x-shelf': '1' }, credentials: 'same-origin' };
   if (body !== undefined) {
     opt.headers['content-type'] = 'application/json';
@@ -443,7 +472,7 @@ function chatPage() {
         h('button', { type: 'button', onclick: chatNewRoom }, 'new room'),
         h('button', { type: 'button', onclick: chatNewDm }, 'message someone')),
       list));
-  $app.append(h('div', { class: 'chat' }, side, pane));
+  $app.append(h('div', { class: 'chat' + (chat.open ? ' in-room' : '') }, side, pane));
   chatDrawRooms();
   api('GET', '/api/chat/rooms').then(d => { chat.rooms = d.rooms; chatBadges(); chatDrawRooms(); }).catch(e => status(e.message, 'bad'));
   if (chat.open) chatOpen(chat.open, true);
@@ -468,15 +497,24 @@ function chatDrawRooms() {
     : r.last ? `${r.kind === 'dm' && r.last.author === me.user.id ? 'you: ' : r.kind === 'dm' ? '' : r.last.author_display + ': '}${r.last.text}` : (r.topic || 'no messages yet')))));
 }
 
+// on a phone the rooms and the open room take turns (app.css): the way back to the rooms
+const chatNarrow = window.matchMedia('(max-width: 800px)');
+
+function chatTitle(text) {
+  return [h('a', { class: 'chat-back', href: '/chat', 'aria-label': 'all rooms', title: 'all rooms', onclick: e => { e.preventDefault(); chat.data = null; go('/chat'); } }), text];
+}
+
 async function chatOpen(id, replace) {
   if (chat.open !== id || !replace) history[replace ? 'replaceState' : 'pushState'](null, '', chatUrl(id));
   chat.open = id;
   chat.items = []; chat.data = null;
+  const frame = document.querySelector('#app .chat');
+  if (frame) frame.classList.add('in-room');
   chatDrawRooms();
   chatDrawPane();
   let d;
   try { d = await api('GET', `/api/chat/rooms/${id}?limit=60`); } catch (e) {
-    if (chat.open === id) document.getElementById('chat-pane').replaceChildren(h('div', { class: 'titlebar' }, 'chat'), h('div', { class: 'body' }, h('p', { class: 'bad' }, e.message)));
+    if (chat.open === id) document.getElementById('chat-pane').replaceChildren(h('div', { class: 'titlebar' }, chatTitle('chat')), h('div', { class: 'body' }, h('p', { class: 'bad' }, e.message)));
     return;
   }
   if (chat.open !== id) return;
@@ -586,7 +624,7 @@ function chatDrawPane(keep) {
   const d = chat.data;
   if (!chat.open || !d) {
     pane.removeAttribute('data-room');
-    pane.replaceChildren(h('div', { class: 'titlebar' }, 'chat'), h('div', { class: 'body' },
+    pane.replaceChildren(h('div', { class: 'titlebar' }, chatTitle('chat')), h('div', { class: 'body' },
       h('p', { class: 'dim' }, chat.open ? 'loading…' : 'Pick a room at the left, make one, or message someone.')));
     return;
   }
@@ -611,9 +649,10 @@ function chatDrawPane(keep) {
         h('div', { class: 'chat-compose' }, pick,
           h('button', { type: 'button', class: 'attach', title: `a picture or a file (up to ${chatSize(CHAT_FILE_MAX)} kept with the room; bigger ones go to your files, shared with the room)`, onclick: () => pick.click() }, 'attach'),
           ta, h('button', { type: 'button', class: 'primary', onclick: () => chatSend(ta) }, 'send'))));
-    if (!keep) ta.focus();
+    // not on a phone: its keyboard would cover the messages
+    if (!keep && !chatNarrow.matches) ta.focus();
   }
-  document.getElementById('chat-title').textContent = d.kind === 'dm' ? `@ ${d.name}` : `# ${d.name}`;
+  document.getElementById('chat-title').replaceChildren(...chatTitle(d.kind === 'dm' ? `@ ${d.name}` : `# ${d.name}`));
   document.getElementById('chat-compose').placeholder = d.kind === 'dm' ? `message ${d.name}` : `message # ${d.name}`;
   const people = h('a', { class: 'people', onclick: chatPeople, title: 'who is in the room' }, `${d.members.length} ${d.members.length === 1 ? 'person' : 'people'}`);
   document.getElementById('chat-head').replaceChildren(
@@ -1031,8 +1070,12 @@ function accountPage() {
     const f = new FormData(pw);
     if (f.get('new') !== f.get('again')) { pwMsg.className = 'msg bad'; pwMsg.textContent = 'the new passwords differ'; return; }
     try {
-      await api('POST', '/api/account/password', { old: f.get('old'), new: f.get('new') });
-      pwMsg.className = 'msg ok'; pwMsg.textContent = 'changed'; pw.reset();
+      const r = await api('POST', '/api/account/password', { old: f.get('old'), new: f.get('new') });
+      const k = r.kept || {};
+      const stay = [k.devices && `${k.devices} app password${k.devices > 1 ? 's' : ''} of programs and devices`, k.api_keys && `${k.api_keys} API key${k.api_keys > 1 ? 's' : ''}`].filter(Boolean);
+      pwMsg.className = 'msg ok';
+      pwMsg.textContent = 'changed; you are signed out everywhere else.' + (stay.length ? ` Still good: ${stay.join(' and ')}. If somebody else knew your password, look through them too.` : '');
+      pw.reset();
     } catch (err) { pwMsg.className = 'msg bad'; pwMsg.textContent = err.message; }
   } },
     h('label', { class: 'lbl' }, 'current password'), h('input', { name: 'old', type: 'password', autocomplete: 'current-password', required: true }),
@@ -2491,7 +2534,7 @@ function dnsTab() {
       id: 'dns', rows: v.rows.map((r, i) => ({ ...r, i })), sort: 'state', empty: 'nothing to check',
       columns: [
         { key: 'state', label: 'state', type: 'enum', options: ['ok', 'missing', 'differs', 'error'], cell: r => h('span', { class: r.state === 'ok' ? 'ok' : 'bad' }, r.state) },
-        { key: 'name', label: 'name' }, { key: 'rtype', label: 'type', type: 'enum', options: ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'SRV', 'CAA', 'NS'] },
+        { key: 'name', label: 'name' }, { key: 'rtype', label: 'type', type: 'enum', options: ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'SRV', 'TLSA', 'CAA', 'NS'] },
         { key: 'value', label: 'wanted', cell: r => h('span', { class: 'cut', title: r.value }, r.value) },
         { key: 'found', label: 'found', value: r => (r.found || []).join(' '), cell: r => h('span', { class: 'cut', title: (r.found || []).join('\n') }, (r.found || []).join(', ') || '—') },
         { key: 'why', label: 'for' },
@@ -2730,7 +2773,7 @@ function mailboxCard(a, after) {
     a.pending ? h('p', { class: 'warn' }, 'Not in Stalwart yet: osada makes it within a minute (sync now on the mail tab does it at once).') : h('p', { class: 'dim' }, `It uses ${fmtBytes(a.used || 0)}${a.disabled && !off ? '; off while the account is disabled' : ''}.`),
     mailInstances.length > 1 ? h('p', { class: 'dim' }, `On the mail instance ${(a.mailbox && a.mailbox.instance) || mailInstance || '?'}.`) : null,
     h('label', {}, 'address (changing it renames the account in Stalwart; its mail stays)'), addr,
-    h('label', {}, 'other addresses, one a line: name@domain, or *@domain for every address of the domain no mailbox has (its catch-all)'), others,
+    h('label', {}, 'other addresses, one a line: name@domain, or *@domain for every address of the domain no mailbox has (its catch-all: mail to them comes here, and it can send as any of them)'), others,
     known ? null : h('p', { class: 'dim' }, 'osada takes this mailbox\'s other addresses and catch-alls from Stalwart at the next sync; then they can be changed here.'),
     h('label', { class: 'row' }, 'size ', size, ' GB (empty or 0: no limit)'));
   const m = modal(`mailbox ${a.email} (${a.user.name})`, body, [

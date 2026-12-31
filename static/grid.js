@@ -37,7 +37,7 @@ function LS(key, value) {
 export function modal(title, body, buttons, opts) {
   opts = opts || {};
   const ovl = el('div', { id: 'ovl' });
-  const close = () => ovl.remove();
+  const close = () => { ovl.remove(); if (opts.onclose) opts.onclose(); };
   const box = el('div', { class: 'modal' + (opts.cls ? ' ' + opts.cls : '') },
     el('div', { class: 'mhead' }, el('span', { class: 'grip' }, '::'), title, el('span', { class: 'x', onclick: close }, '✕')),
     el('div', { class: 'mbody' }, body),

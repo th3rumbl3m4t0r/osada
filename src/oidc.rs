@@ -61,6 +61,10 @@ const PENDING_SECS: u64 = 600;
 const ACCESS_SECS: u64 = 3600;
 const REFRESH_SECS: u64 = 30 * 86400;
 const MAX_HELD: usize = 10_000;
+/// Of one visitor's network.
+const MAX_MINE: usize = 50;
+/// The longest parameters of a sign-in, all together (they are held till it is done).
+const MAX_ASKED: usize = 8 << 10;
 const SCOPES: &[&str] = &["openid", "profile", "email", "offline_access"];
 
 fn now() -> u64 {
@@ -87,6 +91,17 @@ pub struct AuthReq {
     pub request: Option<String>,
     pub request_uri: Option<String>,
     pub login_hint: Option<String>,
+}
+
+impl AuthReq {
+    /// How long its parameters are, all together.
+    fn len(&self) -> usize {
+        [&self.response_type, &self.client_id, &self.redirect_uri, &self.scope, &self.state, &self.nonce, &self.code_challenge, &self.code_challenge_method, &self.prompt, &self.max_age, &self.response_mode, &self.request, &self.request_uri, &self.login_hint]
+            .into_iter()
+            .flatten()
+            .map(String::len)
+            .sum()
+    }
 }
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]
@@ -117,6 +132,8 @@ struct Pending {
     req: AuthReq,
     since: u64,
     relogin: bool,
+    /// the network it was asked from (limiter.rs)
+    from: String,
 }
 
 #[derive(Default)]
@@ -191,6 +208,12 @@ impl Provider {
         let t = now();
         let mut m = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         m.retain(|_, x| t - x.since < PENDING_SECS);
+        // one visitor holds at most MAX_MINE: the oldest goes for a new one (Round 66)
+        if m.values().filter(|x| x.from == p.from).count() >= MAX_MINE {
+            if let Some(k) = m.iter().filter(|(_, x)| x.from == p.from).min_by_key(|(_, x)| x.since).map(|(k, _)| k.clone()) {
+                m.remove(&k);
+            }
+        }
         if m.len() >= MAX_HELD {
             return None;
         }
@@ -201,7 +224,10 @@ impl Provider {
 
     /// The authorization endpoint, for whoever is signed in at this node (`session`: the user and
     /// when the session started, ms).
-    pub fn authorize(&self, node: &Node, iss: &str, req: AuthReq, session: Option<(User, u64)>) -> Outcome {
+    pub fn authorize(&self, node: &Node, iss: &str, req: AuthReq, session: Option<(User, u64)>, from: &str) -> Outcome {
+        if req.len() > MAX_ASKED {
+            return Outcome::Error("a sign-in's parameters are too long".into());
+        }
         let st = node.cluster_state();
         let name = req.client_id.clone().unwrap_or_default();
         let Some(client) = st.oidc_clients.get(&name) else { return Outcome::Error("no program with this client_id".into()) };
@@ -244,7 +270,7 @@ impl Provider {
         match session {
             Some((user, at)) if !relogin => self.finish(node, iss, &req, &uri, &user, at / 1000),
             _ if prompt.contains(&"none") => fail("login_required", "not signed in"),
-            _ => match self.hold_pending(Pending { req: req.clone(), since: t, relogin }) {
+            _ => match self.hold_pending(Pending { req: req.clone(), since: t, relogin, from: from.to_string() }) {
                 Some(id) => Outcome::Login { id, client: name, hint: req.login_hint.clone() },
                 None => fail("temporarily_unavailable", "too many sign-ins at once"),
             },

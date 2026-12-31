@@ -2,7 +2,9 @@
    at home does not answer. util.js registers it (https, or this machine).
    - /static/ files by version, for good: every file the newest page names is fetched in the
      background when that page comes; versions no kept page names are dropped.
-   - The pages (the app's, a link's: the same for every address of their kind) and the JSON
+   - /craft/<pin>/: the office editors' programs, by version as well: those of the newest version,
+     each when it was opened once.
+   - The pages (the app's, a link's, the office editors': the same for every address of their kind) and the JSON
      answers to GETs: home first, the last good answer kept. A page home is slow with (past WAIT)
      comes from the copy unmarked: it is the same page, and its own requests find out about home.
      Slow JSON is waited for (folder sizes, backups over SFTP take their time).
@@ -14,7 +16,7 @@
 'use strict';
 
 const V = 1;
-const STATIC = 'osada-static-' + V, PAGES = 'osada-pages-' + V, JSONS = 'osada-json-' + V, FILES = 'osada-files-' + V;
+const STATIC = 'osada-static-' + V, PAGES = 'osada-pages-' + V, CRAFT = 'osada-craft-' + V, JSONS = 'osada-json-' + V, FILES = 'osada-files-' + V;
 const FILES_MAX = 1 << 30, FILE_MAX = 256 << 20;
 // a range of a small file (music) gets the whole file fetched aside, for next time
 const ASIDE_MAX = 32 << 20;
@@ -23,7 +25,7 @@ const WAIT = 6000;
 self.addEventListener('install', () => self.skipWaiting());
 
 self.addEventListener('activate', e => e.waitUntil((async () => {
-  for (const k of await caches.keys()) if (k.startsWith('osada-') && ![STATIC, PAGES, JSONS, FILES].includes(k)) await caches.delete(k);
+  for (const k of await caches.keys()) if (k.startsWith('osada-') && ![STATIC, PAGES, CRAFT, JSONS, FILES].includes(k)) await caches.delete(k);
   await self.clients.claim();
   // the pages open now came before this worker: keep theirs, and whose they are
   const done = new Set();
@@ -60,6 +62,9 @@ function classify(req, url) {
   // Round 49b: nor chat (osada 0.2's; its long poll /api/chat/wait did the same, page after page)
   if (/^\/(signin|account|admin|static2|web)(\/|$)|^\/api\/(signin|signout|account|admin|live|rendition|chat)(\/|$)/.test(p)) return null;
   if (p === '/api/kept') return 'kept';
+  if (/^\/craft\/[^/]+\/[^/]+\/./.test(p)) return 'craft';
+  // (what people in one document tell each other)
+  if (p.startsWith('/api/room/')) return null;
   if (p.startsWith('/static/')) return url.searchParams.has('v') ? 'static' : null;
   const pub = /^\/s\/[^/]+\/(ls|info|md|raw)(\/|$)/.exec(p);
   if (pub) return pub[1] === 'raw' ? 'file' : 'json';
@@ -67,12 +72,13 @@ function classify(req, url) {
   // the phone sync, API keys and backups are not for a page; an export is made fresh, not kept
   if (p.startsWith('/api/')) return /^\/api\/(sync|v1|snap)(\/|$)|^\/api\/wiki\/[^/]+\/export$/.test(p) ? null : 'json';
   if (req.mode !== 'navigate' || /^\/(oidc|\.well-known)\//.test(p) || p === '/sw.js' || p === '/favicon.ico') return null;
-  return p.startsWith('/s/') ? 'page:public' : 'page:app';
+  return p.startsWith('/s/') ? 'page:public' : p === '/craft/open' ? 'page:craft' : 'page:app';
 }
 
 async function answer(e, req, url, kind) {
   if (kind === 'kept') return kept();
   if (kind === 'static') return fromStatic(e, req, url);
+  if (kind === 'craft') return fromCraft(e, req, url);
   if (kind === 'file') return file(e, req, url);
   return homeFirst(e, req, url, kind);
 }
@@ -101,6 +107,22 @@ async function fromStatic(e, req, url) {
   if (hit) return hit;
   const r = await fetch(req);
   if (r.status === 200 && !away(r)) e.waitUntil(caches.open(STATIC).then(c => c.put(key, r.clone())).catch(() => {}));
+  return r;
+}
+
+/* ---- /craft/: the same, of the newest version only (some tens of megabytes each) ---- */
+async function fromCraft(e, req, url) {
+  const key = url.pathname, hit = await at(CRAFT, key);
+  if (hit) return hit;
+  const r = await fetch(req);
+  if (r.status === 200 && !away(r)) {
+    const copy = r.clone(), pin = key.split('/')[2];
+    e.waitUntil((async () => {
+      const c = await caches.open(CRAFT);
+      for (const q of await c.keys()) if (keyOf(q).split('/')[2] !== pin) await c.delete(q);
+      await c.put(key, copy);
+    })().catch(() => {}));
+  }
   return r;
 }
 
@@ -151,7 +173,7 @@ async function keepPage(kind, r) {
   const c = await caches.open(STATIC);
   // what a kept page names stays
   const want = new Set();
-  for (const k of ['app', 'public']) {
+  for (const k of ['app', 'public', 'craft']) {
     const pg = k === kind ? html : await at(PAGES, '/__page/' + k).then(x => (x ? x.text() : ''));
     for (const u of assetsOf(pg)) want.add(u);
   }
@@ -287,6 +309,8 @@ async function forgetFiles() {
   IDX = null;
 }
 async function forget() {
+  // (app.js asked about documents changed here that osada has not got yet)
+  indexedDB.deleteDatabase('osada-craft');
   await forgetFiles();
   await (await caches.open(PAGES)).delete('/__user');
 }

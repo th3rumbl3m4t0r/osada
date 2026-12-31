@@ -68,6 +68,11 @@ enum Tok {
     Id(String),
 }
 
+/// A regular expression somebody typed: 1 MiB at most (a query may hold hundreds).
+fn regex_of(src: &str) -> Result<Regex, regex::Error> {
+    regex::RegexBuilder::new(src).size_limit(1 << 20).dfa_size_limit(1 << 20).build()
+}
+
 fn token_re() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
@@ -175,6 +180,17 @@ pub const AGGS: [&str; 20] = [
     "count", "dc", "count_distinct", "sum", "avg", "min", "max", "median", "values", "earliest", "latest", "first", "last",
     "percentile", "p50", "p90", "p95", "p99", "stdev", "range",
 ];
+
+/// The SQL an expression may come to (bytes), what an answer may hold, and the longest text a
+/// query may make.
+const MAX_SQL: usize = 200_000;
+/// What a whole query may come to once SQLite puts each field's expression where it is used, and
+/// how many selects it may nest.
+const MAX_WORK: usize = 50_000;
+const MAX_STAGES: usize = 100;
+const MAX_ANSWER: usize = 64 << 20;
+const MAX_TEXT: usize = 4 << 20;
+const TOO_BIG: &str = "the query is too big";
 
 struct Parser {
     t: Vec<Tok>,
@@ -571,6 +587,9 @@ pub struct Range {
 
 struct Compiler<'a> {
     schemas: &'a Schemas,
+    /// How many terms each field made by `alter` stands for, and all of them so far.
+    weights: BTreeMap<String, usize>,
+    spent: usize,
     params: Vec<SqlValue>,
     range: Range,
 }
@@ -688,7 +707,27 @@ impl Compiler<'_> {
         }
     }
 
+    /// What `sql` stands for. SQLite flattens nested selects: a field made by `alter` is replaced by
+    /// its expression wherever it is used, so `b = concat(a, a), c = concat(b, b), …` doubles at
+    /// every step, and 40 of them took all the memory of the node (Round 66).
+    fn weigh(&mut self, sql: &str) -> Res<usize> {
+        let w = sql.split('"').skip(1).step_by(2).map(|n| self.weights.get(n).copied().unwrap_or(1)).fold(1 + sql.len() / 32, usize::saturating_add);
+        self.spent = self.spent.saturating_add(w);
+        if self.spent > MAX_WORK { Err(TOO_BIG.into()) } else { Ok(w) }
+    }
+
+    /// An expression as SQL. Some name their argument twice (`empty`, `range`, `insubnet` with
+    /// several subnets), so nested ones double at every level: past `MAX_SQL` it is refused
+    /// (Round 66: 40 brackets were enough to take all the memory).
     fn ex(&mut self, e: &Expr, cols: &[String], agg: bool) -> Res<String> {
+        let s = self.ex_of(e, cols, agg)?;
+        if s.len() > MAX_SQL {
+            return Err(TOO_BIG.into());
+        }
+        Ok(s)
+    }
+
+    fn ex_of(&mut self, e: &Expr, cols: &[String], agg: bool) -> Res<String> {
         Ok(match e {
             Expr::Lit(l) => self.lit(l),
             Expr::Dur(ms) => ms.to_string(),
@@ -707,6 +746,9 @@ impl Compiler<'_> {
             }
             Expr::Subnet(a, nets) => {
                 let a = self.ex(a, cols, agg)?;
+                if a.len().saturating_mul(nets.len()) > MAX_SQL {
+                    return Err(TOO_BIG.into());
+                }
                 let mut parts = Vec::new();
                 for x in nets {
                     match x {
@@ -740,7 +782,7 @@ impl Compiler<'_> {
                     _ => {
                         if op == "~" {
                             if let Expr::Lit(Lit::Str(re)) = &**b {
-                                Regex::new(re).map_err(|e| format!("regex {re:?}: {e}"))?;
+                                regex_of(re).map_err(|e| format!("regex {re:?}: {e}"))?;
                             }
                         }
                         self.ex(b, cols, agg)?
@@ -846,13 +888,13 @@ impl Compiler<'_> {
             "floor" | "ceil" => format!("ql_{name}({})", a(self, 0)?),
             "replace" => {
                 if let Some(Expr::Lit(Lit::Str(re))) = args.get(1) {
-                    Regex::new(re).map_err(|e| format!("regex {re:?}: {e}"))?;
+                    regex_of(re).map_err(|e| format!("regex {re:?}: {e}"))?;
                 }
                 format!("ql_replace({}, {}, {})", a(self, 0)?, a(self, 1)?, a(self, 2)?)
             }
             "extract" => {
                 if let Some(Expr::Lit(Lit::Str(re))) = args.get(1) {
-                    Regex::new(re).map_err(|e| format!("regex {re:?}: {e}"))?;
+                    regex_of(re).map_err(|e| format!("regex {re:?}: {e}"))?;
                 }
                 format!("ql_extract({}, {})", a(self, 0)?, a(self, 1)?)
             }
@@ -938,11 +980,16 @@ impl Compiler<'_> {
         let (mut sql, mut cols, rest) = self.base(stages)?;
         let (mut kind, mut ordered, mut limited) = (Kind::Events, false, false);
         let list = |cols: &[String]| cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
+        let nested = rest.iter().map(|s| if let Stage::Alter(i) = s { i.len() } else { 1 }).sum::<usize>();
+        if nested > MAX_STAGES {
+            return Err(format!("the query has too many stages (at most {MAX_STAGES})"));
+        }
         for st in rest {
             match st {
                 Stage::Dataset(_) => return Err("dataset comes first".into()),
                 Stage::Filter(e) => {
                     let c = self.ex(&e, &cols, false)?;
+                    self.weigh(&c)?;
                     sql = format!("SELECT * FROM ({sql}) WHERE {c}");
                 }
                 Stage::Search(s) => {
@@ -957,6 +1004,7 @@ impl Compiler<'_> {
                     for f in &fs {
                         sel.push(self.field(f, &cols)?);
                     }
+                    self.weigh(&sel.join(", "))?;
                     sql = format!("SELECT {} FROM ({sql})", sel.join(", "));
                     cols = fs;
                 }
@@ -966,6 +1014,8 @@ impl Compiler<'_> {
                             return Err(format!("not a name for a field: {n:?}"));
                         }
                         let x = self.ex(&e, &cols, false)?;
+                        let w = self.weigh(&x)?;
+                        self.weights.insert(n.clone(), w);
                         let sel: Vec<String> = cols.iter().map(|c| if *c == n { format!("{x} AS {}", q(c)) } else { q(c) }).collect();
                         if cols.contains(&n) {
                             sql = format!("SELECT {} FROM ({sql})", sel.join(", "));
@@ -1008,6 +1058,10 @@ impl Compiler<'_> {
                         sel.push(format!("{x} AS {}", q(&n)));
                         out.push(n);
                     }
+                    self.weigh(&sel.join(", "))?;
+                    self.weigh(&grp.join(", "))?;
+                    // (what is grouped is not flattened: its fields are fields again)
+                    self.weights.clear();
                     let mut dup = out.clone();
                     dup.sort();
                     dup.dedup();
@@ -1032,6 +1086,8 @@ impl Compiler<'_> {
                         b.push(self.field(x, &cols)?);
                     }
                     let grp = b.iter().cloned().chain(std::iter::once(f.clone())).collect::<Vec<_>>().join(", ");
+                    self.weigh(&format!("{grp}, {grp}"))?;
+                    self.weights.clear();
                     let part = if b.is_empty() { String::new() } else { format!("PARTITION BY {} ", b.join(", ")) };
                     let mut outc = by.clone();
                     outc.push(field.clone());
@@ -1052,6 +1108,7 @@ impl Compiler<'_> {
                     for f in &fs {
                         keys.push(self.field(f, &cols)?);
                     }
+                    self.weigh(&keys.join(", "))?;
                     let order = if cols.iter().any(|c| c == "_time") { "ORDER BY \"_time\" DESC" } else { "" };
                     sql = format!("SELECT {} FROM (SELECT *, row_number() OVER (PARTITION BY {} {order}) AS \"__rn\" FROM ({sql})) WHERE \"__rn\" = 1", list(&cols), keys.join(", "));
                 }
@@ -1060,6 +1117,7 @@ impl Compiler<'_> {
                     for (f, desc) in &items {
                         o.push(format!("{} {}", self.field(f, &cols)?, if *desc { "DESC" } else { "ASC" }));
                     }
+                    self.weigh(&o.join(", "))?;
                     sql = format!("SELECT * FROM ({sql}) ORDER BY {}", o.join(", "));
                     ordered = true;
                 }
@@ -1094,7 +1152,7 @@ pub fn auto_span(from: i64, to: i64) -> i64 {
 /// rows of a table) unless the query limits them itself.
 pub fn compile(text: &str, schemas: &Schemas, range: Range, default_limit: usize) -> Res<Compiled> {
     let stages = parse(text)?;
-    let mut c = Compiler { schemas, params: Vec::new(), range };
+    let mut c = Compiler { schemas, weights: BTreeMap::new(), spent: 0, params: Vec::new(), range };
     let (mut sql, cols, kind, ordered, limited) = c.pipeline(stages)?;
     if kind == Kind::Events && !ordered && cols.iter().any(|x| x == "_time") {
         sql = format!("SELECT * FROM ({sql}) ORDER BY \"_time\" DESC");
@@ -1134,7 +1192,7 @@ fn num(v: ValueRef<'_>) -> Option<f64> {
 }
 
 fn re_of(ctx: &Context<'_>, i: usize) -> rusqlite::Result<std::sync::Arc<Regex>> {
-    ctx.get_or_create_aux(i as i32, |v| -> Result<Regex, String> { Regex::new(&text(v).unwrap_or_default()).map_err(|e| e.to_string()) })
+    ctx.get_or_create_aux(i as i32, |v| -> Result<Regex, String> { regex_of(&text(v).unwrap_or_default()).map_err(|e| e.to_string()) })
 }
 
 fn json_of(v: ValueRef<'_>) -> Value {
@@ -1240,6 +1298,7 @@ impl Aggregate<Option<(i64, SqlValue)>, Option<SqlValue>> for ByTime {
 
 /// The functions the compiled SQL calls; on every connection that runs queries.
 pub fn register(conn: &Connection) -> rusqlite::Result<()> {
+    conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, MAX_TEXT as i32)?;
     let f = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
     conn.create_scalar_function("ql_contains", 2, f, |ctx| {
         Ok(match (text(ctx.get_raw(0)), text(ctx.get_raw(1))) {
@@ -1256,7 +1315,12 @@ pub fn register(conn: &Connection) -> rusqlite::Result<()> {
     conn.create_scalar_function("ql_replace", 3, f, |ctx| {
         let re = re_of(ctx, 1)?;
         let with = text(ctx.get_raw(2)).unwrap_or_default();
-        Ok(text(ctx.get_raw(0)).map(|s| re.replace_all(&s, with.as_str()).into_owned()))
+        let Some(s) = text(ctx.get_raw(0)) else { return Ok(None) };
+        // what it can come to at most: every match replaced, `$0` in it the match each time
+        if with.len().saturating_mul(s.len() + re.find_iter(&s).count()) > 16 * MAX_TEXT {
+            return Err(rusqlite::Error::UserFunctionError("replace(): the text it makes is too long".into()));
+        }
+        Ok(Some(re.replace_all(&s, with.as_str()).into_owned()))
     })?;
     conn.create_scalar_function("ql_extract", 2, f, |ctx| {
         let re = re_of(ctx, 1)?;
@@ -1303,8 +1367,14 @@ pub fn run(conn: &Connection, c: &Compiled, max: std::time::Duration) -> Res<Vec
         let n = st.column_count();
         let mut rows = st.query(rusqlite::params_from_iter(c.params.iter()))?;
         let mut out = Vec::new();
+        let mut held = 0;
         while let Some(r) = rows.next()? {
-            out.push((0..n).map(|i| r.get_ref(i).map(json_of).unwrap_or(Value::Null)).collect());
+            let row: Vec<Value> = (0..n).map(|i| r.get_ref(i).map(json_of).unwrap_or(Value::Null)).collect();
+            held += row.iter().map(|v| 32 + v.as_str().map_or(0, str::len)).sum::<usize>();
+            if held > MAX_ANSWER {
+                return Err(rusqlite::Error::UserFunctionError("the answer is too big: ask for fewer fields or lines".into()));
+            }
+            out.push(row);
         }
         Ok(out)
     })();
@@ -1380,6 +1450,40 @@ mod tests {
         assert_eq!(parse_time("2026-11-17T06:00:00.250Z").unwrap() - parse_time("2026-11-17T06:00:00Z").unwrap(), 250);
         assert_eq!(parse_time("2026-11-17T06:00:00Z"), Some(1_794_895_200_000));
         assert!(parse_time("2026-13-01").is_none() && parse_time("nope").is_none());
+    }
+
+    /// Round 66: what would take the memory of the node is refused, quickly.
+    #[test]
+    fn nothing_explodes() {
+        let nest = |f: &dyn Fn(String) -> String, n: usize| (0..n).fold("path".to_string(), |x, _| f(x));
+        let t = std::time::Instant::now();
+        for q in [
+            format!("dataset = http | filter {}", nest(&|x| format!("empty({x})"), 200)),
+            format!("dataset = http | filter {}", nest(&|x| format!("({x} insubnet (client, client, client, client))"), 60)),
+        ] {
+            assert_eq!(compile(&q, &schemas(), rng(), 10).err().as_deref(), Some(TOO_BIG), "{q}");
+        }
+        let step = |i: usize, f: &str| {
+            let p = if i == 0 { "path".into() } else { format!("a{}", i - 1) };
+            format!("a{i} = {}", f.replace('@', &p))
+        };
+        for (n, f) in [(40, "concat(@, @)"), (40, "if(@ = 1, @, 2)"), (99, "@ + @"), (12, "coalesce(@, @, @, @, @, @, @, @)")] {
+            let alter = (0..n).map(|i| step(i, f)).collect::<Vec<_>>().join(", ");
+            let q = format!("dataset = http | alter {alter} | fields a{}", n - 1);
+            assert_eq!(compile(&q, &schemas(), rng(), 10).err().as_deref(), Some(TOO_BIG), "{q}");
+        }
+        // the same field over itself; many stages; what is left of them is small enough to run
+        assert_eq!(compile(&format!("dataset = http | alter {}", ["path = concat(path, path)"; 40].join(", ")), &schemas(), rng(), 10).err().as_deref(), Some(TOO_BIG));
+        assert!(compile(&format!("dataset in (http, auth) {}", "| filter status > 1 ".repeat(101)), &schemas(), rng(), 10).unwrap_err().contains("too many stages"));
+        let (_, r) = rows(&format!("dataset in (http, auth) {} | stats count() as n", "| filter status > 1 ".repeat(98)));
+        assert_eq!(r[0][0], 6);
+        let (_, r) = rows(&format!("dataset = http | alter {} | fields a9 | limit 1", (0..10).map(|i| step(i, "@ + @")).collect::<Vec<_>>().join(", ")));
+        assert_eq!(r.len(), 1);
+        // long texts, made one inside the other
+        let grow = (0..6).fold("concat(path, path, path, path, path, path, path, path)".to_string(), |x, _| format!("replace({x}, \".\", \"$0$0$0$0$0$0$0$0$0$0$0$0$0$0$0$0\")"));
+        let c = compile(&format!("dataset = http | alter a = {grow} | fields a"), &schemas(), rng(), 10).unwrap();
+        assert!(run(&db(), &c, std::time::Duration::from_secs(5)).is_err());
+        assert!(t.elapsed().as_secs() < 5);
     }
 
     #[test]

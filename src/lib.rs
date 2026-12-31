@@ -2,6 +2,9 @@
 //! (§5.2 and so on) point there.
 
 pub mod acme;
+pub mod asowner;
+pub mod beneath;
+pub mod limiter;
 pub mod audit;
 pub mod chat;
 pub mod cluster;
@@ -31,6 +34,7 @@ pub mod nodeinfo;
 pub mod passthrough;
 pub mod pieces;
 pub mod groups;
+pub mod hostcookie;
 pub mod pki;
 pub mod pqkx;
 pub mod pqpki;
@@ -42,6 +46,7 @@ pub mod repl;
 pub mod osada1;
 pub mod overlay;
 pub mod signin;
+pub mod serve;
 pub mod sites;
 pub mod spread;
 pub mod storage;

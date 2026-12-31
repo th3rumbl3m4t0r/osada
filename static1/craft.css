@@ -1,0 +1,32 @@
+/* osada's page around a Craft editor (Round 62): osada's header and status bar, the editor in
+   between; as the page around LibreOffice (web/zetaoffice) looks. */
+body.craft #topbar { height: 38px; box-sizing: border-box; overflow: visible; }
+body.craft footer.statusbar { height: 24px; box-sizing: border-box; }
+#topbar .doc { color: var(--fg); font-weight: bold; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40vw; }
+.stage { position: relative; flex: 1; min-height: 0; background: var(--bg); border-top: 1px solid var(--border); overflow: hidden; }
+.stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; outline: none; touch-action: none; }
+.stage canvas.hid { visibility: hidden; }
+.statusbar .mark { color: var(--warn); white-space: nowrap; }
+.statusbar .mark.bad, #msg.bad { color: var(--danger); }
+#msg { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+#msg.warn { color: var(--warn); }
+
+#opening { position: absolute; inset: 0; z-index: 3; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 20px; text-align: center; color: var(--fg-dim); background: var(--bg); }
+#opening .bad { color: var(--danger); }
+#opening-act { display: flex; gap: 8px; }
+.spinner { width: 46px; height: 46px; border: 6px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: craft-spin 1.4s linear infinite; }
+@keyframes craft-spin { to { transform: rotate(360deg); } }
+
+/* who has it open: the number, the list on hover; each with the colour of their caret */
+.present { position: relative; display: inline-flex; align-items: center; gap: 4px; padding: 0 6px; border: 1px solid var(--accent); color: var(--accent); font-size: 11px; cursor: default; white-space: nowrap; }
+.present .present-list { display: none; position: absolute; top: calc(100% + 2px); left: 0; z-index: 150; min-width: 240px; color: var(--fg); }
+.present:hover .present-list, .present:focus-within .present-list { display: block; }
+.present-list .body { padding: 4px 8px; }
+.present-list .who { display: flex; gap: 8px; justify-content: space-between; padding: 2px 0; white-space: nowrap; }
+.present-list .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; background: var(--fg-dim); }
+
+.craft-menu { min-width: 220px; }
+.craft-menu button { display: block; width: 100%; text-align: left; border: 0; background: none; color: var(--fg); padding: 5px 12px; font: inherit; cursor: pointer; }
+.craft-menu button:hover:not(:disabled), .craft-menu button:focus { background: var(--accent-soft); }
+.craft-menu hr { border: 0; border-top: 1px solid var(--border); margin: 3px 0; }
+@media (max-width: 760px) { #topbar .doc { max-width: 30vw; } body.craft [data-x11-controls] { display: none; } }

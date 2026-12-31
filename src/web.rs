@@ -79,6 +79,11 @@ struct Asset {
 pub trait Hooks: Send + Sync {
     /// A user's password was set (by them or an administrator).
     fn password_set(&self, user: &str, password: &str);
+    /// What of the user's works without a sign-in, and goes on after a new password (Round 66):
+    /// `{"devices": n, "api_keys": n}`.
+    fn own_keys(&self, _user: &str) -> Value {
+        Value::Null
+    }
     /// Users' mail addresses (user id, address), as the mail server's sync gave them (D-U38).
     fn mail_users(&self) -> Vec<(String, String)> {
         Vec::new()
@@ -132,41 +137,8 @@ struct App {
     opts: Options,
     index: String,
     assets: BTreeMap<String, Asset>,
-    limiter: Limiter,
+    limiter: &'static crate::limiter::Limiter,
     oidc: crate::oidc::Provider,
-}
-
-/// Failed sign-ins in the last quarter hour: per name and address (a
-/// stranger cannot lock someone out from everywhere), and per address.
-#[derive(Default)]
-struct Limiter(std::sync::Mutex<std::collections::HashMap<String, (u32, std::time::Instant)>>);
-
-const WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
-const FAILS_PER_NAME: u32 = 10;
-const FAILS_PER_ADDR: u32 = 50;
-
-impl Limiter {
-    fn keys(name: &str, ip: IpAddr) -> [(String, u32); 2] {
-        [(format!("{name}@{ip}"), FAILS_PER_NAME), (ip.to_string(), FAILS_PER_ADDR)]
-    }
-
-    fn allowed(&self, name: &str, ip: IpAddr) -> bool {
-        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        m.retain(|_, (_, at)| at.elapsed() < WINDOW);
-        Self::keys(name, ip).iter().all(|(k, max)| m.get(k).is_none_or(|(n, _)| n < max))
-    }
-
-    fn fail(&self, name: &str, ip: IpAddr) {
-        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        for (k, _) in Self::keys(name, ip) {
-            let e = m.entry(k).or_insert((0, std::time::Instant::now()));
-            e.0 += 1;
-        }
-    }
-
-    fn clear(&self, name: &str, ip: IpAddr) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&format!("{name}@{ip}"));
-    }
 }
 
 /// Who asks: the address, and whether the request came over TLS (then the
@@ -213,7 +185,7 @@ pub async fn serve(node: Arc<Node>, addr: SocketAddr) -> Result<(), String> {
     // "/" is the account page here
     let router = routes(app.clone()).fallback(page).with_state(app);
     let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| format!("{addr}: {e}"))?;
-    axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await.map_err(|e| e.to_string())
+    crate::serve::serve(listener, router, None).await.map_err(|e| e.to_string())
 }
 
 /// The pages and the API, to merge into another server's router.
@@ -248,7 +220,7 @@ fn app(node: Arc<Node>, opts: Options) -> Arc<App> {
         };
         assets.insert(format!("{hash}/{name}"), Asset { mime, body, gz });
     }
-    Arc::new(App { node, opts, index, assets, limiter: Limiter::default(), oidc: crate::oidc::Provider::default() })
+    Arc::new(App { node, opts, index, assets, limiter: crate::limiter::shared(), oidc: crate::oidc::Provider::default() })
 }
 
 fn routes(app: Arc<App>) -> Router<Arc<App>> {
@@ -307,6 +279,7 @@ fn routes(app: Arc<App>) -> Router<Arc<App>> {
         .route("/api/chat/rooms/{id}/file", post(chat_send_file).layer(axum::extract::DefaultBodyLimit::max(crate::chat::MAX_FILE as usize + (64 << 10))))
         .route("/api/chat/rooms/{id}/files/{hash}", get(chat_get_file))
         .route("/api/account/password", post(change_password))
+        .route("/api/account/confirm", post(confirm))
         .route("/api/account/end-session", post(end_session))
         .route("/api/admin/overview", get(overview))
         .route("/api/admin/placement", post(set_placement))
@@ -493,6 +466,8 @@ fn done(r: Result<impl serde::Serialize, String>) -> Response {
 }
 
 
+const TOO_MANY: &str = "too many failed sign-ins: try again in 15 minutes";
+
 #[derive(Deserialize)]
 struct SignInBody {
     name: String,
@@ -502,22 +477,19 @@ struct SignInBody {
 async fn sign_in(State(app): State<Arc<App>>, Peer(peer, tls): Peer, headers: HeaderMap, Json(b): Json<SignInBody>) -> Response {
     try_resp!(csrf(&headers));
     let name = b.name.trim().to_lowercase();
-    if !app.limiter.allowed(&name, peer) {
-        return fail(StatusCode::TOO_MANY_REQUESTS, "too many failed sign-ins: try again in 15 minutes");
+    if !app.limiter.take(&app.node.login_name(&name), peer, || app.node.signed_in_from(&name, peer)) {
+        return fail(StatusCode::TOO_MANY_REQUESTS, TOO_MANY);
     }
     match app.node.sign_in_step(&name, &b.password, &peer.to_string()).await {
         Ok(SignInStep::Done { token, session }) => {
-            app.limiter.clear(&name, peer);
+            app.limiter.right(&app.node.login_name(&name), peer);
             signed_in_now(&app, &token, &session, tls)
         }
         Ok(SignInStep::More { ticket, need, enrol }) => {
-            app.limiter.clear(&name, peer);
+            app.limiter.right(&app.node.login_name(&name), peer);
             ok(json!({ "next": need, "ticket": ticket, "enrol": enrol }))
         }
-        Err(e) => {
-            app.limiter.fail(&name, peer);
-            fail(StatusCode::UNAUTHORIZED, e)
-        }
+        Err(e) => fail(StatusCode::UNAUTHORIZED, e),
     }
 }
 
@@ -683,12 +655,43 @@ struct PasswordBody {
     new: String,
 }
 
-async fn change_password(State(app): State<Arc<App>>, Peer(peer, _): Peer, headers: HeaderMap, Json(b): Json<PasswordBody>) -> Response {
+async fn change_password(State(app): State<Arc<App>>, Peer(peer, tls): Peer, headers: HeaderMap, Json(b): Json<PasswordBody>) -> Response {
     try_resp!(csrf(&headers));
     let a = try_resp!(actor(&app, &headers, peer));
-    let r = app.node.change_password(&a, &b.old, &b.new).await;
+    if !app.limiter.take(&format!("own:{}", a.user.id), peer, || true) {
+        return fail(StatusCode::TOO_MANY_REQUESTS, "too many wrong passwords: try again in 15 minutes");
+    }
+    match app.node.change_password(&a, &b.old, &b.new).await {
+        Ok((token, session)) => {
+            app.limiter.right(&format!("own:{}", a.user.id), peer);
+            app.password_set(&a.user.id, &b.new);
+            // every sign-in from before ended with the old password: this one goes on as a new one
+            let mut r = signed_in_now(&app, &token, &session, tls);
+            // what is no sign-in, and stays: programs and keys of their own
+            let kept = app.opts.hooks.as_ref().map(|h| h.own_keys(&a.user.id)).unwrap_or(Value::Null);
+            *r.body_mut() = Body::from(json!({ "sid": session.sid, "kept": kept }).to_string());
+            r
+        }
+        Err(e) => fail(refusal(&e), e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ConfirmBody {
+    password: String,
+}
+
+/// The signed-in person's password once more, before a second factor is added or a key taken off.
+async fn confirm(State(app): State<Arc<App>>, Peer(peer, _): Peer, headers: HeaderMap, Json(b): Json<ConfirmBody>) -> Response {
+    try_resp!(csrf(&headers));
+    let a = try_resp!(actor(&app, &headers, peer));
+    let key = format!("own:{}", a.user.id);
+    if !app.limiter.take(&key, peer, || true) {
+        return fail(StatusCode::TOO_MANY_REQUESTS, "too many wrong passwords: try again in 15 minutes");
+    }
+    let r = app.node.confirm_password(&a, &b.password).await;
     if r.is_ok() {
-        app.password_set(&a.user.id, &b.new);
+        app.limiter.right(&key, peer);
     }
     done(r)
 }
@@ -1169,7 +1172,12 @@ struct ModuleUserUpdate {
 
 async fn m_update_user(State(app): State<Arc<App>>, Peer(peer, _): Peer, headers: HeaderMap, Json(b): Json<ModuleUserUpdate>) -> Response {
     let a = try_resp!(module_caller(&app, &headers, peer));
-    done(app.node.update_user(&a, &b.id, b.display, b.disabled, b.password, None).await)
+    let pw = b.password.clone();
+    let r = app.node.update_user(&a, &b.id, b.display, b.disabled, b.password, None).await;
+    if let (Ok(_), Some(pw)) = (&r, pw) {
+        app.password_set(&b.id, &pw);
+    }
+    done(r)
 }
 
 #[derive(Deserialize)]
@@ -1669,14 +1677,14 @@ fn oidc_outcome(o: crate::oidc::Outcome) -> Response {
     }
 }
 
-async fn oidc_authorize_get(State(app): State<Arc<App>>, headers: HeaderMap, axum::extract::Query(req): axum::extract::Query<crate::oidc::AuthReq>) -> Response {
+async fn oidc_authorize_get(State(app): State<Arc<App>>, Peer(peer, _): Peer, headers: HeaderMap, axum::extract::Query(req): axum::extract::Query<crate::oidc::AuthReq>) -> Response {
     let Some(iss) = oidc_issuer(&app, &headers) else { return StatusCode::NOT_FOUND.into_response() };
-    oidc_outcome(app.oidc.authorize(&app.node, &iss, req, oidc_session(&app, &headers)))
+    oidc_outcome(app.oidc.authorize(&app.node, &iss, req, oidc_session(&app, &headers), &crate::limiter::net(peer)))
 }
 
-async fn oidc_authorize_post(State(app): State<Arc<App>>, headers: HeaderMap, axum::extract::Form(req): axum::extract::Form<crate::oidc::AuthReq>) -> Response {
+async fn oidc_authorize_post(State(app): State<Arc<App>>, Peer(peer, _): Peer, headers: HeaderMap, axum::extract::Form(req): axum::extract::Form<crate::oidc::AuthReq>) -> Response {
     let Some(iss) = oidc_issuer(&app, &headers) else { return StatusCode::NOT_FOUND.into_response() };
-    oidc_outcome(app.oidc.authorize(&app.node, &iss, req, oidc_session(&app, &headers)))
+    oidc_outcome(app.oidc.authorize(&app.node, &iss, req, oidc_session(&app, &headers), &crate::limiter::net(peer)))
 }
 
 async fn oidc_resume(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>) -> Response {

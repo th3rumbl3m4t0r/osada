@@ -35,6 +35,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::beneath::{self, Details, Kind};
 use crate::osada1::{
     auth::User,
     error::{AppError, Res},
@@ -313,7 +314,7 @@ fn scan(app: &App, rt: &tokio::runtime::Handle) -> anyhow::Result<String> {
             continue;
         }
         let mut dirs = HashSet::new();
-        walk(&app.user_root(name), "", &mut dirs, &mut |path, m| files.push((*id, path, Meta::of(&m))));
+        walk(&app.user_root(name), Path::new(""), 0, &mut dirs, &mut |path, m| files.push((*id, path, m)));
     }
     app.pics.state.lock().unwrap().total = files.len();
 
@@ -348,9 +349,8 @@ fn scan(app: &App, rt: &tokio::runtime::Handle) -> anyhow::Result<String> {
                 match elsewhere.get(&owner) {
                     Some(b) => rt.block_on(read_backend(b.as_ref(), &path, 256 << 10)).ok().and_then(|d| exif_in(&d)),
                     None => {
-                        let mut f = app.user_root(&users.iter().find(|u| u.0 == owner).map(|u| u.1.clone()).unwrap_or_default());
-                        f.push(path.trim_start_matches('/'));
-                        exif_date(&f)
+                        let name = users.iter().find(|u| u.0 == owner).map(|u| u.1.clone()).unwrap_or_default();
+                        exif_date(&app.user_root(&name), Path::new(path.trim_start_matches('/')))
                     }
                 }
             }
@@ -406,29 +406,26 @@ fn save(app: &App, pics: &[Pic]) -> Res<()> {
     })
 }
 
-/// Pictures under `dir`, following symlinks (each folder once); hidden
-/// files and folders are skipped.
-fn walk(dir: &Path, rel: &str, seen: &mut HashSet<(u64, u64)>, found: &mut dyn FnMut(String, fs::Metadata)) {
-    let Ok(rd) = fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        let Ok(name) = e.file_name().into_string() else { continue };
-        if name.starts_with('.') {
-            continue;
-        }
-        let Ok(mut m) = e.metadata() else { continue };
-        if m.file_type().is_symlink() {
-            match fs::metadata(e.path()) {
-                Ok(t) => m = t,
+/// Pictures under `rel` in the home `root`, following symlinks that stay in it (each folder once);
+/// hidden files and folders are skipped.
+fn walk(root: &Path, rel: &Path, depth: u32, seen: &mut HashSet<(u64, u64)>, found: &mut dyn FnMut(String, Meta)) {
+    let Ok(d) = beneath::dir(root, rel) else { return };
+    for n in d.names().unwrap_or_default() {
+        let Some(name) = n.to_str().filter(|n| !n.starts_with('.')) else { continue };
+        let Ok(mut m) = d.details(&n) else { continue };
+        let path = rel.join(name);
+        if m.kind == Kind::Link {
+            match beneath::look(root, &path).and_then(|f| f.metadata()) {
+                Ok(t) => m = Details::of(&t),
                 Err(_) => continue,
             }
         }
-        let path = format!("{rel}/{name}");
-        if m.is_dir() {
-            if seen.insert((m.dev(), m.ino())) {
-                walk(&e.path(), &path, seen, found);
+        if m.kind == Kind::Dir {
+            if depth < 64 && seen.insert((m.dev, m.ino)) {
+                walk(root, &path, depth + 1, seen, found);
             }
-        } else if m.is_file() && is_picture(&name) {
-            found(path, m);
+        } else if m.kind == Kind::File && is_picture(name) {
+            found(format!("/{}", path.display()), Meta { len: m.size, mtime: m.mtime, dev: m.dev, ino: m.ino });
         }
     }
 }
@@ -465,8 +462,8 @@ fn wall(t: i64) -> i64 {
     t + tm.tm_gmtoff
 }
 
-fn exif_date(path: &Path) -> Option<i64> {
-    let f = fs::File::open(path).ok()?;
+fn exif_date(root: &Path, rel: &Path) -> Option<i64> {
+    let f = beneath::open(root, rel).ok()?;
     exif_from(&mut io::BufReader::new(f))
 }
 
@@ -721,11 +718,24 @@ fn cache_path(data: &Path, size: Size, key: &str) -> PathBuf {
     data.join("thumbs").join(size.dir()).join(&key[..2]).join(format!("{key}.jpg"))
 }
 
+/// The most pixels a picture is taken apart for (a phone's 50 megapixels and more).
+const PIXELS: u64 = 80_000_000;
+
+fn fits(w: u32, h: u32, most: u64) -> anyhow::Result<()> {
+    anyhow::ensure!(u64::from(w) * u64::from(h) <= most, "{w} x {h} pixels are too many to look at");
+    Ok(())
+}
+
 fn decode_jpeg(data: &[u8], size: Size) -> anyhow::Result<DynamicImage> {
     use jpeg_decoder::PixelFormat;
     let mut d = jpeg_decoder::Decoder::new(data);
     d.read_info()?;
     let info = d.info().ok_or_else(|| anyhow::anyhow!("no jpeg header"))?;
+    // a small file can say it is 65535 x 65535 (Round 66). A progressive one is in memory whole
+    // before it is scaled, whatever its size here
+    let whole = info.coding_process != jpeg_decoder::CodingProcess::DctSequential;
+    fits(info.width.into(), info.height.into(), if whole { PIXELS } else { 4 * PIXELS })?;
+    d.set_max_decoding_buffer_size(512 << 20);
     // decode at 1/2, 1/4 or 1/8 of the size where that is still big enough
     let (tw, th) = size.fit(info.width as u32, info.height as u32);
     d.scale(tw.min(u16::MAX as u32) as u16, th.min(u16::MAX as u32) as u16)?;
@@ -737,13 +747,11 @@ fn decode_jpeg(data: &[u8], size: Size) -> anyhow::Result<DynamicImage> {
         PixelFormat::RGB24 => DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, px).ok_or_else(bad)?),
         PixelFormat::L8 => DynamicImage::ImageLuma8(image::GrayImage::from_raw(w, h, px).ok_or_else(bad)?),
         // CMYK, 16 bit: rare enough for the slow way
-        _ => image::load_from_memory_with_format(data, image::ImageFormat::Jpeg)?,
+        _ => {
+            fits(info.width.into(), info.height.into(), PIXELS)?;
+            image::load_from_memory_with_format(data, image::ImageFormat::Jpeg)?
+        }
     })
-}
-
-/// A JPEG of `size` from the picture at `src`, upright.
-fn render(src: &Path, size: Size) -> anyhow::Result<Vec<u8>> {
-    render_data(fs::read(src)?, size)
 }
 
 /// A JPEG of `size` from a picture's bytes, upright.
@@ -758,6 +766,8 @@ fn render_data(data: Vec<u8>, size: Size) -> anyhow::Result<Vec<u8>> {
         (decode_jpeg(&data, size)?, o)
     } else {
         let mut d = image::ImageReader::new(Cursor::new(&data)).with_guessed_format()?.into_decoder()?;
+        let (w, h) = image::ImageDecoder::dimensions(&d);
+        fits(w, h, PIXELS)?;
         let o = d.orientation().unwrap_or(Orientation::NoTransforms);
         (DynamicImage::from_decoder(d)?, o)
     };
@@ -771,16 +781,7 @@ fn render_data(data: Vec<u8>, size: Size) -> anyhow::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Makes and keeps the picture; an empty file marks one that cannot be read.
-fn make(src: &Path, dst: &Path, size: Size) -> io::Result<Vec<u8>> {
-    let out = render(src, size).unwrap_or_else(|e| {
-        tracing::debug!("pictures: {}: {e:#}", src.display());
-        Vec::new()
-    });
-    keep_made(dst, out)
-}
-
-/// Makes and keeps the picture from its bytes (a home kept in a storage group).
+/// Makes and keeps the picture from its bytes; an empty file marks one that cannot be read.
 fn make_data(data: io::Result<Vec<u8>>, what: &str, dst: &Path, size: Size) -> io::Result<Vec<u8>> {
     let out = data.map_err(anyhow::Error::from).and_then(|d| render_data(d, size)).unwrap_or_else(|e| {
         tracing::debug!("pictures: {what}: {e:#}");
@@ -816,24 +817,29 @@ async fn thumb(
     if t.mount.is_some() || !is_picture(&name) {
         return Err(AppError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "no preview for this file"));
     }
-    let owner: String = app.db.with(|c| c.query_row("SELECT username FROM users WHERE id = ?1", [t.owner], |r| r.get(0)))?;
-    let mut src = app.user_root(&owner);
-    for s in t.path.segs() {
-        src.push(s);
-    }
+    // whose folder it is in: a group's (Round 66: not the asker's own home), or its owner's home
+    let owner: String = match &t.group {
+        Some(g) => format!("g:{g}"),
+        None => format!("u:{}", app.db.with(|c| c.query_row("SELECT username FROM users WHERE id = ?1", [t.owner], |r| r.get::<_, String>(0)))?),
+    };
+    let root = owner.strip_prefix("u:").map(|n| app.user_root(n)).unwrap_or_default();
+    let rel: PathBuf = t.path.segs().iter().collect();
     // a home kept in a storage group (Round 26): the file through its backend, its made-up identity
-    let elsewhere = kept_elsewhere(&app, &owner);
+    let elsewhere = match owner.strip_prefix("u:") {
+        Some(n) => kept_elsewhere(&app, n),
+        None => Some(t.backend.clone()),
+    };
     let m = match &elsewhere {
         Some(b) => {
             let e = b.stat(&t.path).await?;
             if e.is_dir {
                 return Err(FsError::IsDir.into());
             }
-            let (dev, ino) = ident(&format!("u:{owner}"), &t.path.to_string());
+            let (dev, ino) = ident(&owner, &t.path.to_string());
             Meta { len: e.size, mtime: e.mtime, dev, ino }
         }
         None => {
-            let m = tokio::fs::metadata(&src).await.map_err(FsError::from)?;
+            let m = beneath::look(&root, &rel).and_then(|f| f.metadata()).map_err(FsError::from)?;
             if m.is_dir() {
                 return Err(FsError::IsDir.into());
             }
@@ -874,7 +880,7 @@ async fn thumb(
                         let what = format!("{owner}{}", t.path);
                         tokio::task::spawn_blocking(move || make_data(data, &what, &dst, size)).await.map_err(AppError::internal)?.map_err(AppError::internal)?
                     }
-                    None => tokio::task::spawn_blocking(move || make(&src, &dst, size)).await.map_err(AppError::internal)?.map_err(AppError::internal)?,
+                    None => tokio::task::spawn_blocking(move || make_data(beneath::read(&root, &rel), &rel.display().to_string(), &dst, size)).await.map_err(AppError::internal)?.map_err(AppError::internal)?,
                 },
             }
         }
@@ -926,8 +932,7 @@ fn thumbs_ahead(app: &App, rt: &tokio::runtime::Handle) -> anyhow::Result<usize>
             anyhow::bail!("stopped");
         }
         let Some(owner) = names.get(&p.owner) else { continue };
-        let mut src = app.user_root(owner);
-        src.push(p.path.trim_start_matches('/'));
+        let (root, rel) = (app.user_root(owner), Path::new(p.path.trim_start_matches('/')));
         let b = elsewhere.entry(p.owner).or_insert_with(|| kept_elsewhere(app, owner)).clone();
         let _turn = rt.block_on(app.pics.work.acquire())?;
         if !dst.exists() {
@@ -937,7 +942,7 @@ fn thumbs_ahead(app: &App, rt: &tokio::runtime::Handle) -> anyhow::Result<usize>
                     make_data(data, &format!("{owner}{}", p.path), &dst, Size::Small)?;
                 }
                 None => {
-                    make(&src, &dst, Size::Small)?;
+                    make_data(beneath::read(&root, rel), &p.path, &dst, Size::Small)?;
                 }
             }
             made += 1;

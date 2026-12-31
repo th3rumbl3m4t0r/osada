@@ -179,6 +179,12 @@ pub struct Group {
     pub members: BTreeSet<String>,
 }
 
+/// A group's name (Round 66): letters and digits of any alphabet, spaces, '.', '_' and '-'; it is a
+/// folder's name over WebDAV and in the apps.
+pub fn valid_group_name(s: &str) -> bool {
+    (1..=64).contains(&s.chars().count()) && s.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-')) && s.starts_with(char::is_alphanumeric) && !s.ends_with([' ', '.'])
+}
+
 pub fn valid_user_name(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))

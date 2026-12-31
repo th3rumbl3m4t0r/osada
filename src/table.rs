@@ -72,6 +72,11 @@ fn number(v: Option<&Value>) -> Option<f64> {
 
 impl Filter {
     pub fn prepare(&self) -> Result<Prepared, String> {
+        // (each regular expression may take a MiB: Round 66)
+        let lines = self.groups.iter().map(Vec::len).sum::<usize>();
+        if self.groups.len() + lines > 400 || self.groups.iter().flatten().filter(|l| l.op == "regexp").count() > 40 {
+            return Err("the filter has too many lines".into());
+        }
         let mut groups = Vec::new();
         for g in &self.groups {
             let mut lines = Vec::new();

@@ -1,0 +1,240 @@
+diff --git a/apps/wordcraft-web/src/web.rs b/apps/wordcraft-web/src/web.rs
+index ef1b50f33..d2b300a53 100644
+--- a/apps/wordcraft-web/src/web.rs
++++ b/apps/wordcraft-web/src/web.rs
+@@ -52,7 +52,14 @@ pub fn start() {
+         {
+             create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
+         }
+-        let result = eframe::WebRunner::new()
++        let runner = eframe::WebRunner::new();
++        let behind = runner.clone();
++        osada_word::ticker(move || {
++            if let Some(mut s) = behind.app_mut::<WebShell>() {
++                osada_word::tick(&mut s.app.session);
++            }
++        });
++        let result = runner
+             .start(
+                 canvas,
+                 options,
+@@ -206,6 +213,11 @@ struct WebShell {
+ }
+ 
+ impl eframe::App for WebShell {
++    /// osada: how its ticker gets at the app.
++    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
++        Some(self)
++    }
++
+     /// Runs one browser frame: forwards queued host messages to the status bar, advances the app,
+     /// then ticks the settings store, which writes changed preferences to browser storage at once
+     /// (a reload or closed tab never runs an exit path). The browser has no window-close path.
+diff --git a/crates/doc/src/document.rs b/crates/doc/src/document.rs
+index 45adb441f..c9d613511 100644
+--- a/crates/doc/src/document.rs
++++ b/crates/doc/src/document.rs
+@@ -1067,7 +1067,8 @@ impl Document {
+             }
+         }
+         let n = self.media.len().saturating_add(1);
+-        let mut i = n.max(ix.next);
++        // osada: names from this client's own band, as ids are
++        let mut i = n.max(ix.next).max(super::ID_BAND.load(std::sync::atomic::Ordering::Relaxed) as usize);
+         let mut key = format!("image{i}.{ext}");
+         while self.media.contains_key(&key) {
+             i = i.saturating_add(1);
+diff --git a/crates/doc/src/lib.rs b/crates/doc/src/lib.rs
+index ee89da026..109f55ce0 100644
+--- a/crates/doc/src/lib.rs
++++ b/crates/doc/src/lib.rs
+@@ -88,7 +88,7 @@ pub use compare::para_block;
+ use document::MediaIndex;
+ pub use error::{DocError, Result};
+ pub use missing::{MAX_MISSING_PICTURES, MissingPicture, MissingPictureReason, MissingPictures, picture_hash};
+-pub use parts::{MAX_LINKED_BOXES, MAX_TEXT_BOX_INSET, NoteSeparators, Part, PartKind, PermRange, TEXT_BOX_INSET, TextBody, free_id};
++pub use parts::{ID_BAND, MAX_LINKED_BOXES, MAX_TEXT_BOX_INSET, NoteSeparators, Part, PartKind, PermRange, TEXT_BOX_INSET, TextBody, free_id};
+ pub use position::{Path, Pos, StoryRef};
+ pub use settings::{
+     COMPAT_MODE_CURRENT, CoreProps, CustomProp, DEFAULT_GRID, DEFAULT_HYPHENATION_ZONE, LEGACY_COMPAT_MODE, OdfLayout, PagePicture, Settings, Source,
+diff --git a/crates/doc/src/parts.rs b/crates/doc/src/parts.rs
+index 830aa0430..7885490cf 100644
+--- a/crates/doc/src/parts.rs
++++ b/crates/doc/src/parts.rs
+@@ -2,10 +2,18 @@ use super::block::Blocks;
+ use super::position::Pos;
+ use super::{Deserialize, Serialize, props};
+ 
++/// osada: where this client's own band of 2^20 ids begins; 0 for a document nobody shares.
++pub static ID_BAND: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++
+ /// A free id, `min` or more, for something new (a part, a list, a comment): one past `largest`, the
+ /// largest id in use, so ids keep growing; once that would pass `u32::MAX` (a file can use any id),
+ /// the lowest one `used` (every id in use) doesn't hold. `None` when every id from `min` up is taken.
+ pub fn free_id(largest: Option<u32>, used: impl Iterator<Item = u32>, min: u32) -> Option<u32> {
++    // osada: people editing one document at once each take new ids from a band of their own
++    let band = ID_BAND.load(std::sync::atomic::Ordering::Relaxed);
++    if band > 0 {
++        return Some(used.filter(|i| i >> 20 == band >> 20).max().map_or(band, |i| i.saturating_add(1)));
++    }
+     let Some(largest) = largest else { return Some(min) };
+     if let Some(next) = largest.checked_add(1) {
+         return Some(next.max(min));
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 288aa664f..af1983e86 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -38,6 +38,9 @@ use serde_json::Value;
+ pub use io::Password;
+ pub use locale::{set_bookmark_error, set_reference_error, system_locale};
+ pub use ribbon::RibbonLayout;
++pub use session::take_steps;
++/// osada: the open document is only looked at; commands that change it are refused.
++pub static LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+ pub use session::{
+     CellRange, ColumnBlock, DocInfo, DocState, EditSnapshot, FindState, MathEdit, Prefs, Selection, Session, StylesPaneDock, UNDO_LIST_MAX,
+     ViewState, WindowView, next_math_session, set_system_locale,
+diff --git a/crates/engine/src/session.rs b/crates/engine/src/session.rs
+index 32de5ad59..45f69aca7 100644
+--- a/crates/engine/src/session.rs
++++ b/crates/engine/src/session.rs
+@@ -34,6 +34,7 @@ pub use doc_state::{CellRange, ColumnBlock, FindState, MathEdit, Selection, UNDO
+ use doc_state::{TypedWord, Undo, doc_bib_style};
+ use ime_state::ImeCaretState;
+ pub use locale::set_system_locale;
++pub use history::take_steps;
+ pub use locale::system_locale;
+ pub use prefs::Prefs;
+ pub use snapshot_types::EditSnapshot;
+diff --git a/crates/engine/src/session/history.rs b/crates/engine/src/session/history.rs
+index 321b2b63b..028371eab 100644
+--- a/crates/engine/src/session/history.rs
++++ b/crates/engine/src/session/history.rs
+@@ -4,6 +4,25 @@ use wordcraft_doc::edit::{Fragment, document_radio_form_ids};
+ use wordcraft_doc::para::OBJ;
+ use wordcraft_doc::{InlineObject, Paragraph};
+ 
++thread_local! {
++    static STEPS: std::cell::RefCell<Vec<(bool, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
++}
++
++/// osada: the undos and redos (true) since the last call, each with [`Session::undo_mark`] before it:
++/// in a shared document they take back this person's changes only.
++pub fn take_steps() -> Vec<(bool, u64)> {
++    STEPS.with(|s| std::mem::take(&mut *s.borrow_mut()))
++}
++
++fn note_step(redo: bool, mark: u64) {
++    STEPS.with(|s| {
++        let mut s = s.borrow_mut();
++        if s.len() < 1000 {
++            s.push((redo, mark));
++        }
++    });
++}
++
+ impl Session {
+     /// Allocate foreign form identities away from forms that can reappear in this document.
+     /// Clipboard and session building blocks are shared by all open documents. Undo and Redo
+@@ -292,8 +311,10 @@ impl Session {
+         if let Some(c) = self.autocap.take().filter(|c| c.depth == steps) {
+             c.add_exceptions(&mut self.prefs.autocorrect);
+         }
++        let mark = self.undo_mark();
+         let Some(u) = self.history.pop().map(Arc::unwrap_or_clone) else { return false };
+         let bounds = self.find.results_selection.clone();
++        note_step(false, mark);
+         let cur = Undo {
+             label: u.label.clone(),
+             doc: std::mem::replace(&mut self.doc, u.doc),
+@@ -329,8 +350,10 @@ impl Session {
+     /// refreshing equation editing and touching layout.
+     pub fn redo(&mut self) -> bool {
+         self.typing_open = false;
++        let mark = self.undo_mark();
+         let Some(u) = self.redo.pop().map(Arc::unwrap_or_clone) else { return false };
+         let bounds = self.find.results_selection.clone();
++        note_step(true, mark);
+         let cur = Undo {
+             label: u.label.clone(),
+             doc: std::mem::replace(&mut self.doc, u.doc),
+diff --git a/crates/engine/src/session/run.rs b/crates/engine/src/session/run.rs
+index c97779f04..3ddc2766f 100644
+--- a/crates/engine/src/session/run.rs
++++ b/crates/engine/src/session/run.rs
+@@ -144,6 +144,10 @@ impl Session {
+         if let Some(why) = (spec.enabled)(self) {
+             return Err(CmdError::Disabled(format!("{id}: {why}")));
+         }
++        // osada: a document only looked at (somebody has it checked out, no right to change it).
++        if crate::LOOKING.load(std::sync::atomic::Ordering::Relaxed) && (spec.mutates || matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo")) {
++            return Err(CmdError::Disabled(format!("{id}: this document is read only here")));
++        }
+         // Restrict Editing: refused outright, or allowed as long as it only edits the exceptions.
+         let guard = if spec.mutates { crate::cmd::protect::check_before(self, id, params)? } else { false };
+         // Quick Parts aren't part of the document, so a refused edit puts them back itself (the Spike).
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 6295a5594..07b55d1ba 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -355,6 +355,11 @@ impl WordApp {
+     /// Per-frame logic before layout: background work, the control channel, file results. A frame
+     /// that plays input an agent sent runs inside the agent's folders ([`crate::agents`]).
+     pub fn logic(&mut self, ctx: &egui::Context) {
++        if osada_word::frame(ctx, &mut self.session) {
++            self.ui.backstage = false;
++            // (the status bar tells of fonts that are missing; no box over what others may be writing)
++            self.font_notices = false;
++        }
+         let roots = self.frame_roots(ctx);
+         self.pass_roots = roots.clone();
+         wordcraft_engine::file_access::confine(roots.as_ref(), || self.frame_logic(ctx));
+diff --git a/crates/ui-egui/src/canvas.rs b/crates/ui-egui/src/canvas.rs
+index f1c52e732..bb38377ec 100644
+--- a/crates/ui-egui/src/canvas.rs
++++ b/crates/ui-egui/src/canvas.rs
+@@ -994,6 +994,8 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
+                     input::handle_secondary_selection(app, body, layout, request.at);
+                 }
+                 tool_response = Some(response);
++                // osada: who else is in the document
++                osada_word::others(ui.painter(), body.rect, layout, &app.session, |n| body.pages.iter().find(|p| p.page == n).map(|p| (p.rect.min, p.scale as f32)));
+                 caret::paint_caret(app, ui, pass, body, Env::of(ui).motion.mode);
+                 // This pass's keys and press have moved the caret: follow it, not the one from before the pass.
+                 let fresh = app.session.layout();
+diff --git a/crates/ui-egui/src/os_window.rs b/crates/ui-egui/src/os_window.rs
+index 7bcc78ac5..6bba47727 100644
+--- a/crates/ui-egui/src/os_window.rs
++++ b/crates/ui-egui/src/os_window.rs
+@@ -38,7 +38,7 @@ pub const fn id_for(identity: LaunchIdentity) -> &'static str {
+ }
+ 
+ pub fn app_id() -> &'static str {
+-    id_for(identity())
++    osada_word::app_id(id_for(identity()))
+ }
+ 
+ pub const fn name_for(identity: LaunchIdentity) -> &'static str {
+diff --git a/crates/ui-egui/src/updates_ui.rs b/crates/ui-egui/src/updates_ui.rs
+index 6c4f844f1..fd88914e3 100644
+--- a/crates/ui-egui/src/updates_ui.rs
++++ b/crates/ui-egui/src/updates_ui.rs
+@@ -25,7 +25,8 @@ impl Default for Runtime {
+     fn default() -> Self {
+         Self {
+             #[cfg(not(target_arch = "wasm32"))]
+-            updater: Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")).with_translator(translate),
++            // osada: it brings this app, and a newer one with a newer osada
++            updater: Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")).with_translator(translate).with_source(std::sync::Arc::new(|| Err("WordCraft comes with osada here, and is updated with it.".to_string().into()))),
+             #[cfg(not(target_arch = "wasm32"))]
+             startup_check: false,
+             #[cfg(all(test, not(target_arch = "wasm32")))]
+@@ -45,7 +46,7 @@ impl WordApp {
+     /// Whether the app asks for a newer release when it starts (off until the desktop app turns it on).
+     #[cfg(not(target_arch = "wasm32"))]
+     pub fn set_startup_update_check(&mut self, on: bool) {
+-        self.updates_rt.startup_check = on;
++        self.updates_rt.startup_check = on && cfg!(test);
+     }
+ 
+     /// Turns the self-update off for the rest of this process: no update is offered, and Help ▸

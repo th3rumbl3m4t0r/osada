@@ -17,7 +17,7 @@
   if (window.osadaLive) return;
   const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel('osada-live') : null;
   const subs = new Set();
-  let conn = null, leading = false, stopped = false, ctl = null;
+  let conn = null, leading = false, stopped = false, ctl = null, heard = 0, wake = null;
 
   function deliver(m) {
     for (const f of subs) {
@@ -61,11 +61,13 @@
         ctl = new AbortController();
         const r = await fetch('/api/live', { credentials: 'same-origin', cache: 'no-store', headers: { 'x-shelf': '1', accept: 'text/event-stream' }, signal: ctl.signal });
         if (r.ok && r.body) {
+          heard = Date.now();
           const rd = r.body.pipeThrough(new TextDecoderStream()).getReader();
           let buf = '';
           for (;;) {
             const { value, done } = await rd.read();
             if (done) break;
+            heard = Date.now();
             buf += value.replace(/\r/g, '');
             let i;
             while ((i = buf.indexOf('\n\n')) >= 0) { event(buf.slice(0, i)); buf = buf.slice(i + 2); }
@@ -76,11 +78,19 @@
       if (conn) { conn = null; share({ conn }); }
       // a stream that lasted: again at once; one that keeps failing: less and less often
       if (Date.now() - t0 > 60000) wait = 1000;
-      await new Promise(ok => setTimeout(ok, wait));
+      await new Promise(ok => { wake = ok; setTimeout(ok, wait); });
+      wake = null;
       wait = Math.min(wait * 2, 30000);
     }
     leading = false;
   }
+
+  // a stream over a connection that is gone says nothing of it for minutes: osada says something
+  // every 25 s
+  const cut = () => { if (leading && conn && ctl) ctl.abort(); };
+  setInterval(() => { if (Date.now() - heard > 65000) cut(); }, 5000);
+  window.addEventListener('offline', cut);
+  window.addEventListener('online', () => { if (wake) wake(); });
 
   // the lock is held for as long as run() runs: until this page goes
   function start() {

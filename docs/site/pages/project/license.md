@@ -17,6 +17,7 @@ The AGPL means: if you run a changed osada for others over a network, offer them
 | Stalwart (the `stalwart` package, repackaged unchanged from its authors' release) | AGPL-3.0 |
 | the office engine: LibreOffice compiled to WebAssembly | MPL-2.0 |
 | zetajs (the office page's bridge) | MIT |
+| WordCraft, GridCraft and DeckCraft (the office for Word, Excel and PowerPoint files, ArtCraft's, with osada's part built in) | MIT or Apache-2.0 |
 | pdf.js (the PDF viewer) | Apache-2.0 |
 | Electron (in the desktop app 0.2, EL 9) | MIT |
 | gtk-rs (the desktop app 0.3) | MIT |

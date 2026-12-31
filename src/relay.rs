@@ -268,6 +268,25 @@ pub fn web_runner(
 }
 
 /// One handler for the streams of every kind: each to the handler of its kind.
+/// `h` for the nodes `may` names (Round 66); a stream from another is reset.
+pub fn only(may: impl Fn(&crate::placement::Placement, &NodeId) -> bool + Send + Sync + 'static, node: Arc<crate::node::Node>, h: StreamHandler) -> StreamHandler {
+    Arc::new(move |peer: NodeId, kind: String, head: serde_json::Value, mut send: quinn::SendStream, recv: quinn::RecvStream| {
+        if may(&node.cluster_state().placement, &peer) {
+            return h(peer, kind, head, send, recv);
+        }
+        eprintln!("a {kind} stream from {peer} refused: not a node that may");
+        async move {
+            let _ = send.reset(1u32.into());
+        }
+        .boxed()
+    })
+}
+
+/// Who may send what (Round 66): the authoritative web node a site's files.
+pub fn web_authority(p: &crate::placement::Placement, n: &NodeId) -> bool {
+    p.web.authority.as_ref() == Some(n)
+}
+
 pub fn dispatch(handlers: Vec<(&'static str, StreamHandler)>) -> StreamHandler {
     Arc::new(move |peer: NodeId, kind: String, head: serde_json::Value, mut send: quinn::SendStream, recv: quinn::RecvStream| {
         match handlers.iter().find(|(k, _)| *k == kind) {
@@ -363,6 +382,9 @@ struct Edge {
     roles: Roles,
     cache: Arc<Cache>,
     keep: Keep,
+    /// the names this node answers for: osada's pages are kept for those, not for whatever a
+    /// visitor says it is (Round 66)
+    certs: Arc<crate::acme::Store>,
     /// home answered the last time it was asked
     up: AtomicBool,
     /// The public links last listed (None: not yet since the start): a new one is prefetched.
@@ -419,7 +441,7 @@ fn class(path: &str, query: Option<&str>) -> Class {
         };
     }
     let zero2 = path == "/" || ["/signin", "/account", "/admin", "/chat", "/contacts", "/calendar", "/static2/", "/apptab", "/proxy/"].iter().any(|p| path.starts_with(p));
-    let other = ["/api/", "/oidc/", "/.well-known/", "/_edge/"].iter().any(|p| path.starts_with(p)) || path == "/sw.js" || path == "/favicon.ico";
+    let other = ["/api/", "/oidc/", "/.well-known/", "/_edge/", "/craft/"].iter().any(|p| path.starts_with(p)) || path == "/sw.js" || path == "/favicon.ico";
     if other || zero2 { Class::Other } else { Class::App }
 }
 
@@ -513,16 +535,24 @@ fn valid_key(key: &str) -> bool {
 
 /// Answers that are a file body: home answers these to a probe.
 fn is_file(path: &str) -> bool {
-    path.starts_with("/api/raw/") || path.strip_prefix("/s/").and_then(|r| r.split_once('/')).is_some_and(|(_, rest)| rest == "raw" || rest.starts_with("raw/"))
+    path.starts_with("/api/raw/")
+        // the Craft apps' files (osada1/craft.rs)
+        || path.starts_with("/craft/") && path != "/craft/open"
+        || path.strip_prefix("/s/").and_then(|r| r.split_once('/')).is_some_and(|(_, rest)| rest == "raw" || rest.starts_with("raw/"))
 }
 
 fn what(cls: Class, pq: &str) -> String {
     match cls {
-        Class::Static => format!("static:{pq}"),
+        // (only what makes a difference: another query is no other file; Round 66)
+        Class::Static => {
+            let (path, q) = pq.split_once('?').unwrap_or((pq, ""));
+            let v = q.split('&').find_map(|kv| kv.strip_prefix("v=")).unwrap_or("");
+            format!("static:{path}?v={v}")
+        }
         Class::App => "page:app".into(),
         Class::LinkPage => "page:link".into(),
         Class::LinkFile => format!("file:{}", pq.split('?').next().unwrap_or(pq)),
-        _ => format!("link:{pq}"),
+        _ => format!("link:{}", pq.split('?').next().unwrap_or(pq)),
     }
 }
 
@@ -1001,7 +1031,7 @@ impl Edge {
     }
 
     async fn kept_static(&self, pq: &str, h: &HeaderMap) -> Option<Response> {
-        let k = self.keep.get(&format!("static:{pq}")).await?;
+        let k = self.keep.get(&what(Class::Static, pq)).await?;
         // a browser without gzip (hardly any) gets it from home, when home is there
         let gzip_ok = h.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("gzip"));
         if is_gzip(&k.headers) && !gzip_ok && self.up.load(Relaxed) {
@@ -1091,7 +1121,14 @@ impl Edge {
 
     /// osada 0.2's static file: from the copy (kept as home sends it: gzip), else from home, kept.
     async fn static2(self: &Arc<Self>, path: &str, h: &HeaderMap, client: IpAddr) -> Response {
-        let what = format!("static2:{}{path}", host_key(h));
+        let host = host_key(h);
+        if !self.certs.covers(&host) {
+            return match self.ask(&Method::GET, path, h, &[], client, None, Some(KEEP_WAIT)).await {
+                Ok(g) => pass(g),
+                Err(e) => offline(&e),
+            };
+        }
+        let what = format!("static2:{host}{path}");
         let gzip_ok = accepts_gzip(h);
         if let Some(k) = self.keep.get(&what).await {
             if gzip_ok || !is_gzip(&k.headers) {
@@ -1133,6 +1170,12 @@ impl Edge {
     /// home comes by the API, and the page says when home is slow or away (D-U39).
     async fn page2(self: &Arc<Self>, pq: &str, h: &HeaderMap, client: IpAddr) -> Response {
         let host = host_key(h);
+        if !self.certs.covers(&host) {
+            return match self.ask(&Method::GET, pq, h, &[], client, None, Some(KEEP_WAIT)).await {
+                Ok(g) => pass(g),
+                Err(e) => offline(&e),
+            };
+        }
         if let Some(k) = self.keep.get(&format!("page2:{host}")).await {
             let due = {
                 let mut at = self.page2_at.lock().unwrap_or_else(|e| e.into_inner());
@@ -1348,7 +1391,7 @@ pub async fn serve_edge(
     let cache = Cache::open(files.join("cache"), gb << 30).map_err(|e| e.to_string())?;
     let _ = CACHE.set(cache.clone());
     let keep = Keep::open(files.join("keep")).map_err(|e| e.to_string())?;
-    let edge = Arc::new(Edge { link, home, local, roles, cache, keep, up: AtomicBool::new(false), links_seen: Mutex::new(None), page2_at: Mutex::new(None), assets: Mutex::new(String::new()), sites: sites.clone(), spread });
+    let edge = Arc::new(Edge { link, home, local, roles, cache, keep, certs, up: AtomicBool::new(false), links_seen: Mutex::new(None), page2_at: Mutex::new(None), assets: Mutex::new(String::new()), sites: sites.clone(), spread });
     tokio::spawn(edge.clone().watch());
     crate::accesslog::init(&data);
     let router = Router::new()
@@ -1365,12 +1408,12 @@ pub async fn serve_edge(
             .layer(axum::middleware::from_fn(crate::accesslog::plain));
         let l = tokio::net::TcpListener::bind(plain).await.map_err(|e| format!("{plain}: {e}"))?;
         tokio::spawn(async move {
-            if let Err(e) = axum::serve(l, r.into_make_service_with_connect_info::<PeerAddr>()).await {
+            if let Err(e) = crate::serve::serve(l, r, None).await {
                 eprintln!("edge http: {e}");
             }
         });
     }
-    axum::serve(listener, router.into_make_service_with_connect_info::<PeerAddr>()).await.map_err(|e| e.to_string())
+    crate::serve::serve(listener, router, None).await.map_err(|e| e.to_string())
 }
 
 /// Plain http at the edge: certbot's challenges; a site exposed here (those

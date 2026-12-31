@@ -501,7 +501,7 @@ fn fill_places() {
 
 pub fn refresh_open_count() {
     if let Some(u) = ui() {
-        let n = crate::opened::count();
+        let n = crate::opened::count() + crate::craft::snapshot().len();
         let t = if n > 0 { format!("Open files ({n})") } else { "Open files".into() };
         match u.openb.child().and_downcast::<gtk::Box>() {
             Some(bx) => {
@@ -615,7 +615,7 @@ fn entry(i: u32) -> Option<Entry> {
 
 fn req_of(e: &Entry) -> Req {
     let (loc, path) = here();
-    Req { loc, path: join(&path, &e.name), name: e.name.clone(), ro: false }
+    Req { loc, path: if e.itself { path } else { join(&path, &e.name) }, name: e.name.clone(), ro: false }
 }
 
 fn activate(i: u32) {
@@ -784,6 +784,12 @@ fn menu_items(e: &Entry) -> Vec<Item> {
                 glib::spawn_future_local(open::open(r2.clone(), Some(Choice { how: "office".into(), ..Default::default() })));
             });
         }
+        if crate::craft::app_for(&e.name).is_some() && state::cfg().office_in != "browser" && !crate::craft::pins().is_empty() {
+            let r2 = r.clone();
+            add(&mut v, "In osada's office in the browser", "ctx-office-browser", move || {
+                glib::spawn_future_local(open::open(r2.clone(), Some(Choice { how: "browser".into(), ..Default::default() })));
+            });
+        }
         let (list, def) = apps::for_name(&e.name);
         for a in list.iter().take(6) {
             let r2 = r.clone();
@@ -805,7 +811,7 @@ fn menu_items(e: &Entry) -> Vec<Item> {
         add(&mut v, "Read only", "ctx-read", move || {
             let (ro, h) = (ro.clone(), ro_how.clone());
             glib::spawn_future_local(async move {
-                let h = h.or_else(|| open::choice_for(&ro)).filter(|c| c.how != "office" && c.how != "ask").unwrap_or(Choice { how: "system".into(), ..Default::default() });
+                let h = h.or_else(|| open::choice_for(&ro)).filter(|c| !["office", "browser", "ask"].contains(&c.how.as_str())).unwrap_or(Choice { how: "system".into(), ..Default::default() });
                 if let Err(e) = open::open_as(ro.clone(), h).await {
                     state::notify(&e);
                 }
@@ -830,6 +836,10 @@ fn menu_items(e: &Entry) -> Vec<Item> {
         }
         let r2 = r.clone();
         add(&mut v, "Download…", "ctx-download", move || download(r2.clone()));
+        let r2 = r.clone();
+        add(&mut v, "Check out or in…", "ctx-checkout", move || {
+            glib::spawn_future_local(check_out(r2.clone()));
+        });
     }
     let r2 = r.clone();
     let dir = e.dir;
@@ -859,6 +869,47 @@ pub fn menu_choice(name: &str, choice: &str) -> bool {
             true
         }
         None => false,
+    }
+}
+
+/// The file for this person alone for some days (osada's own lock), or given back.
+async fn check_out(r: Req) {
+    let Some(rem) = state::remote() else { return };
+    let (rr, l, p) = (rem.clone(), r.loc.clone(), r.path.clone());
+    let w = match gio::spawn_blocking(move || rr.who(&l, &p)).await {
+        Ok(Ok(w)) => w,
+        Ok(Err(e)) => return say(&e.to_string()),
+        Err(_) => return say("failed"),
+    };
+    let at = serde_json::json!({ "loc": r.loc, "path": r.path });
+    let (url, body, done) = match &w.lock {
+        Some(k) if k.mine && k.checkout.is_some() => {
+            let b = dialogs::ask(&format!("{} is checked out by you", r.name), "Checked in, the others can write it again.", &["Check in", "Cancel"]).await;
+            if b != Some(0) {
+                return;
+            }
+            ("/api/checkout/end", at, format!("{}: checked in", r.name))
+        }
+        Some(k) => return dialogs::tell(&format!("{} is not free", r.name), &format!("{} has it in {}.", if k.mine { "Your own program" } else { &k.user }, k.app)),
+        None if !w.write => return say(&format!("{}: read only for you", r.name)),
+        None => {
+            let days = [3, 14, 30];
+            let b = dialogs::ask(
+                &format!("Check out {}", r.name),
+                "Only you can write it for as long as you have it, also without a connection. The others read it, and see that you have it and until when.",
+                &["3 days", "14 days", "30 days", "Cancel"],
+            )
+            .await;
+            let Some(n) = b.and_then(|i| days.get(i)) else { return };
+            let mut at = at;
+            at["days"] = serde_json::json!(n);
+            ("/api/checkout", at, format!("{}: checked out for {n} days", r.name))
+        }
+    };
+    match gio::spawn_blocking(move || rem.post(url, &body)).await {
+        Ok(Ok(_)) => say(&done),
+        Ok(Err(e)) => say(&e.to_string()),
+        Err(_) => say("failed"),
     }
 }
 

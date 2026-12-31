@@ -355,6 +355,10 @@ impl NodeBridge {
 }
 
 impl Bridge for NodeBridge {
+    fn login_name(&self, name: &str) -> String {
+        self.0.login_name(name)
+    }
+
     fn admin_event(&self, event: serde_json::Value) {
         self.0.log_admin_value(event);
     }
@@ -403,12 +407,12 @@ impl Bridge for NodeBridge {
         self.0.sign_out(token, addr);
     }
 
-    fn change_password(&self, token: String, old: String, new: String) -> BoxFuture<'static, Result<(), String>> {
+    fn change_password(&self, token: String, old: String, new: String) -> BoxFuture<'static, Result<String, String>> {
         let node = self.0.clone();
         async move {
             let (s, u) = node.session(&token).ok_or("not signed in")?;
             let actor = Actor { user: u, sid: s.sid, addr: s.addr, via: None };
-            node.change_password(&actor, &old, &new).await
+            node.change_password(&actor, &old, &new).await.map(|(token, _)| token)
         }
         .boxed()
     }
@@ -603,6 +607,15 @@ impl web::Hooks for Hooks {
             .unwrap_or_default()
     }
 
+    fn own_keys(&self, user: &str) -> serde_json::Value {
+        let n = |sql: &str| self.0.with(|c| c.query_row(sql, [user], |r| r.get::<_, i64>(0))).unwrap_or(0);
+        json!({
+            "devices": n("SELECT COUNT(*) FROM devices d JOIN users u ON u.id = d.user_id WHERE u.sub = ?1")
+                + n("SELECT COUNT(*) FROM dav_passwords p JOIN users u ON u.id = p.user_id WHERE u.sub = ?1"),
+            "api_keys": n("SELECT COUNT(*) FROM api_keys k JOIN users u ON u.id = k.owner_id WHERE u.sub = ?1"),
+        })
+    }
+
     // a person's own settings (Round 44: status, working hours), in user_prefs by the account's `sub`
     fn pref(&self, user: &str, name: &str) -> Option<String> {
         self.0
@@ -669,7 +682,8 @@ async fn outside(State(app): State<Arc<App>>, req: Request, next: Next) -> Respo
             }
         }
     }
-    let signin = matches!(req.uri().path(), "/api/signin" | "/api/signin/totp");
+    // every step that may end in a session (Round 66: the one with a security key was not named)
+    let signin = req.uri().path().starts_with("/api/signin") || req.uri().path() == "/api/account/password";
     let res = next.run(req).await;
     if !signin {
         return res;
@@ -784,12 +798,13 @@ pub async fn serve(cfg: osada1::Config) -> Result<(), String> {
     // where it is on this node's disk; for sites' folders and containers' osada folders
     let (ldb, lroot, lgroups, lnode) = (app.db.clone(), app.cfg.data.join("users"), app.cfg.data.join("groups"), node.clone());
     let resolve: Arc<dyn Fn(&crate::sites::Link) -> Result<PathBuf, String> + Send + Sync> = Arc::new(move |l: &crate::sites::Link| {
+        let mut whose = lgroups.clone();
         let mut p = if let Some(token) = l.share.as_deref().filter(|t| !t.is_empty()) {
             type Row = (String, Option<i64>, String, i64, Option<i64>);
             let row: Row = ldb
                 .with(|c| {
                     c.query_row(
-                        "SELECT u.username, l.mount_id, l.path, l.is_dir, l.expires FROM links l JOIN users u ON u.id = l.owner_id WHERE l.token = ?1",
+                        "SELECT u.username, l.mount_id, l.path, l.is_dir, l.expires FROM links l JOIN users u ON u.id = l.owner_id WHERE l.token = ?1 AND u.disabled = 0",
                         [token],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                     )
@@ -806,6 +821,7 @@ pub async fn serve(cfg: osada1::Config) -> Result<(), String> {
                 return Err("the link is to a file, not a folder".into());
             }
             let mut p = lroot.join(&owner);
+            whose.clone_from(&p);
             for part in path.split('/').filter(|x| !x.is_empty() && *x != ".") {
                 if part == ".." {
                     return Err("not a path".into());
@@ -814,12 +830,14 @@ pub async fn serve(cfg: osada1::Config) -> Result<(), String> {
             }
             p
         } else if let Some(g) = l.group.as_deref().filter(|g| !g.is_empty()) {
-            lgroups.join(lnode.group_id(g).ok_or_else(|| format!("no group {g}"))?)
+            whose = lgroups.join(lnode.group_id(g).ok_or_else(|| format!("no group {g}"))?);
+            whose.clone()
         } else {
             let name: String = ldb
                 .with(|c| c.query_row("SELECT username FROM users WHERE username = ?1 OR sub = ?1", [&l.user], |r| r.get(0)))
                 .map_err(|_| format!("no user {}", l.user))?;
-            lroot.join(&name)
+            whose = lroot.join(&name);
+            whose.clone()
         };
         for part in l.path.split('/').filter(|x| !x.is_empty() && *x != ".") {
             if part == ".." {
@@ -827,11 +845,18 @@ pub async fn serve(cfg: osada1::Config) -> Result<(), String> {
             }
             p.push(part);
         }
-        Ok(p)
+        // a link in it (a container's that writes there) does not make it another's (Round 66)
+        match (std::fs::canonicalize(&p), std::fs::canonicalize(&whose)) {
+            (Ok(r), Ok(w)) if !r.starts_with(&w) => Err("it leads out of the folder it is in".into()),
+            (Ok(r), Ok(_)) => Ok(r),
+            _ => Ok(p),
+        }
     });
     let lr = resolve.clone();
     let links: crate::websrv::Links = Arc::new(move |l: &crate::sites::Link| lr(l).ok());
     node.set_links(links.clone());
+    let host = |u: &str| u.split("://").nth(1).map(|h| h.split(['/', ':']).next().unwrap_or(h).to_ascii_lowercase()).filter(|h| !h.is_empty());
+    node.set_own_names([app.cfg.public_url.as_deref(), app.cfg.oidc_issuer.as_deref()].into_iter().flatten().filter_map(host).collect());
     // the containers of the sites that run here, their osada folders found here (D-U23, Round 18)
     {
         let (wn, wd, wme, wr) = (node.clone(), dir.clone(), node.me().clone(), resolve.clone());
@@ -878,8 +903,8 @@ pub async fn serve(cfg: osada1::Config) -> Result<(), String> {
         (crate::egress::KIND, crate::egress::server(egress_placement, node.me().clone())),
         (crate::linkstats::BW_KIND, crate::linkstats::server()),
         // a live backup kept here (Round 14), under the node folder
-        (crate::livetarget::KIND, crate::livetarget::server({ let d = dir.clone(); Arc::new(move || d.clone()) })),
-        (crate::livetarget::WEB_MIRROR, crate::livetarget::web_mirror_server(dir.clone())),
+        (crate::livetarget::KIND, crate::relay::only(crate::placement::Placement::core, node.clone(), crate::livetarget::server({ let d = dir.clone(); Arc::new(move || d.clone()) }))),
+        (crate::livetarget::WEB_MIRROR, crate::relay::only(crate::relay::web_authority, node.clone(), crate::livetarget::web_mirror_server(dir.clone()))),
         (crate::relay::KIND, crate::relay::home(
         relayed,
         // edges, and the other nodes of the files service (a replica passes writes on, D-R5)
@@ -890,14 +915,14 @@ pub async fn serve(cfg: osada1::Config) -> Result<(), String> {
         Arc::new(move |host: &str| names.proxies().iter().any(|(_, m)| m.host.as_deref() == Some(host))),
     )),
         // the pieces storage groups keep here (Round 26), in this node's files folder
-        (crate::pieces::KIND, crate::pieces::server({
+        (crate::pieces::KIND, crate::relay::only(crate::placement::Placement::core, node.clone(), crate::pieces::server({
             let (pn, pd) = (node.clone(), dir.clone());
             Arc::new(move || {
                 let me = pn.me().clone();
                 let fd = pn.cluster_state().placement.nodes.get(&me).and_then(|n| n.files_dir.clone());
                 crate::filesdir::base(&pd, fd.as_deref(), &me).0
             })
-        })),
+        }))),
         // the files service on several nodes (D-R5): health, the databases, homes on this disk
         (crate::spread::HEALTH, fsp.health_server()),
         (crate::spread::DB, fsp.db_server()),

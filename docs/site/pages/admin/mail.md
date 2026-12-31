@@ -22,7 +22,8 @@ osada keeps the mailboxes, and Stalwart is made to match within a minute, or at 
 now**. **new mailbox**, or **make one** on a user's card, makes one. A click on a mailbox:
 
 - change its **address**: the account is renamed in Stalwart and its mail stays;
-- its **other addresses**, one a line. `*@domain` makes it that domain's **catch-all**;
+- its **other addresses**, one a line. `*@domain` makes it that domain's **catch-all**: mail to
+  every address of the domain nobody has comes to it, and it can send as any of them (see below);
 - its **size**;
 - turn it **off**;
 - **remove** it, keeping Stalwart's account, or with its mail (type the address to confirm).
@@ -30,6 +31,18 @@ now**. **new mailbox**, or **make one** on a user's card, makes one. A click on 
 Accounts Stalwart already had show as **Stalwart only** until adopted: on a user's card, or
 **adopt** for those the page can match to a user. Adopting changes nothing in Stalwart; osada takes
 their other addresses and catch-alls from it first.
+
+### Sending as a catch-all
+
+Write from `anything@domain` in the webmail or a mail program: the message goes out as that address and
+is signed for its domain, so it passes a DMARC policy of reject. An address that belongs to another
+mailbox stays that mailbox's alone.
+
+osada does it with a sub-addressing rule on the domain in Stalwart (1.2.3 or later), which counts every
+free address as the mailbox's own address in that domain. A mailbox that has none there is given one,
+named as its address (`anna@domain`, or `anna-2@domain` when somebody has that). A sub-addressing
+rule you set yourself in Stalwart, or sub-addressing turned off there, is left as it is; then only the
+mailbox's own addresses can be sent from. The rule goes when the catch-all does.
 
 ## The mail server's settings
 

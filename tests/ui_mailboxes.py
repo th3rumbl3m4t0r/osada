@@ -47,6 +47,18 @@ def catch_alls():
     return {d["name"]: d.get("catchAllAddress") for d in sw("x:Domain/get", {"properties": ["name", "catchAllAddress"]})["list"]}
 
 
+def sending():
+    """Whose a domain's free addresses are to send as (Round 63): the local part in its rule; 0.16 has none."""
+    out = {}
+    for d in sw("x:Domain/get", {"properties": ["name", "enable", "subAddressing"]})["list"]:
+        out[d["name"]] = ((d.get("subAddressing") or {}).get("customRule") or {}).get("else")
+    return out
+
+
+def v1():
+    return all("enable" in d for d in sw("x:Domain/get", {"properties": ["name", "enable", "isEnabled"]})["list"])
+
+
 def api(b, method, path, body=None):
     js = f"fetch({json.dumps(path)}, {{method: {json.dumps(method)}, headers: {{'content-type': 'application/json', 'x-shelf': '1'}}{', body: ' + json.dumps(json.dumps(body)) if body is not None else ''}}}).then(async r => [r.status, await r.json().catch(() => null)])"
     return b.js(js)
@@ -112,6 +124,8 @@ try:
     click(b, "save")
     check("Stalwart has the alias", until("alias", lambda: accounts()["anna@anna.ca.example.org"]["aliases"] == ["a@example.org"]), accounts())
     check("and the catch-all", until("catch-all", lambda: catch_alls().get("example.org") == "anna@anna.ca.example.org"), catch_alls())
+    api(b, "POST", "/api/admin/mail/action", {"op": "reconcile"})
+    check("and may send as every free address there", until("sending", lambda: sending().get("example.org") == ("'a'" if v1() else None)), sending())
     check("ben's alias is refused for anna", api(b, "POST", "/api/admin/mail/action", {"op": "mailbox_set", "user": uid["ben"], "address": "a@example.org"})[0] == 400)
 
     # a new address: renamed in Stalwart

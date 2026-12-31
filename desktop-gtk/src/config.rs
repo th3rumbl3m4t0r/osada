@@ -6,7 +6,8 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-/// How a file opens: "office" (osada's office in the browser, with everyone in it), "program"
+/// How a file opens: "office" (osada's office, with everyone in it: its app here, else the browser),
+/// "browser" (osada's office there in any case), "program"
 /// (`app`, a desktop entry's id), "system" (the system's program for its type), "ask".
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
 #[serde(default)]
@@ -30,6 +31,10 @@ pub struct Config {
     pub files: BTreeMap<String, Choice>,
     /// the browser for osada's office: "" (the system's default browser) or a command
     pub browser: String,
+    /// osada's office: "" (its apps on this computer, where they are) or "browser"
+    pub office_in: String,
+    /// the version of the office's apps osada had the last time (for when there is no connection)
+    pub craft_pin: String,
     /// osada in GNOME Files (a GIO WebDAV mount and a bookmark)
     pub files_mount: bool,
     pub autostart: bool,

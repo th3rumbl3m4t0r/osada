@@ -1,0 +1,7 @@
+# The browser and desktop tests of the office (tests/office): Chromium without a window, a
+# software-drawn screen for the native apps, LibreOffice to look at what was saved.
+FROM quay.io/fedora/fedora:43
+RUN dnf -y -q install --setopt=install_weak_deps=False chromium-headless python3 python3-pillow procps-ng iproute \
+    libreoffice-writer libreoffice-calc libreoffice-impress dejavu-sans-fonts liberation-fonts google-carlito-fonts \
+    mesa-dri-drivers mesa-vulkan-drivers mesa-libGL mesa-libEGL libxkbcommon-x11 xorg-x11-server-Xvfb xdotool && dnf clean all
+RUN dnf -y -q install --setopt=install_weak_deps=False gtk4 dbus-daemon shared-mime-info openbox alsa-lib && dnf clean all

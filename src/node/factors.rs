@@ -24,8 +24,11 @@ impl Node {
 
     /// A new TOTP secret for the actor, to show; kept once confirmed.
     pub fn begin_totp(&self, actor: &Actor) -> Result<Value, String> {
-        if self.has_totp(&actor.user).is_none() {
-            return Err("this node does not keep your secrets".into());
+        match self.has_totp(&actor.user) {
+            None => return Err("this node does not keep your secrets".into()),
+            // a new one would replace it without a code of the old one
+            Some(true) => return Err("your account has TOTP: take it off first (with a code of it)".into()),
+            Some(false) => self.confirmed(actor)?,
         }
         let s = hex::decode(random_hex(totp::SECRET_LEN)).expect("hex");
         let uri = totp::uri("osada", &actor.user.name, &s);
@@ -84,6 +87,7 @@ impl Node {
     pub async fn reset_totp(self: &Arc<Self>, actor: &Actor, id: &str) -> Result<(), String> {
         let u = self.find_user(id).ok_or("no such user")?;
         self.require(actor, Perm::PasswordSet, u.ou)?;
+        self.holds_all_of(actor, &u)?;
         self.store_totp(&u, None, &actor.label()).await?;
         self.log_auth_as(actor, "totp_removed", Verbosity::Minimal, json!({ "user": u.id, "name": u.name, "why": "reset by an administrator" }));
         Ok(())

@@ -240,7 +240,7 @@ async fn upload(
         return Err(AppError::bad("no file name"));
     }
     // a file somebody has open in a program (Round 40, locks.rs)
-    locks::web_check(&files::store_of(&t), &t.path.to_string(), false)?;
+    locks::web_check(&files::store_of(&t), &t.path.to_string(), false, key.owner.id)?;
     let cur = match t.backend.stat(&t.path).await {
         Ok(e) => Some(e),
         Err(FsError::NotFound) => None,
@@ -305,7 +305,7 @@ async fn remove(
         return Err(AppError::bad("the key's own folder cannot be deleted"));
     }
     let e = t.backend.stat(&t.path).await?;
-    locks::web_check(&files::store_of(&t), &t.path.to_string(), true)?;
+    locks::web_check(&files::store_of(&t), &t.path.to_string(), true, key.owner.id)?;
     if let Some(want) = header_str(&headers, header::IF_MATCH) {
         if e.is_dir || (want != "*" && e.etag() != want) {
             return Err(precondition("the file changed (If-Match)"));
@@ -356,8 +356,8 @@ async fn mv(State(app): State<Arc<App>>, key: Key, Json(req): Json<MoveReq>) -> 
     let t = key.target(&app, "").await?;
     let (from, to) = (t.at(&req.from)?, t.at(&req.to)?);
     let store = files::store_of(&t);
-    locks::web_check(&store, &from.to_string(), true)?;
-    locks::web_check(&store, &to.to_string(), true)?;
+    locks::web_check(&store, &from.to_string(), true, key.owner.id)?;
+    locks::web_check(&store, &to.to_string(), true, key.owner.id)?;
     files::move_item(&app, &t, &from, &to).await?;
     locks::forget(&store, &from.to_string());
     files::changed(&app, &t);

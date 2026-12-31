@@ -38,6 +38,7 @@ use tokio_rustls::{
     TlsAcceptor,
 };
 
+use crate::serve::Held;
 use crate::osada1::{
     crypto,
     db::{self, Db},
@@ -59,18 +60,6 @@ pub struct Remote(pub IpAddr);
 /// listener and the TLS ones alike.
 #[derive(Clone, Copy, Debug)]
 pub struct PeerAddr(pub SocketAddr);
-
-impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>> for PeerAddr {
-    fn connect_info(s: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
-        PeerAddr(*s.remote_addr())
-    }
-}
-
-impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsListener>> for PeerAddr {
-    fn connect_info(s: axum::serve::IncomingStream<'_, TlsListener>) -> Self {
-        PeerAddr(*s.remote_addr())
-    }
-}
 
 /// `<data>/edge`: token, cert.pem, key.pem, and edge.env to copy to the edge host
 fn dir(data: &Path) -> std::path::PathBuf {
@@ -177,8 +166,7 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 /// TLS on top of a TCP listener (the edge's, the LAN's https); handshakes run
 /// concurrently so a stalled one does not hold up the rest.
 pub struct TlsListener {
-    rx: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
-    addr: SocketAddr,
+    rx: mpsc::Receiver<(Held<TlsStream<TcpStream>>, SocketAddr)>,
 }
 
 impl TlsListener {
@@ -207,6 +195,8 @@ impl TlsListener {
                 if crate::bans::refuse(peer.ip()) {
                     continue;
                 }
+                // (the handshake counts too)
+                let Some(slot) = crate::serve::slot(peer.ip()) else { continue };
                 let (acceptor, tx, pass) = (acceptor.clone(), tx.clone(), pass.clone());
                 tokio::spawn(async move {
                     if let Some(pass) = pass {
@@ -220,7 +210,7 @@ impl TlsListener {
                     }
                     match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(s)).await {
                         Ok(Ok(t)) => {
-                            let _ = tx.send((t, peer)).await;
+                            let _ = tx.send((Held(t, slot), peer)).await;
                         }
                         Ok(Err(e)) => tracing::debug!("tls from {peer}: {e}"),
                         Err(_) => tracing::debug!("tls from {peer}: handshake timed out"),
@@ -228,23 +218,19 @@ impl TlsListener {
                 });
             }
         });
-        Ok(TlsListener { rx, addr })
+        Ok(TlsListener { rx })
     }
 }
 
-impl axum::serve::Listener for TlsListener {
+impl crate::serve::Accept for TlsListener {
     type Io = TlsStream<TcpStream>;
-    type Addr = SocketAddr;
+    const HTTPS: bool = true;
 
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+    async fn next(&mut self) -> (Held<Self::Io>, SocketAddr) {
         match self.rx.recv().await {
             Some(c) => c,
             None => std::future::pending().await,
         }
-    }
-
-    fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        Ok(self.addr)
     }
 }
 

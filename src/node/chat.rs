@@ -310,6 +310,10 @@ impl Node {
 
     /// A new room made by `actor`, with `members` (user names): its id.
     pub async fn chat_create(self: &Arc<Self>, actor: &Actor, name: &str, members: &[String]) -> Result<String, String> {
+        let have = self.lock().rooms.values().filter(|f| f.state.kind == Some(RoomKind::Room) && f.state.members.get(&actor.user.id) == Some(&chat::Role::Owner)).count();
+        if have >= 200 {
+            return Err("you have made 200 rooms: leave or delete some first".into());
+        }
         let mut ids = self.chat_user_ids(members)?;
         ids.retain(|i| *i != actor.user.id);
         ids.sort();

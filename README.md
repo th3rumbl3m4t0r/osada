@@ -22,21 +22,21 @@ or anywhere, and **edges** with public addresses that answer https and relay to 
   ignored, "phrases", -word) or by a regular expression. A full-text index (SQLite FTS5) takes a
   change in within seconds.
 - **Editors that save by themselves** and take in what others save meanwhile (a three-way
-  merge): text, Markdown, CSV, rich text, and **the office**, LibreOffice compiled to
-  WebAssembly with its whole interface, for documents, spreadsheets, presentations and drawings
-  (Word, Excel, PowerPoint and OpenDocument files), merged by sheet, row and cell, paragraph and
-  table, slide and shape. It shows who else has the file open, and takes osada's colours by
-  night and by day. Basic and VBA macros run when the person says so (osada's own build of the
-  engine, `deploy/office-engine/`). A file opens at once: osada draws it as LibreOffice will
-  (Calc's grid, Writer's pages, Impress's and Draw's page) while LibreOffice loads under it, and
-  "edit" is instant. Cells typed in a spreadsheet show in the others' copies within half a second;
-  two people changing one cell at once are told, in red. osada's own toolbar goes around it.
-- **A desktop app** (`osada-desktop`): since 0.3 a GTK 4 app in Rust (`desktop-gtk/`) for EL10,
-  Fedora 44 and FreeBSD 15, in osada's look. A file opens in a program on the computer, locked in
-  osada while it is open, and every save goes back up at once; office files open in osada's
-  office in the browser, with everyone in them at once; osada in GNOME Files, mail and calendar
-  with maildot. Its settings set up **synced folders**. EL9 keeps 0.2.5, the Electron app
-  (`desktop/`), with the same office for files on the computer.
+  merge): text, Markdown, CSV, rich text.
+- **The office**: Word, Excel and PowerPoint files open in WordCraft, GridCraft and DeckCraft
+  (ArtCraft's, with osada's part built in: `office/`, `deploy/craft/`; the package `osada-office`):
+  several people in one document at the same time, every change at once with everyone, one's own
+  undo, saved into the file by itself. Without a connection a file nobody else has goes on being
+  edited; a shared one can be checked out. The other formats (OpenDocument, the old Office ones,
+  drawings) open in LibreOffice compiled to WebAssembly (`deploy/office-engine/`), with Basic and
+  VBA macros when the person says so, merged by sheet, row and cell, paragraph and table, slide and
+  shape; so do Word's, Excel's and PowerPoint's where somebody wants it.
+- **A desktop app** (`osada-desktop`, `desktop-gtk/`): a GTK 4 app in Rust for EL 10, Fedora 44
+  and FreeBSD 15, in osada's look. A file opens in a program on the computer, locked in osada
+  while it is open, and every save goes back up at once; with `osada-craft` (EL 10 and Fedora) the
+  same office in windows of its own, without a web engine; osada in GNOME Files, mail and calendar
+  with maildot. Its settings set up **synced folders**. EL 9 keeps 0.2.5, the Electron app
+  (`desktop/`).
 - **Synced folders** (`osada-sync`, a small program of its own, for Linux and FreeBSD): a folder
   on a computer kept the same as a folder in osada, both ways, on every computer (a KeePass
   database saved on one is on the others within seconds); the newer change wins, the other is
@@ -100,10 +100,10 @@ Then the first node, on one machine with a public address and a name in the DNS:
 
     osada-setup first --edge --public-name osada.example.org --firewall
 
-The desktop app, on Rocky Linux, AlmaLinux and RHEL 9 and 10 (the same repository), and
-synced folders on EL, Fedora, Debian and Ubuntu:
+The desktop app and its office, on Rocky Linux, AlmaLinux and RHEL 10 and on Fedora 44 (the same
+repository), and synced folders on EL, Fedora, Debian and Ubuntu:
 
-    dnf install -y osada-desktop osada-sync
+    dnf install -y osada-desktop osada-craft osada-sync
 
 FreeBSD 15 has a pkg repository of its own there with the desktop app, osada-sync and maildot
 (the [mail app](https://github.com/th3rumbl3m4t0r/jmaildot)): see
@@ -136,6 +136,7 @@ for EL9, EL10 and Fedora, .debs and the apt repository, and their page).
 | `src/osada1/` | files, wiki, sharing, public links, OIDC provider, federation (the modules from 0.1) |
 | `static/`, `static1/` | the pages (vanilla JS, no build step) |
 | `web/zetaoffice/` | the office page (LibreOffice compiled to WebAssembly): autosave, the merge, macros; `deploy/zetaoffice-site.sh` puts it on a node |
+| `office/`, `deploy/craft/` | the office for Word, Excel and PowerPoint files: osada's part of WordCraft, GridCraft and DeckCraft (rooms, the merge, the bar), the patches to them, and their build (`craft.sh`) |
 | `deploy/office-engine/` | the engine's build: LibreOffice for WebAssembly with Basic and VBA (patches to its WASM bridge) |
 | `desktop-gtk/` | the desktop app (GTK 4, Rust) from 0.3, its RPM and FreeBSD package |
 | `desktop/` | the desktop app 0.2 (Electron) and its RPM |
@@ -154,6 +155,7 @@ GNU Affero General Public License as published by the Free Software Foundation, 
 License ([LICENSE](LICENSE)). It is distributed in the hope that it will be useful, but WITHOUT
 ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
 PURPOSE. Stalwart, which the `stalwart` package repackages, is its authors' work under the
-AGPL-3.0. The office engine is LibreOffice (MPL-2.0) and zetajs (MIT, `web/zetaoffice/`); the
-desktop app bundles Electron (MIT); the Excel files in `tests/data/office28/` come from
-LibreOffice's tests (MPL-2.0).
+AGPL-3.0. The office engine is LibreOffice (MPL-2.0) and zetajs (MIT, `web/zetaoffice/`);
+WordCraft, GridCraft and DeckCraft, which `deploy/craft/craft.sh` fetches and `office/patches/`
+changes, are ArtCraft's (MIT or Apache-2.0); the EL 9 desktop app bundles
+Electron (MIT); the Excel files in `tests/data/office28/` come from LibreOffice's tests (MPL-2.0).

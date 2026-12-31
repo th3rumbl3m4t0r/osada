@@ -49,6 +49,10 @@ const ACCESS_SECS: i64 = 3600;
 const REFRESH_SECS: i64 = 30 * 86400;
 /// sign-ins and codes held at once; past this, new ones are refused
 const MAX_HELD: usize = 10_000;
+/// of one visitor's network, or one person
+const MAX_MINE: usize = 50;
+/// the longest parameters of a sign-in, all together (they are held till it is done)
+const MAX_ASKED: usize = 8 << 10;
 /// the scopes understood here; others asked for are left out of the grant
 const SCOPES: &[&str] = &["openid", "profile", "email", "offline_access"];
 
@@ -81,6 +85,8 @@ struct Pending {
     since: i64,
     /// prompt=login or max_age: only a login after `since` will do
     relogin: bool,
+    /// the network it was asked from (limiter.rs)
+    from: String,
 }
 
 #[derive(Clone)]
@@ -458,6 +464,17 @@ struct AuthReq {
     login_hint: Option<String>,
 }
 
+impl AuthReq {
+    /// How long its parameters are, all together.
+    fn len(&self) -> usize {
+        [&self.response_type, &self.client_id, &self.redirect_uri, &self.scope, &self.state, &self.nonce, &self.code_challenge, &self.code_challenge_method, &self.prompt, &self.max_age, &self.response_mode, &self.request, &self.request_uri, &self.login_hint]
+            .into_iter()
+            .flatten()
+            .map(String::len)
+            .sum()
+    }
+}
+
 /// Everything but the unreserved characters (RFC 3986 §2.3), so a state
 /// like `a-b_c` comes back as it went.
 const QUERY: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
@@ -527,9 +544,16 @@ fn has_scope(scope: &str, s: &str) -> bool {
 }
 
 /// Keeps `v` under a new random id, after dropping what is no longer `alive`.
-fn hold<T>(map: &Mutex<HashMap<String, T>>, v: T, alive: impl Fn(&T) -> bool) -> Option<String> {
+/// `mine`: whether an entry is of the same visitor (or person), who holds at most [`MAX_MINE`]: the
+/// oldest goes for a new one (Round 66: one visitor filled the list, and nobody could sign in).
+fn hold<T>(map: &Mutex<HashMap<String, T>>, v: T, alive: impl Fn(&T) -> bool, mine: impl Fn(&T) -> bool, since: impl Fn(&T) -> i64) -> Option<String> {
     let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
     m.retain(|_, x| alive(x));
+    if m.values().filter(|x| mine(x)).count() >= MAX_MINE {
+        if let Some(k) = m.iter().filter(|(_, x)| mine(x)).min_by_key(|(_, x)| since(x)).map(|(k, _)| k.clone()) {
+            m.remove(&k);
+        }
+    }
     if m.len() >= MAX_HELD {
         return None;
     }
@@ -569,6 +593,9 @@ async fn authorize_post(
 }
 
 fn authorize(app: &App, remote: Option<Extension<Remote>>, https: bool, headers: &HeaderMap, req: AuthReq) -> Response {
+    if req.len() > MAX_ASKED {
+        return error_page("a sign-in's parameters are too long");
+    }
     let iss = match issuer(app, &remote, https) {
         Ok(i) => i,
         Err(e) => return e.into_response(),
@@ -624,8 +651,9 @@ fn authorize(app: &App, remote: Option<Extension<Remote>>, https: bool, headers:
         Some((user, at)) if !relogin => finish(app, iss, &client, &uri, &out, &req, &user, at),
         _ if prompt.contains(&"none") => fail("login_required", "not logged in to osada"),
         _ => {
-            let p = Pending { client: client.id, req: req.clone(), since: t, relogin };
-            match hold(&app.oidc.pending, p, |p| t - p.since < PENDING_SECS) {
+            let from = remote.as_ref().map_or_else(|| "lan".to_string(), |Extension(Remote(ip))| crate::limiter::net(*ip));
+            let p = Pending { client: client.id, req: req.clone(), since: t, relogin, from: from.clone() };
+            match hold(&app.oidc.pending, p, |p| t - p.since < PENDING_SECS, |p| p.from == from && from != "lan", |p| p.since) {
                 Some(id) => to_login(app, &id, &client, req.login_hint.as_deref()),
                 None => fail("temporarily_unavailable", "too many sign-ins at once"),
             }
@@ -697,7 +725,7 @@ fn finish(app: &App, iss: &str, client: &Client, uri: &str, out: &str, req: &Aut
         used: false,
     };
     let (grant_id, scope_now) = (code.grant.clone(), code.scope.clone());
-    let Some(code) = hold(&app.oidc.codes, code, |c| c.expires > t) else {
+    let Some(code) = hold(&app.oidc.codes, code, |c| c.expires > t, |c| c.user == user.id, |c| c.expires) else {
         return back(out, &[("error", "temporarily_unavailable"), ("error_description", "too many sign-ins at once")], state, iss);
     };
     tracing::info!("{} signed in to {}{}", user.username, client.name, if out != uri { " (through apptab)" } else { "" });

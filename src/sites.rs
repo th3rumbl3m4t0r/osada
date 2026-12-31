@@ -67,9 +67,10 @@ pub struct Site {
 
 impl Site {
     /// Whether changing it needs infrastructure rights (D-U28): a container,
-    /// an upstream or routes reach the nodes and what is behind them.
+    /// an upstream or routes reach the nodes and what is behind them, a link to an osada folder
+    /// (Round 66) shows and changes what is somebody else's.
     pub fn infra(&self) -> bool {
-        !matches!(self.content, Content::Static { .. }) || !self.routes.is_empty() || self.under_web
+        !matches!(self.content, Content::Static { link: None, .. }) || !self.routes.is_empty() || self.under_web
     }
 }
 
@@ -318,9 +319,16 @@ fn valid_env_key(k: &str) -> bool {
     !k.is_empty() && k.len() <= 128 && (k.as_bytes()[0].is_ascii_alphabetic() || k.starts_with('_')) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// Folders of osada's own in `<data>/web/`, where each site has one of its name: `actions` holds
+/// what the node asks of its root agent (Round 66: a site called so could ask it too).
+pub const RESERVED: &[&str] = &["actions"];
+
 /// What is wrong with the web instance `name`, if anything (node control's check).
 pub fn check(name: &str, m: &Module, p: &Placement) -> Option<String> {
     let Some(site) = &m.site else { return Some("a web instance needs its site".into()) };
+    if RESERVED.contains(&name) {
+        return Some(format!("{name} is a folder of osada's own beside the sites': another name"));
+    }
     if m.host.is_some() || m.upstream.is_some() {
         return Some("a web instance has names, not a host and an upstream".into());
     }

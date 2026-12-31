@@ -1,9 +1,10 @@
 //! osada desktop: your osada's files on this computer. A GTK 4 app (no web engine of its own):
 //! the files window, files opened in this computer's programs (locked in osada while open, each save
-//! going up), office files in osada's office in the browser (with everyone in them at once), osada
+//! going up), office files in osada's office (its apps here, else the browser: everyone in them at once), osada
 //! in Files, synced folders (osada-sync). Mail and calendar are maildot's.
 mod apps;
 mod config;
+mod craft;
 mod debug;
 mod dialogs;
 mod files;
@@ -62,7 +63,7 @@ fn actions(app: &gtk::Application) {
             .logo_icon_name(state::APP_ID)
             .comments("Your osada's files on this computer: opened in its programs, saved back to osada; office files in osada's office, with everyone in them at once.")
             .license_type(gtk::License::Agpl30Only)
-            .website("https://wiki.example.org/desktop/")
+            .website("https://wiki.th3rumbl3.com/desktop/")
             .modal(true)
             .build();
         if let Some(w) = state::app().and_then(|a| a.active_window()) {
@@ -72,8 +73,9 @@ fn actions(app: &gtk::Application) {
     });
     add("quit", || {
         glib::spawn_future_local(async {
-            if !opened::finish_all().await {
-                let r = dialogs::ask("Quit anyway?", "Some open files are not saved to osada yet. The copies stay here; osada desktop saves them up when it starts again.", &["Quit", "Cancel"]).await;
+            let office = craft::close_all().await;
+            if !opened::finish_all().await || !office {
+                let r = dialogs::ask("Quit anyway?", "Some open files are not saved to osada yet. They stay here: osada desktop saves them up when it starts again (what is open in osada's office, when you open it there again).", &["Quit", "Cancel"]).await;
                 if r != Some(0) {
                     return;
                 }
@@ -90,7 +92,7 @@ fn actions(app: &gtk::Application) {
 
 /// kept running while files are open in programs (their saves go up), windows or not
 fn hold_while_open() {
-    let n = opened::count();
+    let n = opened::count() + craft::running();
     HOLD_OPEN.with(|h| {
         let mut h = h.borrow_mut();
         if n > 0 && h.is_none() {
@@ -112,6 +114,7 @@ fn startup(app: &gtk::Application) {
         openwin::refresh();
     });
     opened::start();
+    craft::start();
     hold_while_open();
     // 0.2's (Electron) start with the session ran a program that is gone now
     let old = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| config::home().join(".config")).join("autostart/osada-desktop.desktop");

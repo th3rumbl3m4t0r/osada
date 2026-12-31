@@ -1,0 +1,27 @@
+[package]
+name = "osada-deck"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "DeckCraft's presentation in an osada room"
+publish = false
+workspace = "../../src/deckcraft"
+
+[dependencies]
+osada-sync = { path = "../sync" }
+osada-host = { path = "../host" }
+egui = { workspace = true }
+deckcraft-engine = { path = "../../src/deckcraft/crates/engine" }
+deckcraft-text = { path = "../../src/deckcraft/crates/text" }
+serde = "1"
+serde_json = "1"
+sha2 = "0.10"
+log = "0.4"
+base64 = "0.22"
+
+[lib]
+name = "osada_deck"
+
+[dev-dependencies]
+osada-testing = { path = "../testing" }
+base64 = "0.22"

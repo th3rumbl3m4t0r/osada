@@ -763,12 +763,12 @@ async fn serve(args: &[String]) -> Result<()> {
         (osada::relay::CACHE_KIND, osada::relay::cache_server()),
         (osada::linkstats::BW_KIND, osada::linkstats::server()),
         // a live backup kept here (Round 14): in this node's files folder
-        (osada::livetarget::KIND, osada::livetarget::server({ let f = files.clone(); Arc::new(move || f.clone()) })),
+        (osada::livetarget::KIND, osada::relay::only(osada::placement::Placement::core, node.clone(), osada::livetarget::server({ let f = files.clone(); Arc::new(move || f.clone()) }))),
         // a site's copy from the authoritative web node (Round 16), in this node's web/
-        (osada::livetarget::WEB_MIRROR, osada::livetarget::web_mirror_server(dir.clone())),
+        (osada::livetarget::WEB_MIRROR, osada::relay::only(osada::relay::web_authority, node.clone(), osada::livetarget::web_mirror_server(dir.clone()))),
         // the pieces storage groups keep here (Round 26), in this node's files folder
-        (osada::pieces::KIND, osada::pieces::server({ let f = files.clone(); Arc::new(move || f.clone()) })),
-                // the nightly backup's parts from this node (Round 17), for home
+        (osada::pieces::KIND, osada::relay::only(osada::placement::Placement::core, node.clone(), osada::pieces::server({ let f = files.clone(); Arc::new(move || f.clone()) }))),
+        // the nightly backup's parts from this node (Round 17), for home
         (osada::nodebackup::KIND, osada::nodebackup::server(dir.clone(), { let n = node.clone(); Arc::new(move || n.cluster_state().placement.home_node()) })),
     ]));
     node.watch_rescue(dir.join("rescue.json"));

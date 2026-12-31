@@ -53,6 +53,7 @@ impl Node {
     /// A registration for the actor: what `navigator.credentials.create` needs.
     pub fn begin_fido2(&self, actor: &Actor) -> Result<Value, String> {
         let keys = self.fido2_keys(&actor.user).ok_or("this node does not keep your secrets")?;
+        self.confirmed(actor)?;
         let challenge = hex::decode(random_hex(32)).expect("hex");
         let show = json!({
             "challenge": webauthn::b64(&challenge),
@@ -86,6 +87,7 @@ impl Node {
         if !keys.iter().any(|k| k.id == id) {
             return Err("no such key of yours".into());
         }
+        self.confirmed(actor)?;
         let tier0 = self.cluster_state().placement.sign_in_rule(u.ou).unwrap_or_default().tier0;
         if tier0.is_some() && keys.len() == 1 {
             return Err("your account is in tier 0: it keeps at least one key".into());
@@ -100,6 +102,7 @@ impl Node {
     pub async fn reset_fido2(self: &Arc<Self>, actor: &Actor, id: &str) -> Result<(), String> {
         let u = self.find_user(id).ok_or("no such user")?;
         self.require(actor, Perm::PasswordSet, u.ou)?;
+        self.holds_all_of(actor, &u)?;
         self.store_cred(&u, CredOp::ClearFido2 { user: u.id.clone() }, &actor.label()).await?;
         self.log_auth_as(actor, "fido2_removed", Verbosity::Minimal, json!({ "user": u.id, "name": u.name, "key": "all", "why": "reset by an administrator" }));
         Ok(())
@@ -113,7 +116,11 @@ impl Node {
             let now = now_ms();
             inner.tickets.retain(|_, t| t.expires > now);
             // one try per ticket: a new challenge for the next
-            inner.tickets.remove(ticket).filter(|t| t.challenge.is_some()).ok_or("this sign-in ran out; start again")?
+            // (a sign-in's ticket, not a registration's of the account page: Round 66)
+            if ticket.contains(':') {
+                return Err("this sign-in ran out; start again".into());
+            }
+            inner.tickets.remove(ticket).filter(|t| t.challenge.is_some() && !t.outdated(&inner)).ok_or("this sign-in ran out; start again")?
         };
         let challenge = t.challenge.clone().unwrap_or_default();
         let u = t.user.clone();

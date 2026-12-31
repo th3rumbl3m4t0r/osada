@@ -149,10 +149,11 @@ osada-setup mail --firewall</code></pre>
 
 <h2>The desktop app (EL 10, Fedora 44, FreeBSD 15)</h2>
 <pre><code>curl -fsSL -o /etc/yum.repos.d/osada.repo {u}/osada.repo     # Fedora: {u}/osada-fedora.repo
-dnf install -y osada-desktop firefox</code></pre>
+dnf install -y osada-desktop osada-craft</code></pre>
 <p>Your osada's files on this computer, a GTK 4 app: a file opens in a program here, locked in osada
-while it is open, every save going back up at once; office files open in osada's office in Firefox,
-with everyone in them at once. osada in Files, synced folders (osada-sync), mail and calendar with
+while it is open, every save going back up at once; Word, Excel and PowerPoint files open in WordCraft,
+GridCraft and DeckCraft (osada-craft, EL 10 and Fedora: windows of their own, no web engine), with
+everyone in them at once, and other office files in the browser. osada in Files, synced folders (osada-sync), mail and calendar with
 maildot. EL 9 keeps 0.2.5 (Electron, osada's office built in).</p>
 
 {sync}{maildot}{freebsd}

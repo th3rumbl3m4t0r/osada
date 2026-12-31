@@ -227,11 +227,11 @@ struct EventReq {
 
 fn valid_local(s: &str) -> bool {
     let b = s.as_bytes();
-    s.len() == 19 && b[4] == b'-' && b[7] == b'-' && b[10] == b'T' && b[13] == b':' && b[16] == b':' && s.chars().filter(|c| c.is_ascii_digit()).count() == 14
+    s.is_ascii() && s.len() == 19 && b[4] == b'-' && b[7] == b'-' && b[10] == b'T' && b[13] == b':' && b[16] == b':' && s.chars().filter(|c| c.is_ascii_digit()).count() == 14
 }
 /// `2026-12-08T10:00:00Z`, `2026-12-08T10:00:00.000+01:00`
 fn valid_utc(s: &str) -> bool {
-    s.len() >= 20 && s.len() <= 35 && valid_local(&s[..19]) && {
+    s.is_ascii() && s.len() >= 20 && s.len() <= 35 && valid_local(&s[..19]) && {
         let rest = s[19..].trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
         rest == "Z" || (rest.len() == 6 && (rest.starts_with('+') || rest.starts_with('-')) && rest.as_bytes()[3] == b':')
     }

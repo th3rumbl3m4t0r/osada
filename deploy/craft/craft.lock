@@ -1,0 +1,13 @@
+# The Craft apps this osada is built with (Round 62). `craft.sh bump` writes it; nothing else has a
+# version of theirs. PIN is what the pages and the desktop app find them under (/craft/<PIN>/).
+PIN=1
+WORDCRAFT_TAG=v0.22.0
+WORDCRAFT_REV=e059dd7ec2d5477a367195d7789ad085a39a8368
+GRIDCRAFT_TAG=v0.20.0
+GRIDCRAFT_REV=fc9fd456b70041e7beced6d295085b83349c3ea3
+DECKCRAFT_TAG=v0.20.0
+DECKCRAFT_REV=99f845c691382f9d6e38d224cd19b617ac49096d
+FONTS_REV=0a3de2629c4138c3afc0edba320e4cd3748d5300
+WASM_BINDGEN=0.2.129
+BINARYEN=version_124
+BINARYEN_SHA256=0290c3779fedf592b8da0ded3032ff55c41a2b7bfa2d6bf7b7bac6f0e6e28963

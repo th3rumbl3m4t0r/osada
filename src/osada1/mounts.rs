@@ -39,7 +39,8 @@ pub struct Secret {
 }
 
 /// The SFTP part of a form, shared by mounts and the backup target.
-/// Secret fields left empty keep what was stored before.
+/// Secret fields left empty keep what was stored before, for the same server and login (Round 66:
+/// a new server got the old one's password).
 #[derive(Deserialize, Default, Clone)]
 pub struct SftpForm {
     pub host: String,
@@ -58,6 +59,11 @@ fn nonempty(s: &Option<String>) -> Option<String> {
 }
 
 impl SftpForm {
+    /// Whether what was typed for `old` is for this server and login too.
+    pub fn same_server(&self, host: &str, port: u16, username: &str) -> bool {
+        self.host.trim().eq_ignore_ascii_case(host.trim()) && self.port.unwrap_or(22) == port && self.username.trim() == username.trim()
+    }
+
     pub fn secret(&self, old: Option<Secret>) -> Secret {
         let old = old.unwrap_or_default();
         Secret {
@@ -76,9 +82,9 @@ impl SftpForm {
             return Err(AppError::bad("username is required"));
         }
         let auth = match self.auth.as_str() {
-            "password" => Auth::Password(s.password.clone().ok_or_else(|| AppError::bad("password is required"))?),
+            "password" => Auth::Password(s.password.clone().ok_or_else(|| AppError::bad("password is required (for another server or login it is typed again)"))?),
             "key" => Auth::Key {
-                pem: s.key.clone().ok_or_else(|| AppError::bad("private key is required"))?,
+                pem: s.key.clone().ok_or_else(|| AppError::bad("private key is required (for another server or login it is typed again)"))?,
                 passphrase: s.passphrase.clone(),
             },
             _ => return Err(AppError::bad("auth must be password or key")),
@@ -210,7 +216,8 @@ async fn create(State(app): State<Arc<App>>, user: User, Json(req): Json<MountRe
 async fn update(State(app): State<Arc<App>>, user: User, Path(id): Path<i64>, Json(req): Json<MountReq>) -> Res<Json<Value>> {
     let row = own(&app, &user, id)?;
     let name = check_name(&req.name)?;
-    let secret = req.sftp.secret(Some(unseal(&app, &row.secret)?));
+    let same = req.sftp.same_server(&row.form.host, row.form.port.unwrap_or(22), &row.form.username);
+    let secret = req.sftp.secret(if same { Some(unseal(&app, &row.secret)?) } else { None });
     let pinned = if req.reset_host_key { None } else { row.host_key };
     let cfg = req.sftp.cfg(id, &secret, pinned)?;
     let (fp, n) = sftp::probe(&cfg).await?;

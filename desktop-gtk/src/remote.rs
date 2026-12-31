@@ -61,6 +61,8 @@ pub struct Me {
     pub version: String,
     pub places: Vec<Place>,
     pub shared: Vec<Place>,
+    /// osada's office (osada 0.3.40 and later): the version of its apps
+    pub craft: serde_json::Value,
     /// the account's look in osada (osada 0.3.34 and later)
     pub look: Option<crate::theme::ServerLook>,
 }
@@ -68,6 +70,8 @@ pub struct Me {
 #[derive(Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct LockInfo {
+    /// checked out, until when (seconds)
+    pub checkout: Option<i64>,
     pub user: String,
     pub app: String,
     pub since: i64,
@@ -102,6 +106,8 @@ pub struct Entry {
     pub dir: bool,
     pub size: u64,
     pub modified: String,
+    /// a file that is itself what is shared: its place is the file, and it has no path there
+    pub itself: bool,
 }
 
 #[derive(Clone)]
@@ -151,6 +157,64 @@ impl Remote {
             .timeout(Duration::from_secs(secs))
     }
 
+    /// the office's version there: {pin, apps}, null when there is none (an osada before 0.3.40: 401, 404)
+    pub fn craft(&self) -> Res<serde_json::Value> {
+        let (code, resp) = send(self.req("GET", "/api/craft", 12), None)?;
+        if code == 502 || code == 503 || code == 504 {
+            return Err(Err { status: 0, msg: "no answer from osada".into() });
+        }
+        if code != 200 {
+            return Err(fail(code, resp));
+        }
+        resp.into_json().map_err(net)
+    }
+
+    /// a question or an order of osada's own (JSON both ways)
+    pub fn post(&self, url: &str, body: &serde_json::Value) -> Res<serde_json::Value> {
+        let (code, resp) = send(self.req("POST", url, 60).set("x-shelf", "1").set("content-type", "application/json"), Some(body.to_string().as_bytes()))?;
+        if resp.header("x-shelf-offline").is_some() || matches!(code, 502 | 504) {
+            return Err(Err { status: 0, msg: "no answer from osada".into() });
+        }
+        if !(200..300).contains(&code) {
+            return Err(fail(code, resp));
+        }
+        let t = resp.into_string().map_err(net)?;
+        Ok(serde_json::from_str(&t).unwrap_or_default())
+    }
+
+    /// a request as an app of the office's made it: (status, etag, body); 0 when it got nowhere, or
+    /// a copy answered instead of osada (an edge without its home)
+    pub fn raw(&self, method: &str, url: &str, headers: &[(String, String)], body: &[u8]) -> (u16, Option<String>, Vec<u8>) {
+        let secs = if body.len() < 60_000 && !url.starts_with("/api/raw/") { 30 } else { 600 };
+        let mut r = self.req(method, url, secs).set("x-shelf", "1");
+        for (k, v) in headers {
+            r = r.set(k, v);
+        }
+        let Ok((code, resp)) = send(r, (method != "GET").then_some(body)) else { return (0, None, Vec::new()) };
+        let json = resp.header("content-type").is_some_and(|t| t.contains("json"));
+        if resp.header("x-shelf-offline").is_some() || matches!(code, 502 | 504) && !json {
+            return (0, None, Vec::new());
+        }
+        let etag = resp.header("etag").map(str::to_string);
+        let mut v = Vec::new();
+        match std::io::Read::read_to_end(&mut resp.into_reader(), &mut v) {
+            Ok(_) => (code, etag, v),
+            Err(_) => (0, None, Vec::new()),
+        }
+    }
+
+    /// osada's live events (text/event-stream): they come until it ends; a word every 25 s at least
+    pub fn live(&self) -> Res<Box<dyn std::io::Read + Send + Sync>> {
+        let a = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(8)).timeout_read(Duration::from_secs(70)).redirects(0).build();
+        let auth = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", self.user, self.pw));
+        let r = a.get(&format!("{}/api/live", self.server)).set("authorization", &format!("Basic {auth}")).set("accept", "text/event-stream");
+        let (code, resp) = send(r, None)?;
+        if code != 200 {
+            return Err(fail(code, resp));
+        }
+        Ok(resp.into_reader())
+    }
+
     fn json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Res<T> {
         let (code, resp) = send(self.req("GET", url, 60), None)?;
         if code != 200 {
@@ -164,7 +228,8 @@ impl Remote {
     }
 
     pub fn who(&self, loc: &str, path: &str) -> Res<Who> {
-        self.json(&format!("/api/desktop/who/{}/{}", enc(loc), enc_path(path)))
+        let p = enc_path(path);
+        self.json(&format!("/api/desktop/who/{}{}{p}", enc(loc), if p.is_empty() { "" } else { "/" }))
     }
 
     /// what a folder holds (PROPFIND, depth 1), folders first
@@ -182,11 +247,13 @@ impl Remote {
         let doc = roxmltree::Document::parse(&text).map_err(|e| Err { status: 0, msg: format!("osada's answer: {e}") })?;
         let me = percent_decode_str(h.trim_end_matches('/')).decode_utf8_lossy().to_string();
         let mut out = Vec::new();
+        let mut itself = false;
         for r in doc.descendants().filter(|n| n.tag_name().name() == "response") {
             let Some(href) = r.descendants().find(|n| n.tag_name().name() == "href").and_then(|n| n.text()) else { continue };
             let path = percent_decode_str(href).decode_utf8_lossy().to_string();
             let path = path.split_once("://").map(|(_, rest)| rest.find('/').map(|i| rest[i..].to_string()).unwrap_or_default()).unwrap_or(path);
             if path.trim_end_matches('/') == me {
+                itself = !r.descendants().any(|n| n.tag_name().name() == "collection");
                 continue;
             }
             let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
@@ -196,7 +263,11 @@ impl Remote {
             let dir = r.descendants().any(|n| n.tag_name().name() == "collection");
             let size = r.descendants().find(|n| n.tag_name().name() == "getcontentlength").and_then(|n| n.text()).and_then(|t| t.trim().parse().ok()).unwrap_or(0);
             let modified = r.descendants().find(|n| n.tag_name().name() == "getlastmodified").and_then(|n| n.text()).unwrap_or("").to_string();
-            out.push(Entry { name, dir, size, modified });
+            out.push(Entry { name, dir, size, modified, itself: false });
+        }
+        if itself && out.is_empty() {
+            let w = self.who(loc, path)?;
+            out.push(Entry { name: w.name, dir: false, size: w.size, modified: String::new(), itself: true });
         }
         out.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
         Ok(out)

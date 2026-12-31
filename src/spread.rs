@@ -1313,7 +1313,7 @@ pub fn auth_path(path: &str) -> bool {
 }
 
 pub fn read_ok(path: &str) -> bool {
-    const PREFIXES: [&str; 10] = ["/api/ls/", "/api/raw/", "/api/thumb/", "/api/du/", "/api/space/", "/api/v1/list", "/api/v1/file/", "/api/sync/ls/", "/s/", "/static/"];
+    const PREFIXES: [&str; 11] = ["/craft/", "/api/ls/", "/api/raw/", "/api/thumb/", "/api/du/", "/api/space/", "/api/v1/list", "/api/v1/file/", "/api/sync/ls/", "/s/", "/static/"];
     PREFIXES.iter().any(|p| path.starts_with(p)) || path == "/api/pictures"
 }
 

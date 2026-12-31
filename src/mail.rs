@@ -134,7 +134,7 @@ impl Stalwart {
         let r = self
             .call(vec![
                 // Stalwart 0.16 says isEnabled, 1.x enable (Round 60); each leaves out the one it does not know
-                ("x:Domain/get", json!({ "properties": ["name", "isEnabled", "enable", "catchAllAddress", "dnsZoneFile", "description"] })),
+                ("x:Domain/get", json!({ "properties": ["name", "isEnabled", "enable", "catchAllAddress", "subAddressing", "dnsZoneFile", "description"] })),
                 ("x:Account/get", json!({ "properties": ["name", "emailAddress", "description", "quotas", "usedDiskQuota", "permissions", "domainId", "aliases"] })),
             ])
             .await?;
@@ -143,7 +143,7 @@ impl Stalwart {
             .cloned()
             .unwrap_or_default()
             .into_iter()
-            .map(|d| json!({ "id": d["id"], "name": d["name"], "enabled": d["isEnabled"].as_bool().or(d["enable"].as_bool()).unwrap_or(true), "catch_all": d["catchAllAddress"], "description": d["description"], "dns": d["dnsZoneFile"] }))
+            .map(|d| json!({ "id": d["id"], "name": d["name"], "enabled": d["isEnabled"].as_bool().or(d["enable"].as_bool()).unwrap_or(true), "catch_all": d["catchAllAddress"], "sending": sending_of(&d), "description": d["description"], "dns": d["dnsZoneFile"] }))
             .collect();
         let names: std::collections::BTreeMap<String, String> = r[0]["list"]
             .as_array()
@@ -301,6 +301,19 @@ impl Stalwart {
                 self.call(vec![("x:Domain/set", json!({ "update": { ids[&domain].as_str().unwrap_or(""): { "catchAllAddress": to } } }))]).await?;
                 Ok(json!({}))
             }
+            "sending" => {
+                // Round 63: who may send as every address of a domain nobody has: the owner of
+                // `local` in it (its catch-all's mailbox); none: Stalwart's own way again
+                let domain = op["domain"].as_str().unwrap_or("").to_ascii_lowercase();
+                let rule = match op["local"].as_str() {
+                    Some(l) if crate::directory::valid_address(&format!("{l}@{domain}")) => sending_rule(&domain, l),
+                    Some(l) => return Err(format!("{l}@{domain} is not a mail address")),
+                    None => json!({ "@type": "Enabled" }),
+                };
+                let (ids, _) = self.domain_ids(&[domain.as_str()], false).await?;
+                self.call(vec![("x:Domain/set", json!({ "update": { ids[&domain].as_str().unwrap_or(""): { "subAddressing": rule } } }))]).await?;
+                Ok(json!({}))
+            }
             "account_destroy" => {
                 self.call(vec![("x:Account/set", json!({ "destroy": [id()?] }))]).await?;
                 Ok(json!({}))
@@ -315,6 +328,40 @@ impl Stalwart {
             }
             other => Err(format!("unknown mail operation {other:?}")),
         }
+    }
+}
+
+/// A catch-all is only for mail that comes in: what a person may send as (an identity, MAIL FROM) is
+/// their own addresses and, since Stalwart 1.2.3, the sub-addresses of those. So the domain gets a
+/// sub-addressing rule (Round 63): an address a mailbox, alias or list has is itself, one with
+/// `+detail` of those is theirs as always, a masked address (`<prefix>.<20 or more characters>`) stays as it is, and
+/// every other one counts as `local`'s, the catch-all's own address in the domain.
+fn sending_rule(domain: &str, local: &str) -> Value {
+    json!({ "@type": "Custom", "customRule": {
+        "match": {
+            "0": { "if": format!("is_local_address(rcpt + '@{domain}')"), "then": "rcpt" },
+            "1": { "if": format!("is_local_address(split(rcpt, '+')[0] + '@{domain}')"), "then": "split(rcpt, '+')[0]" },
+            "2": { "if": "len(split(rcpt, '.')[1]) >= 20", "then": "rcpt" }
+        },
+        "else": format!("'{local}'")
+    } })
+}
+
+/// Whose a domain's free addresses are to send as: the local part in osada's rule, "" with none.
+/// null: not osada's to change (a rule or a choice of somebody's own, or Stalwart 0.16, whose
+/// `is_local_address` and identities don't go with it).
+fn sending_of(d: &Value) -> Value {
+    if d.get("enable").is_none() {
+        return Value::Null;
+    }
+    let s = &d["subAddressing"];
+    match s["@type"].as_str() {
+        None | Some("Enabled") => json!(""),
+        Some("Custom") => {
+            let local = s["customRule"]["else"].as_str().and_then(|x| x.strip_prefix('\'')).and_then(|x| x.strip_suffix('\'')).unwrap_or("");
+            if !local.is_empty() && *s == sending_rule(d["name"].as_str().unwrap_or(""), local) { json!(local) } else { Value::Null }
+        }
+        _ => Value::Null,
     }
 }
 
@@ -455,7 +502,17 @@ mod tests {
             mailbox: Some(crate::directory::Mailbox { address: "anna@anna.ca.example.org".into(), aliases: Some(vec!["*@anna.ca.example.org".into()]), quota: None, off: false, instance: None }),
         }];
         let plan = crate::node::mail_plan(&users, st["accounts"].as_array().unwrap(), st["domains"].as_array().unwrap(), true, None);
-        assert!(plan.is_empty(), "{plan:?}");
+        // but that she may send as every address of the domain nobody has (Round 63)
+        // on 1.x; 0.16 is left as it is
+        let v1 = d["sending"].is_string();
+        if v1 {
+            assert_eq!(plan, [("u-anna".to_string(), json!({ "op": "sending", "domain": "anna.ca.example.org", "local": "anna" }))]);
+            sw.op(&plan[0].1).await.unwrap();
+        } else {
+            assert_eq!(plan, []);
+        }
+        let st = sw.state().await.unwrap();
+        assert!(crate::node::mail_plan(&users, st["accounts"].as_array().unwrap(), st["domains"].as_array().unwrap(), true, None).is_empty(), "{}", st["domains"]);
         // the plan once anna has aliases and the catch-all of another domain (D-U44): Stalwart follows
         let mut users = users;
         users[0].mailbox.as_mut().unwrap().aliases = Some(vec!["a@anna.ca.example.org".into(), "*@anna.ca.example.org".into(), "*@two.example.org".into()]);
@@ -466,7 +523,26 @@ mod tests {
         assert_eq!(acct(&st, "anna@anna.ca.example.org").unwrap()["aliases"], json!(["a@anna.ca.example.org"]));
         let two = st["domains"].as_array().unwrap().iter().find(|d| d["name"] == "two.example.org").cloned().expect("made with the catch-all");
         assert_eq!(two["catch_all"], "anna@anna.ca.example.org");
+        // the new domain: an address of hers there (not in her list), then the rule for it
+        for (_, op) in crate::node::mail_plan(&users, st["accounts"].as_array().unwrap(), st["domains"].as_array().unwrap(), true, None) {
+            sw.op(&op).await.unwrap();
+        }
+        let st = sw.state().await.unwrap();
+        assert_eq!(acct(&st, "anna@anna.ca.example.org").unwrap()["aliases"], if v1 { json!(["a@anna.ca.example.org", "anna@two.example.org"]) } else { json!(["a@anna.ca.example.org"]) });
+        let d2 = st["domains"].as_array().unwrap().iter().find(|d| d["name"] == "two.example.org").unwrap();
+        assert_eq!(d2["sending"], if v1 { json!("anna") } else { Value::Null });
         assert!(crate::node::mail_plan(&users, st["accounts"].as_array().unwrap(), st["domains"].as_array().unwrap(), true, None).is_empty());
+        // the catch-all of the second gone: its rule and the address there go too
+        let mut less = users.clone();
+        less[0].mailbox.as_mut().unwrap().aliases = Some(vec!["a@anna.ca.example.org".into(), "*@anna.ca.example.org".into()]);
+        for (_, op) in crate::node::mail_plan(&less, st["accounts"].as_array().unwrap(), st["domains"].as_array().unwrap(), true, None) {
+            sw.op(&op).await.unwrap();
+        }
+        let st = sw.state().await.unwrap();
+        assert_eq!(acct(&st, "anna@anna.ca.example.org").unwrap()["aliases"], json!(["a@anna.ca.example.org"]));
+        let d2 = st["domains"].as_array().unwrap().iter().find(|d| d["name"] == "two.example.org").unwrap();
+        assert_eq!((&d2["sending"], &d2["catch_all"]), (&if v1 { json!("") } else { Value::Null }, &Value::Null));
+        assert!(crate::node::mail_plan(&less, st["accounts"].as_array().unwrap(), st["domains"].as_array().unwrap(), true, None).is_empty());
         // a new address: the account renamed, its aliases kept
         sw.op(&json!({ "op": "account_update", "id": a["id"], "address": "anna@two.example.org" })).await.unwrap();
         let st = sw.state().await.unwrap();

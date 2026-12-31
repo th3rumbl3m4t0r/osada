@@ -118,9 +118,9 @@ pub fn check_css(css: &str) -> Result<(), String> {
         return Err(format!("a theme is at most {} KiB", CSS_MAX >> 10));
     }
     let low = css.to_ascii_lowercase();
-    // CSS escapes (\75 rl, \40 import) would hide what is said below: not in a theme
-    if low.contains('\\') && low.split('\\').skip(1).any(|s| s.chars().next().is_some_and(|c| c.is_ascii_hexdigit())) {
-        return Err("no hexadecimal escapes (\\xx) in a theme; write the characters themselves".into());
+    // CSS escapes (\75 rl, \40 import, u\rl) would hide what is said below: not in a theme
+    if low.split('\\').skip(1).any(|s| s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())) {
+        return Err("no escapes of letters and digits (\\xx) in a theme; write the characters themselves".into());
     }
     if low.contains("@import") {
         return Err("no @import: a theme is one sheet".into());
@@ -136,8 +136,12 @@ pub fn check_css(css: &str) -> Result<(), String> {
         }
         rest = &rest[i + 4..];
     }
-    // image-set("x.png") and src: "x" in @font-face would fetch too
-    for f in ["image-set(", "image(", "src:"] {
+    // so would image-set("x.png"), its second picture too
+    if low.contains("image-set(") || low.contains("image(") {
+        return Err("no image-set() or image() in a theme: url(data:…)".into());
+    }
+    // and src: "x" in @font-face
+    for f in ["src:"] {
         let mut rest = low.as_str();
         while let Some(i) = rest.find(f) {
             let after = rest[i + f.len()..].trim_start();

@@ -1,0 +1,7 @@
+# What the Craft apps are built in: Rocky 10's own Rust, for the browser and for EL 10.
+FROM docker.io/rockylinux/rockylinux:10
+RUN dnf -y install dnf-plugins-core epel-release && dnf config-manager --set-enabled crb \
+ && dnf -y install rust cargo rust-std-static-wasm32-unknown-unknown gcc gcc-c++ cmake make git brotli findutils diffutils patch which python3 \
+    pkgconf-pkg-config openssl-devel fontconfig-devel freetype-devel gtk3-devel wayland-devel libxkbcommon-devel libxkbcommon-x11-devel \
+    libX11-devel libXcursor-devel libXi-devel libXrandr-devel libxcb-devel mesa-libEGL-devel mesa-libGL-devel alsa-lib-devel dbus-devel \
+ && dnf clean all

@@ -21,7 +21,7 @@ name: osada-desktop
 version: "$VER"
 origin: net/osada-desktop
 comment: "osada desktop: your osada's files on this computer (GTK 4)"
-www: "https://wiki.example.org/desktop/"
+www: "https://wiki.th3rumbl3.com/desktop/"
 maintainer: "rumbling@example.org"
 prefix: /usr/local
 licenselogic: single

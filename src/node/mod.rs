@@ -226,7 +226,19 @@ impl Node {
     /// The session itself (for another node that asks who holds it), only when held here.
     pub fn own_session_by_hash(&self, hash: &str) -> Option<Session> {
         let inner = self.lock();
-        inner.sessions.get(hash).filter(|s| s.expires > now_ms()).cloned()
+        inner.sessions.get(hash).filter(|s| Self::alive(&inner, s)).cloned()
+    }
+
+    /// Whether the session still counts: neither run out, nor from before the account's password
+    /// was set last (Round 66: a new password ends every sign-in made with the old one).
+    fn alive(inner: &Inner, s: &Session) -> bool {
+        s.expires > now_ms() && !inner.creds.values().any(|c| c.state.revoked.get(&s.user).is_some_and(|before| s.started / 1000 < *before))
+    }
+
+    /// Whether `name` has a session here that began in the network of `ip` (limiter.rs).
+    pub fn signed_in_from(&self, name: &str, ip: std::net::IpAddr) -> bool {
+        let net = crate::limiter::net(ip);
+        self.find_user_by_name(&self.login_name(name)).is_some_and(|u| self.sessions_of(&u.id).iter().any(|s| s.addr.parse().is_ok_and(|a| crate::limiter::net(a) == net)))
     }
 }
 
@@ -252,6 +264,15 @@ struct Ticket {
     /// `fido2_enrol` to register the first one.
     challenge: Option<Vec<u8>>,
     fido2_enrol: bool,
+}
+
+impl Ticket {
+    /// Whether a sign-in's ticket (five minutes) began before the account's password was set last:
+    /// the old password's do not go on (Round 66).
+    fn outdated(&self, inner: &Inner) -> bool {
+        let began = self.expires.saturating_sub(300_000) / 1000;
+        inner.creds.values().any(|c| c.state.revoked.get(&self.user.id).is_some_and(|before| began < *before))
+    }
 }
 
 /// Where a sign-in stands after the password.
@@ -295,6 +316,8 @@ pub struct Node {
     data: std::sync::OnceLock<PathBuf>,
     /// Where sites linked to a osada folder are (home: osada's files; D-U22, T13).
     links: std::sync::OnceLock<crate::websrv::Links>,
+    /// osada's own public names (home, Round 66): no site or module gets them
+    own_names: std::sync::OnceLock<Vec<String>>,
     /// The sites' server for /web/<site>/ (Round 18), made when first asked.
     site_web: std::sync::OnceLock<Arc<crate::websrv::Web>>,
     reconciling: AtomicBool,
@@ -322,6 +345,9 @@ struct Inner {
     /// Sign-ins half done (the password given, a second factor to come),
     /// and TOTP set-ups under way, by their ticket.
     tickets: BTreeMap<String, Ticket>,
+    /// The sessions whose person gave a password in the last ten minutes, and until when that
+    /// counts (`Node::confirmed`).
+    confirmed: BTreeMap<String, u64>,
     /// The last TOTP step each user used (no code counts twice).
     totp_used: BTreeMap<String, u64>,
     /// Wrong TOTP codes per user in the current 30-s step: at most three, then
@@ -374,6 +400,7 @@ impl Node {
             admin_log,
             sessions,
             tickets: BTreeMap::new(),
+            confirmed: BTreeMap::new(),
             totp_used,
             totp_wrong: BTreeMap::new(),
             writes: 0,
@@ -387,6 +414,7 @@ impl Node {
             first_admin,
             data: std::sync::OnceLock::new(),
             links: std::sync::OnceLock::new(),
+            own_names: std::sync::OnceLock::new(),
             site_web: std::sync::OnceLock::new(),
             reconciling: AtomicBool::new(false),
             rtts: Mutex::new(BTreeMap::new()),
@@ -1006,6 +1034,16 @@ impl Node {
     /// session, or what is needed next. The error is what the person is told.
     pub async fn sign_in_step(&self, name: &str, password: &str, addr: &str) -> Result<SignInStep, String> {
         const WRONG: &str = "wrong user name or password";
+        // a node that keeps the secrets of some OUs only says so to everyone alike (Round 66)
+        let wrong = {
+            let inner = self.lock();
+            let p = &inner.cluster.state().placement;
+            if p.ous.keys().all(|ou| inner.creds.contains_key(ou)) {
+                WRONG.to_string()
+            } else {
+                format!("{WRONG}, or {} does not keep the secrets of that account: sign in at another node", p.node_label(&self.me))
+            }
+        };
         // the account's name, or its UPN (Round 22)
         let login = self.login_name(name);
         let name = login.as_str();
@@ -1029,22 +1067,25 @@ impl Node {
         };
         let Some((user, holders, hash, has_totp, keys, rule)) = found else {
             let pw = password.to_string();
-            let _ = tokio::task::spawn_blocking(move || directory::verify_password(DUMMY_HASH, &pw)).await;
-            return Err(fail("no such user", WRONG));
+            let _ = crate::limiter::slow(move || directory::verify_password(DUMMY_HASH, &pw)).await;
+            return Err(fail("no such user", &wrong));
         };
-        if !holders.contains(&self.me.0) {
-            let told = format!(
-                "this node ({}) does not keep the secrets of your account; sign in at {} (signing in through another node comes later)",
-                self.me,
-                holders.join(" or ")
-            );
-            return Err(fail("its secrets are not kept on this node", &told));
-        }
-        let Some(hash) = hash else { return Err(fail("no password set", WRONG)) };
+        // (as slow and in the same words as a name there is not: nobody learns here who has an account)
         let pw = password.to_string();
-        let ok = tokio::task::spawn_blocking(move || directory::verify_password(&hash, &pw)).await.unwrap_or(false);
+        let known = hash.is_some();
+        let hash = hash.unwrap_or_else(|| DUMMY_HASH.into());
+        let checked = hash.clone();
+        let ok = crate::limiter::slow(move || directory::verify_password(&hash, &pw)).await? && known;
+        // (a new password set while this one was looked at)
+        let ok = ok && self.lock().creds.get(&user.ou).and_then(|c| c.state.passwords.get(&user.id)).is_some_and(|h| *h == checked);
+        if !holders.contains(&self.me.0) {
+            return Err(fail("its secrets are not kept on this node", &wrong));
+        }
+        if !known {
+            return Err(fail("no password set", &wrong));
+        }
         if !ok {
-            return Err(fail("wrong password", WRONG));
+            return Err(fail("wrong password", &wrong));
         }
         if user.disabled {
             return Err(fail("account disabled", "this account is disabled"));
@@ -1094,7 +1135,8 @@ impl Node {
             let mut inner = self.lock();
             let now = now_ms();
             inner.tickets.retain(|_, t| t.expires > now);
-            let t = inner.tickets.get(ticket).cloned().ok_or("this sign-in ran out; start again")?;
+            // a sign-in's ticket, not a set-up's of the account page (`enrol:<session id>`, Round 66)
+            let t = inner.tickets.get(ticket).filter(|t| !ticket.contains(':') && !t.outdated(&inner)).cloned().ok_or("this sign-in ran out; start again")?;
             // TOTP does not stand in for FIDO2 where tier 0 asks for it
             if let Err(m) = inner.cluster.state().placement.sign_in_rule(t.user.ou).unwrap_or_default().check(&[Factor::Password, Factor::Totp]) {
                 inner.tickets.remove(ticket);
@@ -1169,6 +1211,8 @@ impl Node {
         });
         self.log_event(&mut inner, LogKind::Auth, Verbosity::Minimal, ev);
         inner.sessions.insert(sha256_hex(&token), session.clone());
+        inner.confirmed.retain(|_, until| *until > started);
+        inner.confirmed.insert(session.sid.clone(), started + 600_000);
         (token, session)
     }
 
@@ -1193,7 +1237,7 @@ impl Node {
             let u = inner.dirs.values().find_map(|d| d.state.users.get(&s.user)).cloned()?;
             return (!u.disabled && s.expires > now_ms()).then_some((s, u));
         };
-        if s.expires <= now_ms() {
+        if !Self::alive(&inner, &s) {
             inner.sessions.remove(&key);
             return None;
         }
@@ -1212,37 +1256,72 @@ impl Node {
     }
 
     pub fn sessions_of(&self, user: &str) -> Vec<Session> {
-        let now = now_ms();
         let inner = self.lock();
-        let mut v: Vec<Session> = inner.sessions.values().filter(|s| s.user == user && s.expires > now).cloned().collect();
+        let mut v: Vec<Session> = inner.sessions.values().filter(|s| s.user == user && Self::alive(&inner, s)).cloned().collect();
         v.sort_by_key(|s| std::cmp::Reverse(s.started));
         v
     }
 
-    /// The actor's own password, given the current one.
-    pub async fn change_password(self: &Arc<Self>, actor: &Actor, old: &str, new: &str) -> Result<(), String> {
+    /// Whether `password` is the actor's: then this session may change its second factors for the
+    /// next ten minutes (`confirmed`).
+    pub async fn confirm_password(&self, actor: &Actor, password: &str) -> Result<(), String> {
+        let user = &actor.user;
+        let hash = self.lock().creds.get(&user.ou).and_then(|c| c.state.passwords.get(&user.id).cloned()).ok_or("this node does not keep your secrets")?;
+        let pw = password.to_string();
+        if !crate::limiter::slow(move || directory::verify_password(&hash, &pw)).await? {
+            return Err("the password is wrong".into());
+        }
+        self.confirm_now(&actor.sid);
+        Ok(())
+    }
+
+    fn confirm_now(&self, sid: &str) {
+        let (now, mut inner) = (now_ms(), self.lock());
+        inner.confirmed.retain(|_, until| *until > now);
+        inner.confirmed.insert(sid.to_string(), now + 600_000);
+    }
+
+    /// Round 66: a browser left open, or its cookie, is not enough to put a second factor of one's
+    /// own on the account or to take one off: a sign-in or the password within ten minutes is.
+    fn confirmed(&self, actor: &Actor) -> Result<(), String> {
+        if self.lock().confirmed.get(&actor.sid).is_some_and(|until| *until > now_ms()) {
+            return Ok(());
+        }
+        Err("confirm your password first".into())
+    }
+
+    /// The actor's own password, given the current one. Every sign-in from before ends with it; the
+    /// actor's goes on as a new session.
+    pub async fn change_password(self: &Arc<Self>, actor: &Actor, old: &str, new: &str) -> Result<(String, Session), String> {
         let user = &actor.user;
         if new.chars().count() < MIN_PASSWORD {
             return Err(format!("a password has at least {MIN_PASSWORD} characters"));
         }
         let hash = self.lock().creds.get(&user.ou).and_then(|c| c.state.passwords.get(&user.id).cloned()).ok_or("this node does not keep your secrets")?;
         let old = old.to_string();
-        if !tokio::task::spawn_blocking(move || directory::verify_password(&hash, &old)).await.unwrap_or(false) {
+        if !crate::limiter::slow(move || directory::verify_password(&hash, &old)).await? {
             return Err("the current password is wrong".into());
         }
         self.set_password(user, new, &format!("user:{}", user.name)).await?;
         self.log_auth_as(actor, "password_changed", Verbosity::Minimal, json!({ "user": user.id, "name": user.name, "why": "changed by the user" }));
-        Ok(())
+        Ok(self.open_session(user, &actor.addr, &["pwd", "renewed"], None))
     }
 
     async fn set_password(self: &Arc<Self>, user: &User, password: &str, actor: &str) -> Result<(), String> {
         let pw = password.to_string();
-        let hash = tokio::task::spawn_blocking(move || directory::hash_password(&pw)).await.map_err(|e| e.to_string())??;
+        let hash = crate::limiter::slow(move || directory::hash_password(&pw)).await??;
+        // (an account's first password: there is no sign-in to end)
+        let first = self.lock().creds.get(&user.ou).is_some_and(|c| !c.state.passwords.contains_key(&user.id));
         let op = serde_json::to_value(CredOp::SetPassword { user: user.id.clone(), hash }).map_err(|e| e.to_string())?;
         self.submit(directory::credentials_of(user.ou), CREDENTIALS, op, actor).await?;
         // a new password: the tokens of earlier sign-ins no longer count anywhere (D-U45)
-        let op = serde_json::to_value(CredOp::Revoke { user: user.id.clone(), before: now_ms() / 1000 }).map_err(|e| e.to_string())?;
-        self.submit(directory::credentials_of(user.ou), CREDENTIALS, op, actor).await.map(|_| ())
+        // the second under way counts as before: a session begun in it ends too, and what is opened
+        // after this returns is begun in the next one (Round 66)
+        let before = now_ms() / 1000 + u64::from(!first);
+        let op = serde_json::to_value(CredOp::Revoke { user: user.id.clone(), before }).map_err(|e| e.to_string())?;
+        self.submit(directory::credentials_of(user.ou), CREDENTIALS, op, actor).await?;
+        tokio::time::sleep(std::time::Duration::from_millis((before * 1000).saturating_sub(now_ms()))).await;
+        Ok(())
     }
 
     /// Whether the tokens of `user`'s sign-in at `auth_time` (s) were revoked since (D-U45).
@@ -1299,6 +1378,10 @@ impl Node {
 
     fn answer(self: &Arc<Self>, from: &NodeId, call: Call) -> Answer {
         let refused = |why: String| Answer::Refused { why };
+        if let Err(why) = self.may_call(from, &call) {
+            eprintln!("{}: a call from {} refused: {why}", self.me, self.cluster_state().placement.node_label(from));
+            return refused(why);
+        }
         match call {
             Call::Write { collection, module, op, actor } => match self.write_op(collection, &module, op, &actor) {
                 Ok(seq) => Answer::Written { seq },
@@ -1354,6 +1437,50 @@ impl Node {
             Call::WebFiles { site, op, path, to, data, all } => self.answer_web_files(&site, &op, &path, to.as_deref(), data.as_deref(), all),
             Call::Stop { .. } | Call::Resume { .. } | Call::Head { .. } => self.answer_handover(from, call),
         }
+    }
+
+    /// Whether node `from` may ask this (Round 66). What people do, a node with osada's pages passes
+    /// on in their name, with their rights checked there: only a node that is trusted with that
+    /// anyway may (`Placement::core`: it holds the cluster log, signs people in, or runs the files
+    /// service). Any other, an edge in the internet above all, gets only what an edge needs.
+    fn may_call(&self, from: &NodeId, call: &Call) -> Result<(), String> {
+        let st = self.cluster_state();
+        let p = &st.placement;
+        if *from == self.me || p.core(from) {
+            return Ok(());
+        }
+        let ok = match call {
+            // each checked on its own: whose, or that it is the voter's
+            Call::AcmeToken { .. } | Call::Cert { .. } | Call::Probe { .. } | Call::LogBatch { .. } | Call::Mail { .. } | Call::Stop { .. } | Call::Resume { .. } | Call::Head { .. } => true,
+            Call::Commit { cmd, .. } => match cmd {
+                Command::Key { node, key: Some(_) } => node == from,
+                // an address nobody knew yet, of a node it reached
+                Command::Placement(new) => {
+                    let mut filled = p.clone();
+                    for (id, n) in &mut filled.nodes {
+                        let Some(x) = new.nodes.get(id) else { continue };
+                        if n.link.is_none() {
+                            n.link = x.link.clone();
+                        }
+                        if n.addrs.is_empty() {
+                            n.addrs = x.addrs.clone();
+                        }
+                    }
+                    filled == *new
+                }
+                // the rules run where the logs are
+                Command::Bans { .. } => self.logs_authority().as_ref() == Some(from),
+                Command::Settings(new) => {
+                    let mut seeded = st.settings.clone();
+                    seeded.rules = new.rules.clone();
+                    seeded.rules_seeded = true;
+                    !st.settings.rules_seeded && self.logs_authority().as_ref() == Some(from) && seeded == *new
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if ok { Ok(()) } else { Err(format!("{} is no node that may ask that (it neither keeps the cluster log, nor signs people in, nor runs the files service)", p.node_label(from))) }
     }
 
     fn answer_handover(&self, from: &NodeId, call: Call) -> Answer {
@@ -1602,8 +1729,40 @@ mod tests {
         let e = b.sign_in("admin", &pw, "test").await.unwrap_err();
         assert!(e.contains("does not keep the secrets"), "{e}");
 
-        // A user made through the edge: forwarded to home, the authority.
-        b.create_user(&actor, "anna", "Anna", ROOT_OU, "anna's password").await.unwrap();
+        // An edge that neither signs people in nor keeps the cluster log passes nothing on in
+        // people's names (Round 66): whoever breaks into it would act as any of them.
+        let e = b.create_user(&actor, "mallory", "", ROOT_OU, "mallory's password").await.unwrap_err();
+        assert!(e.contains("no node that may ask that"), "{e}");
+        let voter = n("home");
+        for call in [
+            Call::QueryLog { q: LogQuery { kind: "auth".into(), ..Default::default() } },
+            Call::SessionsOf { user: admin.id.clone() },
+            Call::DiskFormat { device: "/dev/sda".into(), label: "x".into() },
+            Call::Commit { cmd: Command::Settings(a.cluster_state().settings), actor: "user:admin".into() },
+            Call::WebFiles { site: "x".into(), op: "list".into(), path: "/".into(), to: None, data: None, all: false },
+            Call::ChatFile { hash: "0".repeat(64) },
+            Call::Web { op: "restart".into(), site: None },
+        ] {
+            let what = format!("{call:?}");
+            let r = b.ask(&voter, call).await.unwrap();
+            assert!(matches!(&r, Answer::Refused { why } if why.contains("may ask that")), "{what}: {r:?}");
+        }
+        let mut p = a.cluster_state().placement;
+        p.nodes.get_mut(&n("edge")).unwrap().roles.insert(Role::Idp);
+        let r = b.ask(&voter, Call::Commit { cmd: Command::Placement(p), actor: "node edge".into() }).await.unwrap();
+        assert!(matches!(r, Answer::Refused { .. }), "an edge gave itself a role: {r:?}");
+        let mut p = a.cluster_state().placement;
+        p.nodes.get_mut(&n("edge")).unwrap().link = Some("192.0.2.7:7441".into());
+        let r = b.ask(&voter, Call::Commit { cmd: Command::Placement(p.clone()), actor: "node edge".into() }).await.unwrap();
+        assert!(matches!(r, Answer::Done), "an address nobody knew yet: {r:?}");
+        p.nodes.get_mut(&n("edge")).unwrap().link = Some("192.0.2.8:7441".into());
+        let r = b.ask(&voter, Call::Commit { cmd: Command::Placement(p), actor: "node edge".into() }).await.unwrap();
+        assert!(matches!(r, Answer::Refused { .. }), "one that is known is not replaced: {r:?}");
+        let mut p = a.cluster_state().placement;
+        p.nodes.get_mut(&n("edge")).unwrap().link = None;
+        a.commit("admin", Command::Placement(p)).unwrap();
+
+        a.create_user(&actor, "anna", "Anna", ROOT_OU, "anna's password").await.unwrap();
         until("home to know anna", || a.users().iter().any(|u| u.name == "anna")).await;
         a.sign_in("anna", "anna's password", "test").await.unwrap();
 
@@ -1620,6 +1779,9 @@ mod tests {
         let (t2, s2) = b.sign_in("anna", "anna's password", "test").await.unwrap();
         assert_eq!(s2.node, "edge");
         assert!(b.session(&t2).is_some() && a.session(&t2).is_none());
+        // Trusted with that, it passes on what people do there: a user made through it.
+        b.create_user(&actor, "carl", "Carl", ROOT_OU, "carl's password").await.unwrap();
+        until("home to know carl", || a.users().iter().any(|u| u.name == "carl")).await;
 
         // And off it again (IdP too: with it, it keeps them, Round 29): the edge erases them.
         p.default_secrets.remove(&n("edge"));
@@ -2124,18 +2286,18 @@ mod tests {
         let iss = "https://osada.example";
         let pa = Provider::default();
         // not signed in: the sign-in page, then on
-        let Outcome::Login { id, .. } = pa.authorize(&a, iss, req.clone(), None) else { panic!() };
+        let Outcome::Login { id, .. } = pa.authorize(&a, iss, req.clone(), None, "test") else { panic!() };
         let Outcome::Redirect(back) = pa.resume(&a, iss, &id, Some((anna.clone(), now_ms))) else { panic!() };
         assert!(back.starts_with("https://app.example/cb?code=") && back.contains("&state=st") && back.contains("&iss=https%3A%2F%2Fosada.example"), "{back}");
         let code = back.split("code=").nth(1).unwrap().split('&').next().unwrap().to_string();
         // a wrong redirect URI is never followed
         let mut bad = req.clone();
         bad.redirect_uri = Some("https://evil.example/cb".into());
-        assert!(matches!(pa.authorize(&a, iss, bad, Some((anna.clone(), now_ms))), Outcome::Error(_)));
+        assert!(matches!(pa.authorize(&a, iss, bad, Some((anna.clone(), now_ms)), "test"), Outcome::Error(_)));
         // the edge has IdP, so it keeps the secrets too (Round 29) and signs for anna itself
         until("the edge to keep the secrets", || b.keeps_secrets_of(ROOT_OU)).await;
         let pb = Provider::default();
-        let Outcome::Redirect(e) = pb.authorize(&b, iss, req.clone(), Some((anna.clone(), now_ms))) else { panic!() };
+        let Outcome::Redirect(e) = pb.authorize(&b, iss, req.clone(), Some((anna.clone(), now_ms)), "test") else { panic!() };
         assert!(e.starts_with("https://app.example/cb?code="), "{e}");
         // the token: the secret, the verifier, once
         let basic = base64::engine::general_purpose::STANDARD.encode(format!("app:{secret}"));

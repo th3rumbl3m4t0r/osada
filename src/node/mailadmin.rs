@@ -44,6 +44,9 @@ fn strings(v: &Value) -> Vec<String> {
 /// catch-all it is), and is planned with them, so that nothing is taken away before osada knows it.
 /// `upn_domain` (Round 22): each mailbox is also its account's UPN, `<name>@<upn_domain>`, an
 /// alias Stalwart is given (with the domain, made when it lacks it) but the mailbox does not list.
+/// A catch-all's mailbox may also send as every address of the domain nobody has (Round 63): the
+/// domain gets a rule that names an address of the mailbox there (`sending`); a mailbox with none
+/// is given one the same way as the UPN, an alias it does not list.
 pub fn plan(users: &[User], accounts: &[Value], domains: &[Value], make_domains: bool, upn_domain: Option<&str>) -> Vec<(String, Value)> {
     let by_address: BTreeMap<String, &Value> =
         accounts.iter().filter_map(|a| a["email"].as_str().map(|e| (e.to_lowercase(), a))).collect();
@@ -51,6 +54,13 @@ pub fn plan(users: &[User], accounts: &[Value], domains: &[Value], make_domains:
         .iter()
         .filter_map(|d| Some((d["name"].as_str()?.to_lowercase(), d["catch_all"].as_str()?.to_lowercase())))
         .collect();
+    // Round 63: whose each domain's free addresses are to send as now; a domain not here has a rule
+    // of somebody's own, or a Stalwart that can't
+    let sending: BTreeMap<String, String> = domains
+        .iter()
+        .filter_map(|d| Some((d["name"].as_str()?.to_lowercase(), d["sending"].as_str()?.to_string())))
+        .collect();
+    let mut kept: std::collections::BTreeSet<String> = Default::default();
     let mut out = Vec::new();
     for u in users {
         let Some(m) = &u.mailbox else { continue };
@@ -74,6 +84,18 @@ pub fn plan(users: &[User], accounts: &[Value], domains: &[Value], make_domains:
         plain.extend(upn.clone());
         plain.sort();
         plain.dedup();
+        // its own address in each domain it is the catch-all of
+        let mut own: Vec<(&str, String)> = Vec::new();
+        for d in aliases.iter().filter_map(|a| a.strip_prefix("*@")).filter(|d| sending.contains_key(*d)) {
+            let local = own_address(m, d, &sending[d], &plain, users, accounts);
+            let address = format!("{local}@{d}");
+            if address != m.address && !plain.contains(&address) {
+                plain.push(address);
+            }
+            kept.insert(d.to_string());
+            own.push((d, local));
+        }
+        plain.sort();
         // the UPN's domain is made in Stalwart when it lacks it, whatever make_domains says
         let make_for = |had: &[String]| make_domains || upn.as_ref().is_some_and(|a| !had.contains(a));
         let stars: Vec<&str> = aliases.iter().filter_map(|a| a.strip_prefix("*@")).collect();
@@ -117,8 +139,40 @@ pub fn plan(users: &[User], accounts: &[Value], domains: &[Value], make_domains:
                 out.push((u.id.clone(), json!({ "op": "catch_all", "domain": d, "address": m.address, "make_domain": make_domains })));
             }
         }
+        for (d, local) in own {
+            if sending[d] != local {
+                out.push((u.id.clone(), json!({ "op": "sending", "domain": d, "local": local })));
+            }
+        }
+    }
+    // rules of domains that are nobody's catch-all now
+    for (d, _) in sending.iter().filter(|(d, l)| !l.is_empty() && !kept.contains(*d)) {
+        out.push((format!("*@{d}"), json!({ "op": "sending", "domain": d, "local": null })));
     }
     out
+}
+
+/// The local part of the mailbox's own address in `domain`, whose catch-all it is: the one the rule
+/// names now while it is still its own, its address, an alias it has there; none: a new one, named
+/// as its address, that nobody else has.
+fn own_address(m: &Mailbox, domain: &str, now: &str, plain: &[String], users: &[User], accounts: &[Value]) -> String {
+    let there = |a: &str| a.split_once('@').filter(|(_, d)| *d == domain).map(|(l, _)| l.to_string());
+    let local = m.address.split_once('@').map_or("mail", |(l, _)| l);
+    let mine: Vec<String> = there(&m.address).into_iter().chain(plain.iter().filter_map(|a| there(a))).collect();
+    if let Some(l) = mine.iter().find(|l| *l == now).or_else(|| mine.iter().find(|l| *l == local)).or(mine.first()) {
+        return l.clone();
+    }
+    let taken = |a: &str| {
+        users.iter().filter_map(|u| u.mailbox.as_ref()).any(|x| x.address != m.address && x.claims().contains(&a))
+            || accounts.iter().any(|x| {
+                let email = x["email"].as_str().unwrap_or("").to_lowercase();
+                email != m.address && (email == a || strings(&x["aliases"]).iter().any(|y| y == a))
+            })
+    };
+    std::iter::once(local.to_string())
+        .chain((2..).map(|n| format!("{}-{n}", &local[..local.len().min(58)])))
+        .find(|l| !taken(&format!("{l}@{domain}")))
+        .expect("endless")
 }
 
 /// The instance a new mailbox of an account in `ou` goes to (Round 18): the one on the OU's mail
@@ -419,6 +473,11 @@ impl Node {
             "mailbox_set" => {
                 let u = user()?;
                 self.require(actor, Perm::DirectoryManage, u.ou)?;
+                self.holds_all_of(actor, &u)?;
+                // Round 66: the addresses are the whole cluster's, and Stalwart's accounts may be
+                // anybody's: outside the root an administrator gives a user the template's address,
+                // nothing else, and adopts no account
+                let root = self.actor_perms(actor, self.root_ou()).contains(&Perm::ClusterManage);
                 let settings = self.cluster_state().settings.mail;
                 let new = u.mailbox.is_none();
                 let mut m = u.mailbox.clone().unwrap_or(Mailbox { address: String::new(), aliases: None, quota: settings.quota, off: false, instance: None });
@@ -437,6 +496,19 @@ impl Node {
                 }
                 if m.address.is_empty() {
                     m.address = settings.address_for(&u.name).ok_or("no address given, and no template for new mailboxes (admin → mail)")?;
+                }
+                if !root {
+                    if u.mailbox.as_ref().is_none_or(|x| x.address != m.address) && settings.address_for(&u.name).as_deref() != Some(m.address.as_str()) {
+                        return Err(format!("you cannot give {}: an address other than the template's needs infrastructure rights at the root", m.address));
+                    }
+                    if let Some(i) = op["instance"].as_str().filter(|i| !i.is_empty()) {
+                        if now.as_deref().or(self.mail_instance_for(u.ou).as_deref()) != Some(i) {
+                            return Err("you cannot pick the mail instance: that needs infrastructure rights at the root".into());
+                        }
+                    }
+                    if (new || renamed.is_some()) && self.find_account(&m.address).await.is_some() {
+                        return Err(format!("you cannot take {} over: the mail server has an account of that address, and giving it to someone needs infrastructure rights at the root", m.address));
+                    }
                 }
                 // its instance: asked for; else where it is; a new one where its account is (adopted), else the one for its OU
                 let instance = match op["instance"].as_str().filter(|i| !i.is_empty()) {
@@ -467,7 +539,12 @@ impl Node {
                 // its other addresses (D-U44): name@domain, or *@domain for the domain's catch-all
                 if let Some(list) = op["aliases"].as_array() {
                     let mut v: Vec<String> = list.iter().filter_map(|x| x.as_str()).map(|x| x.trim().to_lowercase()).filter(|x| !x.is_empty() && *x != m.address).collect();
+                    v.sort();
                     v.dedup();
+                    let had = u.mailbox.as_ref().and_then(|x| x.aliases.clone()).unwrap_or_default();
+                    if let Some(a) = v.iter().find(|a| !root && !had.contains(a)) {
+                        return Err(format!("you cannot give {a}: other addresses need infrastructure rights at the root"));
+                    }
                     m.aliases = Some(v);
                 }
                 m.check()?;
@@ -509,6 +586,7 @@ impl Node {
             "mailbox_remove" => {
                 let u = user()?;
                 self.require(actor, Perm::DirectoryManage, u.ou)?;
+                self.holds_all_of(actor, &u)?;
                 let m = u.mailbox.clone().ok_or_else(|| format!("{} has no mailbox", u.name))?;
                 let delete = op["delete"].as_bool().unwrap_or(false);
                 let instance = self.mailbox_instance(&u);
@@ -747,6 +825,53 @@ mod tests {
         assert_eq!(p[0].1["op"], "account_create");
         assert_eq!(p[0].1["aliases"], json!(["benny@b.org"]));
         assert_eq!(p[1].1, json!({ "op": "catch_all", "domain": "b.org", "address": "ben@b.org", "make_domain": true }));
+    }
+
+    #[test]
+    fn catch_alls_send_too() {
+        // Round 63: as every address of the domain nobody has, through a rule that names their own
+        let dom = |n: &str, to: Option<&str>, sending: Value| json!({ "name": n, "catch_all": to, "sending": sending });
+        let mut anna = user("anna", Some(("anna@example.org", None, false)), false);
+        anna.mailbox.as_mut().unwrap().aliases =
+            Some(["*@example.org", "*@other.org", "*@third.org", "*@own.org", "v@other.org", "w@other.org"].map(String::from).to_vec());
+        let ben = user("ben", Some(("anna@third.org", None, false)), false);
+        let users = [anna.clone(), ben.clone()];
+        let mut accounts = vec![
+            json!({ "id": "a1", "email": "anna@example.org", "quota": null, "disabled": false, "aliases": ["v@other.org", "w@other.org"] }),
+            json!({ "id": "b1", "email": "anna@third.org", "quota": null, "disabled": false, "aliases": [] }),
+        ];
+        let a = Some("anna@example.org");
+        let mut domains = vec![dom("example.org", a, json!("")), dom("other.org", a, json!("w")), dom("third.org", a, json!("")), dom("own.org", a, Value::Null), dom("left.org", None, json!("x"))];
+        let p = plan(&users, &accounts, &domains, false, None);
+        // an address of hers in third.org, where anna@ is ben's; none in own.org, which has a rule of its own
+        assert_eq!(ops(&p, "id-anna"), [
+            &json!({ "op": "account_update", "id": "a1", "aliases": ["anna-2@third.org", "v@other.org", "w@other.org"], "make_domain": false }),
+            &json!({ "op": "sending", "domain": "example.org", "local": "anna" }),
+            &json!({ "op": "sending", "domain": "third.org", "local": "anna-2" }),
+        ]);
+        assert!(ops(&p, "id-ben").is_empty());
+        assert_eq!(ops(&p, "*@left.org"), [&json!({ "op": "sending", "domain": "left.org", "local": null })]);
+        // done: nothing more; the mailbox's own list says nothing of the new one
+        accounts[0]["aliases"] = json!(["anna-2@third.org", "v@other.org", "w@other.org"]);
+        domains[0]["sending"] = json!("anna");
+        domains[2]["sending"] = json!("anna-2");
+        domains[4]["sending"] = json!("");
+        assert_eq!(plan(&users, &accounts, &domains, false, None), []);
+        // the alias the rule names goes: the other one; the catch-all goes: the rule goes with it
+        anna.mailbox.as_mut().unwrap().aliases = Some(["*@example.org", "*@other.org", "*@own.org", "v@other.org"].map(String::from).to_vec());
+        let p = plan(&[anna, ben], &accounts, &domains, false, None);
+        assert_eq!(ops(&p, "id-anna"), [
+            &json!({ "op": "account_update", "id": "a1", "aliases": ["v@other.org"], "make_domain": false }),
+            &json!({ "op": "catch_all", "domain": "third.org", "address": null }),
+            &json!({ "op": "sending", "domain": "other.org", "local": "v" }),
+        ]);
+        assert_eq!(ops(&p, "*@third.org"), [&json!({ "op": "sending", "domain": "third.org", "local": null })]);
+        // Stalwart 0.16, or an older osada on the mail node: no `sending`, nothing about it
+        let old = vec![json!({ "name": "third.org", "catch_all": "anna@example.org" })];
+        let mut cy = user("anna", Some(("anna@example.org", None, false)), false);
+        cy.mailbox.as_mut().unwrap().aliases = Some(vec!["*@third.org".into()]);
+        accounts[0]["aliases"] = json!([]);
+        assert_eq!(plan(&[cy], &accounts, &old, false, None), []);
     }
 
     #[test]

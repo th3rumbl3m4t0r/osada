@@ -23,6 +23,10 @@ impl Node {
     }
 
     /// Where sites linked to a osada folder are (set where osada's files are).
+    pub fn set_own_names(&self, names: Vec<String>) {
+        let _ = self.own_names.set(names);
+    }
+
     pub fn set_links(&self, links: crate::websrv::Links) {
         let _ = self.links.set(links);
     }
@@ -78,7 +82,7 @@ impl Node {
     /// Whether the actor may manage the site (D-U28): infrastructure rights at
     /// the root, or ou-manage in its OU for a static site.
     fn may_site(&self, actor: &Actor, s: &crate::sites::Site) -> bool {
-        self.may(&actor.user, Perm::ClusterManage, ROOT_OU) || (!s.infra() && self.may(&actor.user, Perm::OuManage, s.ou.unwrap_or(ROOT_OU)))
+        self.actor_perms(actor, ROOT_OU).contains(&Perm::ClusterManage) || (!s.infra() && self.actor_perms(actor, s.ou.unwrap_or(ROOT_OU)).contains(&Perm::OuManage))
     }
 
     /// The sites, for admin → web (those the actor may manage); the containers' state from the nodes they run on.
@@ -144,7 +148,7 @@ impl Node {
     /// A container action from the portal, done by the site's node.
     pub async fn web_action(self: &Arc<Self>, actor: &Actor, site: &str, action: &str) -> Result<Value, String> {
         // a container's: infrastructure rights at the root (D-U28)
-        if !self.may(&actor.user, Perm::ClusterManage, ROOT_OU) {
+        if !self.actor_perms(actor, ROOT_OU).contains(&Perm::ClusterManage) {
             return Err("you cannot manage containers".into());
         }
         let p = self.cluster_state().placement;
@@ -599,7 +603,7 @@ impl Node {
 impl Node {
     /// Every node's state (admin → nodes): asked of each, at most 5 s.
     pub async fn nodes_info(self: &Arc<Self>, actor: &Actor) -> Result<Value, String> {
-        if !self.may(&actor.user, Perm::ClusterManage, ROOT_OU) {
+        if !self.actor_perms(actor, ROOT_OU).contains(&Perm::ClusterManage) {
             return Err("you cannot see the nodes".into());
         }
         let p = self.cluster_state().placement;
@@ -629,7 +633,7 @@ impl Node {
 
     /// A file system on an empty disk of `node`, by its root agent (T10).
     pub async fn disk_format(self: &Arc<Self>, actor: &Actor, node: &str, device: &str, label: &str, confirm: &str) -> Result<Value, String> {
-        if !self.may(&actor.user, Perm::ClusterManage, ROOT_OU) {
+        if !self.actor_perms(actor, ROOT_OU).contains(&Perm::ClusterManage) {
             return Err("you cannot manage the nodes".into());
         }
         if confirm != device {
@@ -670,7 +674,7 @@ impl Node {
     /// Every record the deployment needs, checked against public DNS (T11).
     pub async fn dns_check(self: &Arc<Self>, actor: &Actor) -> Result<Value, String> {
         use crate::dnscheck::{Want, check, parse_zone, zone};
-        if !self.may(&actor.user, Perm::ClusterManage, ROOT_OU) {
+        if !self.actor_perms(actor, ROOT_OU).contains(&Perm::ClusterManage) {
             return Err("you cannot see the DNS check".into());
         }
         let p = self.cluster_state().placement;

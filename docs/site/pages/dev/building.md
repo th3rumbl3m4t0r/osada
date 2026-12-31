@@ -25,6 +25,30 @@ commands.
 2.34 and newer), signed RPMs for EL 9, EL 10 and Fedora, the `.deb`s and the apt repository, the
 tarball, and the repository's page.
 
+## The Craft editors
+
+`office/` has osada's part of WordCraft, GridCraft and DeckCraft: `sync` (the live document, on
+[Loro](https://loro.dev)), `word`, `grid`, `deck` (each app's document in it), `host` (the app's way to
+osada, in a page or under osada desktop) and `patches/` (one small patch per app).
+`deploy/craft/craft.lock` pins the apps' versions; its `PIN` is what an osada, its `osada-office` and
+its `osada-craft` have in common.
+
+```
+deploy/craft/craft.sh fits      # how the patches would do on what the apps are today: which files need a hand
+deploy/craft/craft.sh bump      # the newest releases into craft.lock, a new PIN
+deploy/craft/craft.sh fetch     # their sources, patched; it names what to mend by hand (then: craft.sh diff <app>)
+deploy/craft/craft.sh image     # the build container
+deploy/craft/craft.sh all       # the browser and the desktop builds
+deploy/craft/craft.sh site      # what osada serves
+tests/office/run.sh <osada> <osada-desktop>     # everything tried
+deploy/craft/craft.sh rpm       # osada-craft and osada-office
+```
+
+`tests/office/run.sh` runs the engines' tests (several people making random changes at once, the
+connection going, the file changed underneath), then a real osada with browsers and with the native
+apps. Whatever changes in the apps or in `office/` needs a new `PIN`: browsers keep what is under one.
+The apps' own updaters are off in these builds: a newer one comes with a newer osada.
+
 ## The office engine
 
 `deploy/office-engine/` builds LibreOffice for WebAssembly with Basic and VBA (patches to its WASM

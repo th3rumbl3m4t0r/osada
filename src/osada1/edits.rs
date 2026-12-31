@@ -186,12 +186,14 @@ async fn open(State(app): State<Arc<App>>, user: User, Json(req): Json<OpenReq>)
     };
     line("open", &e, None);
     let mut m = EDITS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pushed_out = None;
     if m.values().filter(|x| x.user_id == user.id).count() >= PER_USER {
         // the oldest of theirs goes
         if let Some(k) = m.iter().filter(|(_, x)| x.user_id == user.id).min_by_key(|(_, x)| x.last).map(|(k, _)| k.clone()) {
             if let Some(old) = m.remove(&k) {
                 line("close", &old, Some("too many open"));
                 tell_who(&m, &old.store, &old.path);
+                pushed_out = Some(k);
             }
         }
     }
@@ -200,6 +202,9 @@ async fn open(State(app): State<Arc<App>>, user: User, Json(req): Json<OpenReq>)
     tell_who(&m, &store, &path);
     let who = who_of(&m, &id);
     drop(m);
+    if let Some(k) = pushed_out {
+        crate::osada1::rooms::left(&k);
+    }
     // open in a program (Round 40): the editor stays read only while it is
     let lock = crate::osada1::locks::blocking(&store, &path, false).first().map(|l| l.json(user.id));
     Ok(Json(json!({ "id": id, "who": who, "lock": lock })))
@@ -243,6 +248,8 @@ fn tell_who(m: &HashMap<String, Edit>, store: &str, path: &str) {
 /// The file was written (files.rs): everyone else with it open hears at once (`saved`). `by_edit`:
 /// the editing that saved, which knows.
 pub fn changed(store: &str, path: &str, etag: &str, by: &User, by_edit: Option<&str>) {
+    // the room of the Craft editors that have it open, when it was not the room itself (Round 62)
+    crate::osada1::rooms::written(store, path, etag, None);
     let m = EDITS.lock().unwrap_or_else(|e| e.into_inner());
     for (k, e) in m.iter().filter(|(k, e)| e.of(store, path) && Some(k.as_str()) != by_edit) {
         if let Some(c) = &e.conn {
@@ -279,6 +286,33 @@ pub fn commented(store: &str, path: &str, what: &Value) {
 pub fn editing(id: &str, user_id: i64, store: &str, path: &str) -> bool {
     let m = EDITS.lock().unwrap_or_else(|e| e.into_inner());
     m.get(id).is_some_and(|e| e.user_id == user_id && !e.view && e.of(store, path))
+}
+
+/// Whether `id` is `user_id`'s editing of the file, looking on or not (rooms.rs).
+pub fn of_file(id: &str, user_id: i64, store: &str, path: &str) -> bool {
+    let m = EDITS.lock().unwrap_or_else(|e| e.into_inner());
+    m.get(id).is_some_and(|e| e.user_id == user_id && e.of(store, path))
+}
+
+/// The file of the editing `id` is there now, and its editor goes along (rooms.rs).
+pub fn goes(id: &str, path: &str) {
+    if let Some(e) = EDITS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(id) {
+        e.path = path.into();
+    }
+}
+
+/// Whether the editing came to change the file, and may.
+pub fn writes(id: &str) -> bool {
+    EDITS.lock().unwrap_or_else(|e| e.into_inner()).get(id).is_some_and(|e| !e.view && e.write)
+}
+
+/// `event` to the page of the editing `id` (rooms.rs).
+pub fn tell(id: &str, event: &str, mut data: Value) {
+    let m = EDITS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((c, uid)) = m.get(id).and_then(|e| Some((e.conn.as_ref()?, e.user_id))) {
+        data["edit"] = json!(id);
+        crate::osada1::live::send(c, uid, event, &data);
+    }
 }
 
 /// Who has the file open in osada's pages now (Round 40: a lock is not given while somebody else
@@ -372,6 +406,8 @@ async fn close(user: User, body: String) -> Json<Value> {
             line("close", &e, None);
             tell_who(&m, &e.store, &e.path);
         }
+        drop(m);
+        crate::osada1::rooms::left(&req.id);
     }
     Json(json!({}))
 }
@@ -419,15 +455,20 @@ pub async fn sweep() {
     loop {
         tick.tick().await;
         let now = now_ms();
+        let mut left = Vec::new();
         let gone: Vec<(Edit, bool)> = {
             let mut m = EDITS.lock().unwrap_or_else(|e| e.into_inner());
             let ids = gone_ids(&m, now);
+            left.clone_from(&ids);
             let gone: Vec<(Edit, bool)> = ids.into_iter().filter_map(|k| m.remove(&k)).map(|e| { let o = e.orphan.is_some(); (e, o) }).collect();
             for (e, _) in &gone {
                 tell_who(&m, &e.store, &e.path);
             }
             gone
         };
+        for id in left {
+            crate::osada1::rooms::left(&id);
+        }
         for (e, orphan) in gone {
             line("close", &e, Some(if orphan { "its tab went (no live stream)" } else { "the page went away" }));
         }

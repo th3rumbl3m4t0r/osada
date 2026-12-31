@@ -229,19 +229,24 @@ pub fn perms_at(p: &Placement, ou: OuId, subjects: &[Subject], grants_in: impl F
 }
 
 /// Whether a change of node control from `old` to `new` stays within what
-/// `may` allows, part by part: the nodes, the defaults and the default
-/// secrets need `cluster-manage` (at the root); a new OU, a new name, a new
-/// place in the tree or new links need `ou-manage` there (for a new or moved
-/// OU, at its parent); tier 0, the second factor and the secrets need
-/// `ou-security` on the OU.
+/// `may` allows, part by part. Everything needs `cluster-manage` (at the root) but what is named
+/// here (Round 66: whatever is added to node control later is the root's until somebody says
+/// otherwise): a new OU, a new name, a storage limit or new links need `ou-manage` there (for a new
+/// OU, at its parent); tier 0, the second factor, the secrets and the length of sign-ins need
+/// `ou-security` on the OU; another place in the tree needs both and `roles-grant`, where it is and
+/// where it goes (who holds roles over it, and the factors asked for, come from above); a static
+/// site of its own folder needs `ou-manage` in its OU.
 pub fn check_change(old: &Placement, new: &Placement, may: impl Fn(Perm, OuId) -> bool) -> Result<(), String> {
     let root = old.ous.iter().find(|(_, o)| o.parent.is_none()).map(|(id, _)| *id).ok_or("no root OU")?;
     // sites (D-U28) are the OU's; every other module, certificates, nodes and defaults the root's
     use crate::placement::{Module, ModuleKind};
-    let others = |p: &Placement| p.modules.iter().filter(|(_, m)| m.kind != ModuleKind::WEB).map(|(k, m)| (k.clone(), m.clone())).collect::<std::collections::BTreeMap<_, _>>();
-    if (old.nodes != new.nodes || old.defaults != new.defaults || old.default_secrets != new.default_secrets || old.certs != new.certs || old.web_ou != new.web_ou || others(old) != others(new))
-        && !may(ClusterManage, root)
-    {
+    let infra = |p: &Placement| {
+        let mut p = p.clone();
+        p.ous.clear();
+        p.modules.retain(|_, m| m.kind != ModuleKind::WEB);
+        p
+    };
+    if infra(old) != infra(new) && !may(ClusterManage, root) {
         return Err("changing the nodes, the defaults, certificates or modules needs infrastructure rights at the root".into());
     }
     if !may(ClusterManage, root) {
@@ -257,7 +262,14 @@ pub fn check_change(old: &Placement, new: &Placement, may: impl Fn(Perm, OuId) -
             }
             let site = |m: Option<&Module>| m.and_then(|m| m.site.clone());
             if site(o).is_some_and(|s| s.infra()) || site(n).is_some_and(|s| s.infra()) {
-                return Err(format!("site {name}: a container, an upstream or routes need infrastructure rights at the root"));
+                return Err(format!("site {name}: a container, an upstream, routes or a link to an osada folder need infrastructure rights at the root"));
+            }
+            // a name a certificate of the cluster is for is given to a site by who gives those
+            let had = site(o).map(|s| s.names).unwrap_or_default();
+            for host in site(n).map(|s| s.names).unwrap_or_default().iter().filter(|h| !had.contains(h)) {
+                if old.certs.values().any(|c| c.names.contains(host)) {
+                    return Err(format!("site {name}: a certificate of the cluster is for {host}; giving that name to a site needs infrastructure rights at the root"));
+                }
             }
             for s in [site(o), site(n)].into_iter().flatten() {
                 if !may(OuManage, s.ou.unwrap_or(root)) {
@@ -295,12 +307,26 @@ pub fn check_change(old: &Placement, new: &Placement, may: impl Fn(Perm, OuId) -
                 }
                 if o.parent != n.parent {
                     let to = n.parent.and_then(anchor).ok_or("an OU that hangs nowhere")?;
-                    if !may(OuManage, *id) || !may(OuManage, to) {
-                        return Err(format!("moving OU {name} needs ou-manage on it and on where it goes"));
+                    if [OuManage, OuSecurity, RolesGrant].iter().any(|p| !may(*p, *id) || !may(*p, to)) {
+                        return Err(format!("moving OU {name} needs ou-manage, ou-security and roles-grant on it and on where it goes (roles and factors come from above)"));
                     }
                 }
                 if (o.tier0, o.second_factor, &o.secrets, o.session_days) != (n.tier0, n.second_factor, &n.secrets, n.session_days) && !may(OuSecurity, *id) {
                     return Err(format!("the security settings of OU {name} need ou-security there"));
+                }
+                // anything an OU gets later: the root's until it is named above
+                let named = crate::placement::Ou {
+                    name: n.name.clone(),
+                    parent: n.parent,
+                    links: n.links.clone(),
+                    secrets: n.secrets.clone(),
+                    tier0: n.tier0,
+                    second_factor: n.second_factor,
+                    storage_limit: n.storage_limit,
+                    session_days: n.session_days,
+                };
+                if named != *n && !may(ClusterManage, root) {
+                    return Err(format!("this change of OU {name} needs infrastructure rights at the root"));
                 }
             }
         }
@@ -424,6 +450,34 @@ mod tests {
         check_change(&old, &new, |perm, ou| perm == OuSecurity && ou == DE).unwrap();
         // Nothing changed: nothing needed.
         check_change(&old, &old, |_, _| false).unwrap();
+        // Round 66: whatever is not the OU tree or a static site is the root's, named or not
+        let root_only = |perm: Perm, ou: OuId| !(perm == ClusterManage && ou == ROOT);
+        let nid = NodeId("home".into());
+        let changes: [(&str, Box<dyn Fn(&mut Placement)>); 6] = [
+            ("web", Box::new(|p| p.web.authority = Some(NodeId("home".into())))),
+            ("link_rules", Box::new(|p| p.link_rules = serde_json::from_value(serde_json::json!([{ "a": "home", "b": "x" }])).unwrap_or_default())),
+            ("storage_groups", Box::new(|p| drop(p.storage_groups.insert("g".into(), serde_json::from_value(serde_json::json!({ "nodes": ["home"], "data": 1, "parity": 1 })).unwrap())))),
+            ("files_service", Box::new(|p| p.files_service.nodes.push(NodeId("home".into())))),
+            ("web_ou", Box::new(|p| p.web_ou = Some(DE))),
+            ("defaults", Box::new(|p| drop(p.defaults.insert(crate::placement::Domain::Files, NodeId("home".into()))))),
+        ];
+        assert!(old.nodes.contains_key(&nid));
+        for (what, change) in changes {
+            let mut new = old.clone();
+            change(&mut new);
+            if what == "link_rules" && new == old {
+                continue;
+            }
+            assert!(new != old, "{what}: nothing changed in the test");
+            assert!(check_change(&old, &new, root_only).is_err(), "{what} without cluster-manage");
+            check_change(&old, &new, |p, _| p == ClusterManage).unwrap();
+        }
+        // moved: roles and factors come from above, so who moves it holds those too, at both ends
+        let mut new = old.clone();
+        new.ous.get_mut(&DE).unwrap().parent = Some(ROOT);
+        assert!(check_change(&old, &new, |p, _| p == OuManage).is_err());
+        assert!(check_change(&old, &new, |p, o| p == OuManage || (matches!(p, OuSecurity | RolesGrant) && o == DE)).is_err());
+        check_change(&old, &new, |p, _| matches!(p, OuManage | OuSecurity | RolesGrant)).unwrap();
         // Several levels at once count from where they hang on.
         let mut new = old.clone();
         new.ous.insert(OuId(5), Ou::new("Berlin", Some(DE)));
@@ -476,6 +530,17 @@ mod site_rights {
         c.modules.get_mut("a").unwrap().site.as_mut().unwrap().ou = None;
         assert!(check_change(&a, &c, lab_admin).is_err());
         assert!(check_change(&p, &with("r", site(None, Content::default())), lab_admin).is_err());
+        // an osada folder (somebody's files): the root's, to link, to change and to take away
+        let link = Content::Static { spa: false, link: Some(crate::sites::Link { user: "anna".into(), group: None, share: None, path: "/".into() }), not_found: None };
+        let l = with("a", site(Some(lab), link));
+        assert!(check_change(&p, &l, lab_admin).is_err() && check_change(&a, &l, lab_admin).is_err() && check_change(&l, &a, lab_admin).is_err());
+        assert!(check_change(&p, &l, root_admin).is_ok());
+        // a name one of the cluster's certificates is for
+        let mut q = p.clone();
+        q.certs.insert("mail".into(), crate::acme::CertSpec { names: vec!["a.example.org".into()], issuer: NodeId("n".into()), copies: vec![] });
+        let mut r = q.clone();
+        r.modules.insert("a".into(), site(Some(lab), Content::default()));
+        assert!(check_change(&q, &r, lab_admin).is_err() && check_change(&q, &r, root_admin).is_ok());
         // a container or routes: the root's
         let cont = Content::Container(Container { image: "x/y:1".into(), port: 80, volumes: vec![], env: Default::default(), folders: vec![], egress: None });
         assert!(check_change(&p, &with("k", site(Some(lab), cont.clone())), lab_admin).is_err());

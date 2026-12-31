@@ -234,13 +234,25 @@ fn http() -> &'static reqwest::Client {
     })
 }
 
+/// A peer's answer, whole, when it is no longer than `most` (Round 66).
+async fn body_of(mut r: reqwest::Response, most: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    while let Some(c) = r.chunk().await.map_err(|e| e.to_string())? {
+        if out.len() + c.len() > most {
+            return Err("an answer too long".into());
+        }
+        out.extend_from_slice(&c);
+    }
+    Ok(out)
+}
+
 /// An instance's `/.well-known/osada-federation`, checked: a osada, at the base it was asked at.
 async fn discover(base: &str) -> Result<Value, String> {
     let r = http().get(format!("{base}{WELL_KNOWN}")).timeout(Duration::from_secs(15)).send().await.map_err(|e| format!("{base}: {e}"))?;
     if !r.status().is_success() {
         return Err(format!("{base}: {} (is it a osada of Round 22 or later?)", r.status()));
     }
-    let doc: Value = serde_json::from_slice(&r.bytes().await.map_err(|e| e.to_string())?).map_err(|_| format!("{base}: not a osada's answer"))?;
+    let doc: Value = serde_json::from_slice(&body_of(r, 256 << 10).await?).map_err(|_| format!("{base}: not a osada's answer"))?;
     if doc["software"] != "osada" || doc["protocol"].as_u64() != Some(PROTOCOL as u64) {
         return Err(format!("{base}: not a osada speaking federation {PROTOCOL}"));
     }
@@ -365,7 +377,7 @@ async fn call(app: &App, peer: &Peer, method: Method, rel: &str, body: Option<&V
 /// What a peer's refusal says.
 async fn why(peer: &Peer, r: reqwest::Response) -> String {
     let status = r.status();
-    let said = r.bytes().await.ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["error"].as_str().map(String::from));
+    let said = body_of(r, 256 << 10).await.ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v["error"].as_str().map(String::from));
     format!("{}: {}", peer.host(), said.unwrap_or_else(|| status.to_string()))
 }
 
@@ -720,7 +732,7 @@ pub async fn search(app: &App, q: &str) -> (Vec<Value>, &'static str) {
         None => {
             let rel = format!("/who/{}", utf8_percent_encode(q, ENC));
             let x = match call(app, &peer, Method::GET, &rel, None, None, &[]).await {
-                Ok(r) if r.status().is_success() => r.bytes().await.ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).is_some_and(|v| v["exists"] == true),
+                Ok(r) if r.status().is_success() => body_of(r, 256 << 10).await.ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).is_some_and(|v| v["exists"] == true),
                 _ => return (Vec::new(), "unreachable"),
             };
             let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -813,7 +825,7 @@ async fn in_ls(State(app): State<Arc<App>>, user: User, Path(id): Path<i64>, Que
         let e = why(&p, r).await;
         return Err(AppError::new(passed(status.as_u16()), e));
     }
-    let v: Value = serde_json::from_slice(&r.bytes().await.map_err(|e| AppError::bad(e.to_string()))?).map_err(|_| AppError::bad("a strange answer"))?;
+    let v: Value = serde_json::from_slice(&body_of(r, 32 << 20).await.map_err(AppError::bad)?).map_err(|_| AppError::bad("a strange answer"))?;
     Ok(Json(v).into_response())
 }
 

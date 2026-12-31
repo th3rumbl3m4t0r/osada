@@ -1,0 +1,322 @@
+diff --git a/apps/gridcraft-web/src/web.rs b/apps/gridcraft-web/src/web.rs
+index 428772f3..548f20fb 100644
+--- a/apps/gridcraft-web/src/web.rs
++++ b/apps/gridcraft-web/src/web.rs
+@@ -44,7 +44,14 @@ pub fn start() {
+         // document and talks over DOM `CustomEvent`s on the canvas.
+         let bridge = crate::host::Bridge::detect(&canvas);
+         let app_bridge = bridge.clone();
+-        let result = eframe::WebRunner::new()
++        let runner = eframe::WebRunner::new();
++        let behind = runner.clone();
++        osada_grid::ticker(move || {
++            if let Some(mut s) = behind.app_mut::<WebShell>() {
++                osada_grid::tick(&mut s.app.session);
++            }
++        });
++        let result = runner
+             .start(
+                 canvas,
+                 options,
+@@ -142,6 +149,10 @@ fn stored(key: &str) -> Option<String> {
+ }
+ 
+ impl eframe::App for WebShell {
++    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
++        Some(self)
++    }
++
+     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+         let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
+         for f in dropped {
+diff --git a/crates/engine/src/cmd.rs b/crates/engine/src/cmd.rs
+index 4cd2a22b..82c6350a 100644
+--- a/crates/engine/src/cmd.rs
++++ b/crates/engine/src/cmd.rs
+@@ -435,6 +435,11 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
+             }
+         }
+     }
++    if !edits.is_empty() && gridcraft_model::ID_BAND.load(std::sync::atomic::Ordering::Relaxed) > 0 {
++        // osada: the others get these as what they are
++        let n = |(s, e): &(String, _)| (gridcraft_model::EDIT_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), s.clone(), Clone::clone(e));
++        std::sync::Arc::make_mut(&mut wb.edits).extend(edits.iter().map(n));
++    }
+     if let Some(log) = d.edits.as_mut() {
+         log.extend(edits);
+     }
+diff --git a/crates/engine/src/cmd/edit.rs b/crates/engine/src/cmd/edit.rs
+index b8ce56bf..678e3895 100644
+--- a/crates/engine/src/cmd/edit.rs
++++ b/crates/engine/src/cmd/edit.rs
+@@ -197,6 +197,9 @@ fn undo(s: &mut Session, p: &Json) -> Result<Json> {
+     let mut label = String::new();
+     let now = d.wb.clone();
+     for _ in 0..steps {
++        if !d.undo.is_empty() {
++            crate::note_step(false, d);
++        }
+         let Some(e) = d.undo.pop() else { break };
+         let cur_wb = d.wb.clone();
+         // Redo goes back to the undone edit's cells, not wherever the user clicked before undoing (#1855).
+@@ -221,6 +224,9 @@ fn redo(s: &mut Session, p: &Json) -> Result<Json> {
+     let mut label = String::new();
+     let now = d.wb.clone();
+     for _ in 0..steps {
++        if !d.redo.is_empty() {
++            crate::note_step(true, d);
++        }
+         let Some(e) = d.redo.pop() else { break };
+         let cur_wb = d.wb.clone();
+         let cur_selection = d.selection.clone();
+@@ -229,7 +235,9 @@ fn redo(s: &mut Session, p: &Json) -> Result<Json> {
+         d.selection = e.selection;
+         super::extra::keep_view_modes(d, &cur_wb);
+         super::view::keep_zoom(d, &cur_wb);
++        let n = d.undo.len();
+         crate::push_history(&mut d.undo, label.clone(), cur_wb, &d.wb, cur_selection);
++        d.evicted = d.evicted.saturating_add(n.saturating_add(1).saturating_sub(d.undo.len()) as u64);
+     }
+     super::extra::keep_watch_list(&now, &mut d.wb);
+     d.calc.rebuild(&d.wb);
+diff --git a/crates/engine/src/cmd/extra.rs b/crates/engine/src/cmd/extra.rs
+index 47526bf4..738e756c 100644
+--- a/crates/engine/src/cmd/extra.rs
++++ b/crates/engine/src/cmd/extra.rs
+@@ -25,7 +25,7 @@ use cells::{background, checkbox, draw_border, new_cell_style, recently_used, th
+ use chart::{add_element, change_colors, format_series, move_chart, quick_layout, select_data, set_values_range};
+ use data::{from_csv, from_table_range, queries, table_resize};
+ use objects::{align, arrange, rotate, selection_pane, shape_fill, shape_outline};
+-pub(crate) use scripts::has_scripts;
++pub use scripts::has_scripts;
+ use scripts::{all_scripts, delete_script, new_script, record, run_script, stop_action, trust_scripts};
+ use window::{arrange_all, custom_views, hide_window, new_window, ruler, set_view, split, switch_windows, unhide_window, watch_window};
+ pub(crate) use window::{keep_view_modes, keep_watch_list, window_param};
+diff --git a/crates/engine/src/cmd/extra/scripts.rs b/crates/engine/src/cmd/extra/scripts.rs
+index e9b87767..1aaf995a 100644
+--- a/crates/engine/src/cmd/extra/scripts.rs
++++ b/crates/engine/src/cmd/extra/scripts.rs
+@@ -49,7 +49,7 @@ pub(super) fn all_scripts(s: &mut Session, _: &Json) -> Result<Json> {
+ }
+ 
+ /// Whether `wb` carries GridCraft scripts (a workbook opened with them starts untrusted).
+-pub(crate) fn has_scripts(wb: &Workbook) -> bool {
++pub fn has_scripts(wb: &Workbook) -> bool {
+     stash_map(wb, SCRIPTS_NAME).as_object().is_some_and(|o| !o.is_empty())
+ }
+ 
+diff --git a/crates/engine/src/cmd/file.rs b/crates/engine/src/cmd/file.rs
+index 1887b06a..47d056d2 100644
+--- a/crates/engine/src/cmd/file.rs
++++ b/crates/engine/src/cmd/file.rs
+@@ -147,6 +147,11 @@ fn save(s: &mut Session, p: &Json) -> Result<Json> {
+         return super::print::export_pdf(s, &json!({"path": path}));
+     }
+     let d = s.doc_mut()?;
++    if cfg!(target_arch = "wasm32") && d.path.as_deref() == Some(path.as_str()) {
++        // osada: it sees that this was saved, and writes the file
++        d.saved = d.wb.clone();
++        return Ok(json!({"path": path}));
++    }
+     // The document's own file keeps the format its content had when opened; any other path
+     // goes by its extension. Relative paths to linked workbooks are rewritten for the new folder.
+     let kind = crate::io::FileKind::from_path(&path).or(d.content_kind.filter(|_| d.path.as_deref() == Some(path.as_str())));
+diff --git a/crates/engine/src/lib.rs b/crates/engine/src/lib.rs
+index 52a0c648..63991b17 100644
+--- a/crates/engine/src/lib.rs
++++ b/crates/engine/src/lib.rs
+@@ -231,6 +231,30 @@ pub struct DocState {
+     /// The Distinct Count PivotTable value fields (sheet, pivot, value) an .xlsx save has already
+     /// told the user about (#3336), so only a field not yet disclosed raises the notice again.
+     pub distinct_disclosed: Vec<(usize, usize, usize)>,
++    /// osada: undo steps that were dropped as too old.
++    pub evicted: u64,
++}
++
++/// osada: the open workbook is only looked at; commands that change it are refused.
++pub static LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++thread_local! {
++    static STEPS: std::cell::RefCell<Vec<(bool, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
++}
++
++/// osada: the undos and redos (true) since the last call, each with the number of undo steps (dropped
++/// ones too) before it: in a shared workbook they take back this person's changes only.
++pub fn take_steps() -> Vec<(bool, u64)> {
++    STEPS.with(|s| std::mem::take(&mut *s.borrow_mut()))
++}
++
++pub(crate) fn note_step(redo: bool, d: &DocState) {
++    let mark = d.evicted.saturating_add(d.undo.len() as u64);
++    STEPS.with(|s| {
++        let mut s = s.borrow_mut();
++        if s.len() < 1000 {
++            s.push((redo, mark));
++        }
++    });
+ }
+ 
+ static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+@@ -374,6 +398,7 @@ impl DocState {
+             edits: None,
+             go_to_recent: vec![],
+             distinct_disclosed: vec![],
++            evicted: 0,
+         }
+     }
+     pub fn is_dirty(&self) -> bool {
+@@ -720,6 +745,10 @@ impl Session {
+         if let Err(why) = (spec.enabled)(self) {
+             return Err(EngineError::Disabled(id.to_string(), why));
+         }
++        // osada: a workbook only looked at (somebody has it checked out, no right to change it).
++        if LOOKING.load(std::sync::atomic::Ordering::Relaxed) && (spec.undoable || matches!(id, "edit.undo" | "edit.redo")) {
++            return Err(EngineError::Disabled(id.to_string(), "this workbook is read only here".into()));
++        }
+         // A debugger whose undo group something else ended locks nothing any more (`macro.debug`
+         // itself says that the run had ended).
+         if id != "macro.debug" {
+@@ -1057,7 +1086,9 @@ impl Session {
+     fn trim_history(&mut self) {
+         let groups = &self.groups;
+         for d in self.docs.iter_mut().filter(|d| !groups.iter().any(|g| g.doc == d.uid)) {
++            let n = d.undo.len();
+             trim_to_budget(&mut d.undo, UNDO_BYTES_LIMIT);
++            d.evicted = d.evicted.saturating_add(n.saturating_sub(d.undo.len()) as u64);
+         }
+     }
+ 
+diff --git a/crates/model/src/lib.rs b/crates/model/src/lib.rs
+index 9ee52a80..ec40d6f7 100644
+--- a/crates/model/src/lib.rs
++++ b/crates/model/src/lib.rs
+@@ -31,7 +31,7 @@ pub use style::{
+     Underline, VAlign, VertAlign,
+ };
+ pub use workbook::{
+-    CalcMode, CalcSettings, DefinedName, DocProps, EQUATION_BUDGET_MESSAGE, MAX_EQUATION_LAYOUT_BYTES, PhoneticProps, PhoneticRun, PhoneticString,
++    CalcMode, CalcSettings, DefinedName, DocProps, EDIT_NEXT, EQUATION_BUDGET_MESSAGE, ID_BAND, MAX_EQUATION_LAYOUT_BYTES, PhoneticProps, PhoneticRun, PhoneticString,
+     RefHost, ScriptDefault, ShowObjects, TextDefaults, Workbook, WorkbookView, WriteReservation,
+ };
+ 
+diff --git a/crates/model/src/workbook.rs b/crates/model/src/workbook.rs
+index e38c3d19..6d89f884 100644
+--- a/crates/model/src/workbook.rs
++++ b/crates/model/src/workbook.rs
+@@ -340,8 +340,17 @@ pub struct Workbook {
+     /// the links in memory are still written for the old one. Not in JSON.
+     #[serde(skip)]
+     pub source_path: Option<std::path::PathBuf>,
++    /// osada: rows and columns put in and taken out, as they were (a number that only grows, the
++    /// sheet's name, the edit), for the others in a shared workbook. Not in JSON.
++    #[serde(skip)]
++    pub edits: Arc<Vec<(u64, String, gridcraft_formula::adjust::Edit)>>,
+ }
+ 
++/// osada: where this client's own band of 2^20 object ids begins; 0 for a workbook nobody shares.
++pub static ID_BAND: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++/// Numbers of the edits in [`Workbook::edits`], for osada's rooms.
++pub static EDIT_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
++
+ fn is_all(s: &ShowObjects) -> bool {
+     *s == ShowObjects::All
+ }
+@@ -645,6 +654,7 @@ impl Workbook {
+             source_dir: None,
+             region: gridcraft_core::region::default_region(),
+             source_path: None,
++            edits: Arc::default(),
+         }
+     }
+     pub fn sheet(&self, i: usize) -> Option<&Sheet> {
+@@ -811,6 +821,12 @@ impl Workbook {
+             .collect();
+         used.sort_unstable();
+         used.dedup();
++        let band = ID_BAND.load(Ordering::Relaxed);
++        if band > 0 {
++            // osada: people in one workbook at once each take new ids from a band of their own
++            let next = used.iter().filter(|i| *i >> 20 == band >> 20).max().map_or(band, |i| i.saturating_add(1));
++            return (0..count as u32).map(|n| next.saturating_add(n)).collect();
++        }
+         let max = used.last().copied().unwrap_or(0);
+         let mut out = Vec::with_capacity(count.min(1 << 16));
+         let mut next = max.checked_add(1);
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index e5480eb5..849be8f0 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -111,6 +111,10 @@ impl SheetApp {
+ 
+     /// Per-frame logic (control channel, screenshots). Call before `ui`.
+     pub fn logic(&mut self, ctx: &egui::Context) {
++        if osada_grid::frame(ctx, &mut self.session) {
++            self.backstage = None;
++        }
++        osada_grid::follow(self.editor.as_mut().map(|e| (e.sheet_uid, &mut e.cell)));
+         self.ensure_text_width(ctx);
+         // A keytip control request lives one frame: the ribbon consumes it during `ui`, and
+         // anything that never reached a control (collapsed ribbon, tab switch) is dropped. One
+diff --git a/crates/ui-egui/src/channel.rs b/crates/ui-egui/src/channel.rs
+index 4a19d72d..23db2c03 100644
+--- a/crates/ui-egui/src/channel.rs
++++ b/crates/ui-egui/src/channel.rs
+@@ -50,7 +50,7 @@ pub const fn id_for(channel: Channel) -> &'static str {
+ }
+ 
+ pub fn app_id() -> &'static str {
+-    id_for(current())
++    osada_grid::app_id(id_for(current()))
+ }
+ 
+ pub const fn name_for(channel: Channel) -> &'static str {
+diff --git a/crates/ui-egui/src/grid/selection.rs b/crates/ui-egui/src/grid/selection.rs
+index 99bc3a03..14b88b1c 100644
+--- a/crates/ui-egui/src/grid/selection.rs
++++ b/crates/ui-egui/src/grid/selection.rs
+@@ -53,7 +53,7 @@ fn rect_around(area: Rect, hole: Rect) -> impl Iterator<Item = Rect> {
+ /// True when `r` covers at least one cell of the pane that shows `rows` x `cols` (inclusive).
+ /// The panes of a frozen sheet share one coordinate system, so a range that lives only in the
+ /// scrolling pane would otherwise be drawn over the frozen pane as well.
+-fn range_in_pane(r: RangeRef, rows: (u32, u32), cols: (u32, u32)) -> bool {
++pub(super) fn range_in_pane(r: RangeRef, rows: (u32, u32), cols: (u32, u32)) -> bool {
+     r.start.row <= rows.1 && r.end.row >= rows.0 && r.start.col <= cols.1 && r.end.col >= cols.0
+ }
+ 
+diff --git a/crates/ui-egui/src/grid/show.rs b/crates/ui-egui/src/grid/show.rs
+index e1c5227a..1220e1bc 100644
+--- a/crates/ui-egui/src/grid/show.rs
++++ b/crates/ui-egui/src/grid/show.rs
+@@ -468,6 +468,9 @@ fn paint_panes(input: PanesInput<'_>, cf: &mut CfCache) -> Vec<PaneQuad> {
+             active_row,
+         });
+         paint_selection(SelectionPaintInput { painter: &p, geo, sheet: sh, selection: sel, outline, tokens: t, app, rows: *rows, cols: *cols });
++        // osada: who else is in the workbook
++        let here = |r: gridcraft_engine::core::RangeRef| super::selection::range_in_pane(r, *rows, *cols).then(|| geo.range_rect(sh, r));
++        osada_grid::others(&p, app.session.active().map_or(0, |d| d.uid), sh.uid.get(), here);
+     }
+     // Freeze lines.
+     if geo.fr > 0 {
+diff --git a/crates/ui-egui/src/updates_ui.rs b/crates/ui-egui/src/updates_ui.rs
+index 407393b7..192e3e68 100644
+--- a/crates/ui-egui/src/updates_ui.rs
++++ b/crates/ui-egui/src/updates_ui.rs
+@@ -21,7 +21,9 @@ pub(crate) struct Runtime {
+ 
+ impl Default for Runtime {
+     fn default() -> Self {
+-        Self { updater: Updater::new(&crate::UPDATE_APP, VERSION), startup: false, manual: false }
++        // osada: it brings this app, and a newer one with a newer osada
++        let source = std::sync::Arc::new(|| Err("GridCraft comes with osada here, and is updated with it.".to_string().into()));
++        Self { updater: Updater::new(&crate::UPDATE_APP, VERSION).with_source(source), startup: false, manual: false }
+     }
+ }
+ 
+@@ -30,7 +32,7 @@ pub(crate) fn start(app: &mut SheetApp, manual: bool) {
+     if manual {
+         app.updates_rt.manual = true;
+     } else {
+-        app.updates_rt.startup = true;
++        app.updates_rt.startup = cfg!(test);
+     }
+ }
+ 

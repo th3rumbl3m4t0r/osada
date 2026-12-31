@@ -1,24 +1,21 @@
-/* osada web app: router, pages, dialogs. A plain script after util.js,
+/* osada web app: router, pages, dialogs. A plain script after util.js, base.js,
    viewer.js, csv.js and rtf.js. Pages are {el, title, key(e), save(),
    dirty(), destroy()}; the router swaps them in #app. */
 'use strict';
 
-const S = { me: null, page: null, url: '', seq: 0 };
-
-/* ---- urls: /files/<loc>/<path>, /view/…, /edit/…; paths are /a/b ---- */
-function encP(p) { const e = encPath(p); return e ? '/' + e : ''; }
 /* the office suite (Round 18): what it opens, and its page for a file; back: here */
 // Round 31: one viewer per kind of file. rtf and csv stay with the light editors; documents,
 // spreadsheets and presentations are LibreOffice's
-function officeKind(name) { return !!S.me.office && /^(doc|sheet|slides)$/.test(kindOf(name)); }
-function officeUrl(loc, path, write, back) {
-  return S.me.office + '?' + new URLSearchParams({ loc, path, ...(write ? {} : { ro: '1' }), back: back || location.pathname + location.search });
+function officeKind(name) { return !!craftFor(name) || !!S.me.office && /^(doc|sheet|slides)$/.test(kindOf(name)); }
+function officeUrl(loc, path, write, back, name) {
+  return (craftFor(name || path) ? '/craft/open' : S.me.office) + '?' + new URLSearchParams({ loc, path, ...(write ? {} : { ro: '1' }), back: back || location.pathname + location.search });
 }
 /* Round 28: documents, spreadsheets, presentations and drawings are edited in the office (LibreOffice
    with Basic and VBA, saving by itself and taking in what others save), unless this browser is set
    to the quick editors (settings); csv and plain text stay in the quick editors */
 function officeEdits(name) {
-  return !!(S.me && S.me.office) && !offline() && localStorage.getItem('osada.editor') !== 'quick' && /^(doc|sheet|slides)$/.test(kindOf(name));
+  if (!S.me || localStorage.getItem('osada.editor') === 'quick') return false;
+  return !!craftFor(name) || !!S.me.office && !offline() && /^(doc|sheet|slides)$/.test(kindOf(name));
 }
 /* what "edit" does for a file: the office for those, else the quick editors' (util.js) */
 function canEditIn(name) { return officeEdits(name) ? 'office' : editorOf(name); }
@@ -55,26 +52,17 @@ function colWidthSelect(cur, onPick, cls) {
   });
   return s;
 }
-const U = {
-  files: (loc, p) => '/files/' + loc + '/' + encPath(p),
-  view: (loc, p) => '/view/' + loc + encP(p),
-  edit: (loc, p) => '/edit/' + loc + encP(p),
-  raw: (loc, p) => '/api/raw/' + loc + encP(p),
-  ls: (loc, p) => '/api/ls/' + loc + encP(p),
-  du: (loc, p) => '/api/du/' + loc + encP(p),
-  // earlier versions, from the backups (src/versions.rs)
-  versions: (loc, p) => '/api/versions/' + loc + encP(p),
-  snapLs: (snap, loc, p) => '/api/snap/' + snap + '/ls/' + loc + encP(p),
-  snapRaw: (snap, loc, p) => '/api/snap/' + snap + '/raw/' + loc + encP(p),
-  version: (snap, loc, p) => '/version/' + snap + '/' + loc + encP(p),
-};
 function itemUrl(loc, p, dir) { return dir ? U.files(loc, p) : U.view(loc, p); }
 /* a file open in a program (Round 40, WebDAV's locks): read only here until it is closed there */
 function lockTag(l) {
   if (!l) return null;
-  return h('span', { class: 'tag lock', text: '\u{1F512} ' + (l.mine ? tx('you') : l.user),
-    title: tx('{user} has it open in {app} since {time}: read only here until it is closed there', { user: l.mine ? tx('you') : l.user, app: l.app, time: fmtTime(l.since) }) });
+  return h('span', { class: 'tag lock', text: '\u{1F512} ' + (l.mine ? tx('you') : l.user) + (l.checkout ? ' \u2192 ' + fmtDate(l.checkout) : ''),
+    title: l.checkout ? (l.mine ? tx('checked out by you: the others only read it until you check it in, or {time}', { time: fmtTime(l.checkout) })
+      : tx('{user} has checked it out until {time}: read only here', { user: l.user, time: fmtTime(l.checkout) }))
+      : tx('{user} has it open in {app} since {time}: read only here until it is closed there', { user: l.mine ? tx('you') : l.user, app: l.app, time: fmtTime(l.since) }) });
 }
+/* somebody's (or some program's) that is in the way; not what one has checked out oneself */
+const held = l => !!l && !(l.mine && l.checkout);
 /* osada desktop (Round 40): the page in its window can hand a file to it, which opens it as its
    settings say: in osada, in a program, or as the system does */
 /* Round 54: a phone (or a touch screen): the files' list has the screen, what can be done with a
@@ -86,46 +74,10 @@ function openOnComputer(loc, path, name, more) {
   const d = desktopApp();
   if (d) Promise.resolve(d.open({ loc, path, name, kind: kindOf(name), office: (S.me && S.me.office) || '', ...(more || {}) })).catch(fail);
 }
-function absUrl(u) { return /^https?:\/\//.test(u) ? u : location.origin + u; }
 function decodeSegs(rest) {
   return '/' + (rest || '').split('/').filter(Boolean).map(s => { try { return decodeURIComponent(s); } catch (e) { return s; } }).join('/');
 }
-function checkName(n) {
-  if (!n || !n.trim()) return tx('a name is needed');
-  if (n.includes('/')) return tx('no slashes in names');
-  if (n === '.' || n === '..') return tx('not a usable name');
-  return null;
-}
-
-/* PUT a body; JSON back, or an ApiError */
-async function putRaw(url, body, headers) {
-  let r;
-  try {
-    r = await fetch(url, { method: 'PUT', credentials: 'same-origin', headers: Object.assign({ 'x-shelf': '1' }, headers || {}), body });
-  } catch (e) { throw new ApiError(tx('server unreachable'), 0); }
-  let data = null;
-  try { data = await r.json(); } catch (e) { /* not JSON */ }
-  if (!r.ok) {
-    if (r.status === 401 && window.onUnauthorized) window.onUnauthorized();
-    throw new ApiError(txErr((data && data.error) || (r.status + ' ' + r.statusText)), r.status);
-  }
-  return data;
-}
-
 function setStatus(t) { const el = $('#status'); if (el) el.textContent = t || ''; }
-function field(label, input, cls) { return h('div', { class: 'field' + (cls ? ' ' + cls : '') }, h('label', { class: 'lbl', text: label }), input); }
-function win(title, body, cls) {
-  return h('section', { class: 'win' + (cls ? ' ' + cls : '') },
-    h('div', { class: 'titlebar' }, h('span', { class: 'grip', text: '::' }), title), h('div', { class: 'body' }, body));
-}
-function btn(text, title, onclick, cls) { return h('button', { text, title: title || null, class: cls || null, onclick }); }
-function genPassword() {
-  const a = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  return Array.from(crypto.getRandomValues(new Uint32Array(16)), x => a[x % a.length]).join('');
-}
-function fmtDate(ts) { return ts ? fmtTime(ts).slice(0, 10) : ''; }
-/* "home" is a word of the UI; storage keeps its own name */
-function locName(x) { return x.loc === 'home' ? tx('home') : x.loc_name; }
 /* a storage limit as an admin types it: 50G, 1536G, 500M */
 function fmtLimit(n) {
   for (const [u, s] of [['T', 40], ['G', 30], ['M', 20]]) if (n >= 2 ** s && n % 2 ** s === 0) return n / 2 ** s + u;
@@ -311,6 +263,8 @@ function markNav() {
 
 async function logout() {
   if (S.page && S.page.dirty && S.page.dirty() && !(await confirmBox(tx('unsaved changes'), tx('log out and lose the changes?'), tx('log out'), true))) return;
+  const left = await craftUnsent();
+  if (left.length && !(await confirmBox(tx('not saved in osada yet'), tx('changed without a connection, and only on this device until there is one: {names}. log out and lose the changes?', { names: left.map(f => f.name).join(', ') }), tx('log out'), true))) return;
   try { await api('POST', '/api/logout'); } catch (e) { /* gone anyway */ }
   try { localStorage.removeItem('osada.admin-tabs'); sessionStorage.removeItem('osada.sb-ghost'); } catch (e) { /* private mode */ }
   S.me = null;
@@ -480,7 +434,10 @@ async function filesPage(loc, path) {
   const [ls, places] = await Promise.all([api('GET', U.ls(loc, path)), loadPlaces().catch(() => null)]);
   if (ls.file) return { redirect: U.view(loc, path) };
   // without home: what can be opened here
-  const kept = offline() ? await keptHere() : null;
+  const kept = offline() ? await keptHere() : null, docs = S.me && S.me.craft ? await craftKept() : [];
+  // a document the editors keep opens too
+  if (kept) for (const d of docs) if (craftFor(d.name)) kept.files.add(U.raw(d.loc, d.path));
+  ls.unsent = docs.filter(d => d.pending);
   return new FilesView(loc, path, ls, places, kept).page();
 }
 
@@ -493,6 +450,8 @@ class FilesView {
     // what is shared with you or with everyone ends there (round 55): not shared on from it
     this.owner = ls.owner && !offline() && !/^[se]/.test(loc);
     this.kept = kept;
+    // Round 62: changed here without a connection, in the editors, and not in osada yet
+    this.unsent = ls.unsent || [];
     try { this.sort = JSON.parse(localStorage.getItem('osada.sort')) || { k: 'name', d: false }; } catch (e) { this.sort = { k: 'name', d: false }; }
     this.sel = new Set();
     this.cur = -1;
@@ -523,6 +482,7 @@ class FilesView {
     this.bUpDir = btn(tx('upload folder'), tx('upload a folder with everything in it'), () => this.pick(true));
     this.newSel = h('select', { title: tx('create something here') },
       h('option', { value: '', text: tx('new…') }), h('option', { value: 'dir', text: tx('folder') }),
+      ...(S.me.craft ? [['docx', 'document (.docx)'], ['xlsx', 'spreadsheet (.xlsx)'], ['pptx', 'presentation (.pptx)']] : []).filter(o => craftFor('x.' + o[0])).map(o => h('option', { value: o[0], text: tx(o[1]) })),
       h('option', { value: 'md', text: tx('markdown (.md)') }), h('option', { value: 'txt', text: tx('text (.txt)') }),
       h('option', { value: 'csv', text: tx('table (.csv)') }), h('option', { value: 'ods', text: tx('spreadsheet (.ods)') }),
       h('option', { value: 'odt', text: tx('document (.odt)') }), h('option', { value: 'rtf', text: tx('document (.rtf)') }),
@@ -543,6 +503,8 @@ class FilesView {
     // Round 47: for internal use, restricted, confidential
     this.bClass = btn(tx('classify'), tx('classify: for internal use, restricted, confidential'), () => this.classify().catch(fail));
     this.bVer.hidden = !(this.loc === 'home' && S.me.versions) || offline();
+    // Round 62: for oneself alone, for some days
+    this.bOut = btn(tx('check out'), null, () => this.checkout().catch(fail));
     this.filterIn = h('input', { type: 'search', class: 'filter', placeholder: tx('filter (/)'), spellcheck: false });
     this.filterIn.addEventListener('input', () => { this.filter = this.filterIn.value; this.render(); this.paint(); });
     this.filterIn.addEventListener('keydown', e => {
@@ -552,7 +514,9 @@ class FilesView {
     // what can be done with what is picked: in the toolbar; on a phone (Round 54) in a bar under the
     // list once something is picked, only what can be done (the list gives way from below)
     this.acts = h('span', { class: 'acts' }, h('span', { class: 'sep' }),
-      this.bOpen, this.bOffice, this.bEdit, this.bDl, this.bRen, this.bMove, this.bShare, this.bClass, this.bVer, this.bDel);
+      this.bOpen, this.bOffice, this.bEdit, this.bDl, this.bRen, this.bMove, this.bShare, this.bClass, this.bOut, this.bVer, this.bDel);
+    this.note = this.unsent.length && !offline() ? h('div', { class: 'craft-unsent warn' }, tx('changed on this device without a connection, and not in osada yet (open one to send it):'),
+      ...this.unsent.map(d => [' ', h('a', { href: officeUrl(d.loc, d.path, true, null, d.name), text: d.name, title: d.path })]).flat()) : null;
     const bar = h('div', { class: 'toolbar' }, this.bUp, this.bUpDir, this.newSel, this.acts, h('span', { class: 'spacer' }), this.filterIn);
     this.bar = bar;
     this.selbar = h('div', { class: 'toolbar selbar' });
@@ -620,7 +584,7 @@ class FilesView {
     const fw = h('section', { class: 'win filewin' },
       h('div', { class: 'titlebar' }, h('span', { class: 'grip', text: '::' }), crumbs(this.loc, this.ls.root_name, this.path), classTag(this.ls.class),
         this.write ? null : h('span', { class: 'tag', text: offline() ? tx('offline') : tx('read only') })),
-      bar, this.wrap, this.selbar, this.drop);
+      bar, this.note, this.wrap, this.selbar, this.drop);
     this.fw = fw;
     this.phone = null;
     this.mq = window.matchMedia ? matchMedia(PHONE) : null;
@@ -698,7 +662,8 @@ class FilesView {
         h('td', { class: 'nm' }, h('a', { href: itemUrl(this.loc, p, e.dir), text: e.name + (e.dir ? '/' : ''), draggable: 'false' }),
           e.shared ? h('span', { class: 'tag', text: tx('shared'), title: tx('shared with users') }) : null,
           e.linked ? h('span', { class: 'tag', text: tx('link'), title: tx('has a public link') }) : null,
-          lockTag(e.lock), classTag(e.class)),
+          lockTag(e.lock), classTag(e.class),
+          this.unsent.some(d => d.loc === this.loc && d.path === p) ? h('span', { class: 'tag warn', text: tx('not sent'), title: tx('changed on this device without a connection: opening it sends it to osada') }) : null),
         ...(() => {
           const sz = h('td', { class: 'sz', text: e.dir && !e.du ? '' : fmtSize(e.size) }), tm = h('td', { class: 'tm', text: fmtTime(e.mtime) });
           return this.phone ? [tm, sz] : [sz, tm];
@@ -731,8 +696,8 @@ class FilesView {
     const s = this.selected(), one = s.length === 1 ? s[0] : null, w = this.write;
     this.bOpen.disabled = !one;
     this.bOffice.disabled = !(one && !one.dir && officeKind(one.name));
-    const locked = s.some(e => e.lock);
-    this.bEdit.disabled = !(one && !one.dir && canEditIn(one.name) && w && !one.lock);
+    const locked = s.some(e => held(e.lock));
+    this.bEdit.disabled = !(one && !one.dir && canEditIn(one.name) && w && !held(one.lock));
     this.bDl.disabled = !s.length || s.some(e => e.dir);
     this.bDl.title = s.some(e => e.dir) ? tx('folders cannot be downloaded yet') : tx('download');
     this.bRen.disabled = !(one && w) || locked;
@@ -741,6 +706,10 @@ class FilesView {
     this.bShare.disabled = !(one && this.owner);
     this.bClass.disabled = !one || offline();
     this.bVer.disabled = s.length > 1;
+    const lk = one && one.lock && one.lock.checkout ? one.lock : null, back = !!lk && (lk.mine || S.me.admin || this.owner);
+    this.bOut.textContent = lk ? tx('check in') : tx('check out');
+    this.bOut.title = lk ? tx('the others can write it again') : tx('only you write it for some days, without a connection too; the others read it');
+    this.bOut.disabled = !(one && !one.dir && w && (lk ? back : !one.lock));
     this.bVer.title = one ? tx('earlier versions of {name}, from the backups', { name: one.name }) : tx('earlier versions of this folder, from the backups (deleted files too)');
     const picked = this.fw.classList.contains('picked');
     this.fw.classList.toggle('picked', s.length > 0);
@@ -830,14 +799,14 @@ class FilesView {
   /* Round 46: the right-click menu in osada desktop (desk:menu): for what is selected, else for the
      folder (new …, its versions) */
   async menu(d) {
-    const s = this.selected(), one = s.length === 1 ? s[0] : null, w = this.write, locked = s.some(e => e.lock);
+    const s = this.selected(), one = s.length === 1 ? s[0] : null, w = this.write, locked = s.some(e => held(e.lock));
     const it = (id, label, on) => ({ id, label, enabled: on !== false });
     let top = [], rest = [], file = null;
     if (s.length) {
       if (one) top.push(it('open', tx('open')));
-      if (one && !one.dir && canEditIn(one.name)) top.push(it('edit', tx('edit'), w && !one.lock));
+      if (one && !one.dir && canEditIn(one.name)) top.push(it('edit', tx('edit'), w && !held(one.lock)));
       rest = [it('download', tx('download'), !s.some(e => e.dir)), it('rename', tx('rename'), !!one && w && !locked),
-        it('move', tx('move'), w && !locked), it('share', tx('share'), !!one && this.owner), it('classify', tx('classify…'), !!one)];
+        it('move', tx('move'), w && !locked), it('share', tx('share'), !!one && this.owner), it('classify', tx('classify…'), !!one), it('checkout', this.bOut.textContent, !this.bOut.disabled)];
       if (!this.bVer.hidden) rest.push(it('versions', tx('versions'), !!one));
       rest.push({ sep: true }, it('delete', tx('delete'), w && !locked));
       if (one && !one.dir) file = { loc: this.loc, path: joinPath(this.path, one.name), name: one.name, kind: kindOf(one.name), office: (S.me && S.me.office) || '', write: w };
@@ -848,7 +817,7 @@ class FilesView {
     const id = String(await d.menu({ file, top, rest, texts: { office: tx('open in office'), page: tx('open on osada\u2019s page'),
       app: tx('open in {app}', { app: '{app}' }), system: tx('open as the system does'), with: tx('open with\u2026'), settings: tx('osada desktop settings') } }) || '');
     const act = { open: () => this.openSel(), edit: () => this.editSel(), download: () => this.download(), rename: () => this.rename(), move: () => this.move(),
-      share: () => this.share(), classify: () => this.classify(), versions: () => this.versions(), delete: () => this.remove() }[id];
+      share: () => this.share(), classify: () => this.classify(), checkout: () => this.checkout(), versions: () => this.versions(), delete: () => this.remove() }[id];
     if (act) await act();
     else if (id.startsWith('new:')) await this.create(id.slice(4));
   }
@@ -922,6 +891,7 @@ class FilesView {
       const name = extOf(v) ? v : v + '.' + kind;
       const body = kind === 'ods' ? await withPart('ods', x => x.OdsOut.blank()) : kind === 'odt' ? await withPart('odt', x => x.ODT.blank())
         : kind === 'odp' ? await withPart('odp', x => x.ODP.blank())
+        : craftFor(name) ? await fetchBuf('/craft/' + S.me.craft.pin + '/' + craftFor(name).dir + '/blank.' + kind)
         : kind === 'rtf' ? await withPart('rtf', x => x.RTF.EMPTY)
         : { md: '# ' + stem(name) + '\n\n', txt: '', csv: '' }[kind];
       await putRaw(U.raw(this.loc, joinPath(this.path, name)) + '?mode=new', body);
@@ -932,6 +902,16 @@ class FilesView {
   async classify() {
     const e = this.selected()[0];
     if (e && await classifyDialog(this.loc, joinPath(this.path, e.name), e.name)) await this.refresh();
+  }
+
+  async checkout() {
+    const e = this.selected()[0], at = { loc: this.loc, path: joinPath(this.path, e.name) };
+    if (!e.lock) { if (!(await checkOutDialog(at, e.name))) return; } else {
+      if (!e.lock.mine && !(await confirmBox(tx('check in'), tx('{user} has checked {name} out. let the others write it again? what {user} changed without a connection comes in later, next to what is changed meanwhile.', { user: e.lock.user, name: e.name }), tx('check in')))) return;
+      await api('POST', '/api/checkout/end', { ...at, force: !e.lock.mine });
+      toast(tx('checked in: the others can write it again'));
+    }
+    await this.refresh(e.name);
   }
 
   share() {
@@ -1206,8 +1186,9 @@ async function viewPage(loc, path) {
   }
   // Round 36: a spreadsheet's or a text's page is the office itself; a browser that cannot hold
   // LibreOffice in this page (Firefox, Safari) goes to the office's own page for it
-  if (officeFirst(name) && !(behindOk() && dipLikely())) {
-    location.replace(officeUrl(loc, path, false, back) + '&via=view' + (write ? '&w=1' : ''));
+  // Round 62: Word's, Excel's and PowerPoint's own formats: the Craft editors' page, on every browser
+  if (officeFirst(name) && (craftFor(name) || !(behindOk() && dipLikely()))) {
+    location.replace(officeUrl(loc, path, false, back, name) + '&via=view' + (write ? '&w=1' : ''));
     return { el: h('div', { class: 'viewer-note dim', text: tx('opening the office…') }), title: name };
   }
   let siblings = null;
@@ -1218,9 +1199,9 @@ async function viewPage(loc, path) {
     name, raw: U.raw(loc, path), siblings,
     // Round 31: the office's ready-made view, else the office itself (read only there; edit from it)
     rendition: S.me.office && officeKind(name) ? U.raw(loc, path).replace(/^\/api\/raw\//, '/api/rendition/') : null,
-    office: S.me.office && officeKind(name) ? () => location.replace(officeUrl(loc, path, false, back) + '&via=view' + (write ? '&w=1' : '')) : null,
+    office: S.me.office && officeKind(name) ? () => location.replace(officeUrl(loc, path, false, back, name) + '&via=view' + (write ? '&w=1' : '')) : null,
     // Round 34: the office's page held behind the view (officeview.js)
-    frameUrl: S.me.office && officeKind(name) && !offline() ? officeUrl(loc, path, false, back) + '&via=view' + (write ? '&w=1' : '') + '&embed=1' : null,
+    frameUrl: S.me.office && officeKind(name) && !craftFor(name) && !offline() ? officeUrl(loc, path, false, back, name) + '&via=view' + (write ? '&w=1' : '') + '&embed=1' : null,
     rawOf: n => U.raw(loc, joinPath(dir, n)),
     // something taken out of the file (an attachment), kept next to it
     save: write ? async (n, bytes) => {
@@ -1269,14 +1250,14 @@ async function viewPage(loc, path) {
       inFolder ? crumbs(loc, ls.root_name, path, false) : h('span', { class: 'crumbs' }, h('span', { class: 'here', text: name })),
       lockTag(ls.file.lock),
       h('span', { class: 'spacer' }), nav,
-      canEdit ? btn(tx('edit'), canEdit === 'office' ? tx('edit in the office: LibreOffice in the browser, saving by itself (e)') : tx('edit (e)'), edit) : null,
+      canEdit ? btn(tx('edit'), canEdit === 'office' ? tx('edit in the office in the browser, saving by itself (e)') : tx('edit (e)'), edit) : null,
       quick ? btn(tx('quick edit'), tx('edit in the quick editor (saves by itself too)'), () => navigate(U.edit(loc, path) + '?quick=1')) : null,
       conv === 'ods' ? btn(tx('edit as .ods'), tx('spreadsheets are edited as .ods: make one from this next to it, and edit that'), () => withPart('edit', x => x.editAsOds(loc, path, name)).catch(fail)) : null,
       conv === 'odt' ? btn(tx('edit as .odt'), tx('documents are edited as .odt: make one from this next to it, and edit that'), () => withPart('edit', x => x.editAsOdt(loc, path, name)).catch(fail)) : null,
       conv === 'odp' ? btn(tx('edit as .odp'), tx('presentations are edited as .odp: make one from this next to it, and edit that'), () => withPart('edit', x => x.editAsOdp(loc, path, name)).catch(fail)) : null,
       // the office suite (Round 18): LibreOffice in the browser, a site of osada 0.2's at /web/<site>/
       S.me.office && officeKind(name) && !offline() && canEdit !== 'office'
-        ? h('a', { class: 'btn-link', href: officeUrl(loc, path, write), text: tx('open in office'), title: tx('open it in the office suite in the browser (LibreOffice); saving there writes it back here') }) : null,
+        ? h('a', { class: 'btn-link', href: officeUrl(loc, path, write, null, name), text: tx('open in office'), title: tx('open it in the office suite in the browser (LibreOffice); saving there writes it back here') }) : null,
       loc === 'home' && S.me.versions && !offline() ? btn(tx('versions'), tx('earlier versions of {name}, from the backups', { name }),
         () => withPart('versions', x => x.versionsDialog(loc, path)).then(put => { if (put) route(); }, fail)) : null,
       h('a', { class: 'btn-link', href: U.raw(loc, path) + '?dl=1', download: '', text: tx('download') }),
@@ -1395,12 +1376,6 @@ async function sharedPage() {
 }
 
 /* ---- Round 47: classification, the search, shared with everyone ---- */
-const CLASSES = ['', 'internal', 'restricted', 'confidential'];
-const CLASS_LABEL = { '': 'not classified', internal: 'for internal use', restricted: 'restricted', confidential: 'confidential' };
-const CLASS_RULE = { internal: 'for internal use: no public links', restricted: 'restricted: named people only (here or on other instances); not with everyone, no links',
-  confidential: 'confidential: named people of this instance only' };
-function classTag(c) { return c ? h('span', { class: 'tag cls cls-' + c, text: tx(CLASS_LABEL[c]), title: tx(CLASS_RULE[c]) }) : null; }
-
 /* the classification of one item: its own level (who may lower it: its owner or an admin), what its folder gives it */
 async function classifyDialog(loc, path, name) {
   const c = await api('GET', '/api/class?loc=' + encodeURIComponent(loc) + '&path=' + encodeURIComponent(path));

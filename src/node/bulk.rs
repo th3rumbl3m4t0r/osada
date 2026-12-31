@@ -87,6 +87,7 @@ impl Node {
         if let Action::AddToGroup { group } | Action::RemoveFromGroup { group } = &action {
             let g = self.lock().dirs.values().find_map(|d| d.state.groups.get(group).cloned()).ok_or("no such group")?;
             self.require(&actor, Perm::DirectoryManage, g.ou)?;
+            self.could_grant_all_of(&actor, &g)?;
             what = what.replace(group.as_str(), &g.name);
         }
         if let Action::GrantAccess { module } | Action::RevokeAccess { module } = &action {
@@ -155,7 +156,7 @@ impl Node {
         }
         // Whether the actor may do `perm` in an OU, worked out once per OU.
         let mut can: BTreeMap<(OuId, Perm), bool> = BTreeMap::new();
-        let mut may = |ou: OuId, perm: Perm| *can.entry((ou, perm)).or_insert_with(|| self.may(&actor.user, perm, ou));
+        let mut may = |ou: OuId, perm: Perm| *can.entry((ou, perm)).or_insert_with(|| self.actor_perms(&actor, ou).contains(&perm));
         let label = actor.label();
         match &action {
             Action::AddToGroup { group } | Action::RemoveFromGroup { group } => {
@@ -202,10 +203,12 @@ impl Node {
                 Ok(outside) => {
                     let mut by_ou: BTreeMap<OuId, Vec<&User>> = BTreeMap::new();
                     for u in &users {
-                        if may(u.ou, Perm::AccountLock) {
-                            by_ou.entry(u.ou).or_default().push(u);
-                        } else {
+                        if !may(u.ou, Perm::AccountLock) {
                             self.note(job, 1, 0, Some(format!("{}: no account-lock right in its OU", u.name)));
+                        } else if let Err(why) = self.holds_all_of(&actor, u) {
+                            self.note(job, 1, 0, Some(why));
+                        } else {
+                            by_ou.entry(u.ou).or_default().push(u);
                         }
                     }
                     for (ou, list) in by_ou {
@@ -222,10 +225,12 @@ impl Node {
                 for u in &users {
                     if disabled && u.id == actor.user.id {
                         self.note(job, 1, 0, Some("you cannot disable yourself".into()));
-                    } else if may(u.ou, Perm::AccountLock) {
-                        by_ou.entry(u.ou).or_default().push(u);
-                    } else {
+                    } else if !may(u.ou, Perm::AccountLock) {
                         self.note(job, 1, 0, Some(format!("{}: no account-lock right in its OU", u.name)));
+                    } else if let Err(why) = self.holds_all_of(&actor, u) {
+                        self.note(job, 1, 0, Some(why));
+                    } else {
+                        by_ou.entry(u.ou).or_default().push(u);
                     }
                 }
                 for (ou, list) in by_ou {

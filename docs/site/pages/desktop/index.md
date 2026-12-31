@@ -2,8 +2,9 @@
 
 **osada desktop** (`osada-desktop`) is your osada's files on a Linux or FreeBSD computer. Since
 0.3 it is a GTK 4 app written in Rust, with no web engine of its own. A file opens in a program
-on the computer, locked in osada while it is open, and every save goes back up at once. Office
-files open in osada's office in the browser, with everyone in them at once. It is packaged for
+on the computer, locked in osada while it is open, and every save goes back up at once. Word,
+Excel and PowerPoint files open in **osada's office in windows of its own**, live with everyone who
+has them open; the other office files open in it in the browser. It is packaged for
 Rocky Linux, AlmaLinux and RHEL 10, Fedora 44 and FreeBSD 15. EL 9 keeps 0.2.5 (below).
 
 ## Installing it
@@ -14,7 +15,14 @@ sudo dnf install -y osada-desktop
 ```
 
 On Fedora, the repository file is `osada-fedora.repo`. The app is in the menu as **osada**.
-Updates come with `dnf update`. osada's office opens in your **default browser**: Firefox,
+Updates come with `dnf update`. osada's office on the computer is
+a package of its own (about 200 MB), which `osada-desktop` recommends:
+
+```
+sudo dnf install -y osada-craft
+```
+
+What opens in the browser opens in your **default browser**: Firefox,
 Chromium, Chrome, Edge and the like run it; WebKit browsers (GNOME Web) cannot, and if yours is one
 the settings say so and take another browser's command.
 
@@ -50,11 +58,12 @@ It shows osada's places (your home, groups, what is shared with you) and their f
 
 - **double click**: a folder opens; a file opens the way set for it (below).
 - **right click** on a file:
-  - osada's office (office files);
+  - osada's office (office files), and the same in the browser;
   - each program for its type;
   - **read only**;
   - **always open .<type> with…**;
   - download;
+  - check out or in (only you write it for some days);
   - in the browser;
   - rename;
   - delete.
@@ -66,6 +75,24 @@ It shows osada's places (your home, groups, what is shared with you) and their f
 What opens a file is set **per type** (and per file). With nothing set, office files open in
 osada's office, and the rest open in the system's program for them. The settings list what is
 set, with **forget**.
+
+## osada's office on the computer
+
+With **osada-craft** installed, `.docx`, `.xlsx` and `.pptx` open in **WordCraft**, **GridCraft** and
+**DeckCraft**: native programs, no web engine and no WebAssembly. The document is the live one: the
+others, in browsers or in windows like yours, see what you write as you write it, and you what they
+write. There is no copy of the file to send back, and nothing is locked. See [the
+office](/using/office) for working together, without a connection, and checking out.
+
+- It **saves by itself**. Closing the window waits until osada has everything.
+- **Without a connection** your own files go on; what osada does not have yet is kept in
+  `~/.local/share/osada-desktop/craft/`, shown in the open files, and goes up when you open the file
+  again with a connection.
+- The apps go with osada's version. After an update of the server, until `osada-craft` is updated too,
+  documents open in the browser, and osada desktop says why.
+- A WordCraft, GridCraft or DeckCraft of your own on the computer is not touched: these have settings
+  of their own (`~/.config/osada-desktop/craft/`).
+- **settings → osada's office** turns it off: then the browser opens them.
 
 ## Files in a program on the computer
 

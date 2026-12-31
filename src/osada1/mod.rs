@@ -18,7 +18,10 @@ pub mod dav;
 pub mod db;
 pub mod edge;
 pub mod edits;
+pub mod rooms;
+pub mod checkout;
 pub mod comments;
+pub mod craft;
 pub mod live;
 pub mod error;
 pub mod federation;
@@ -50,7 +53,6 @@ pub mod wiki;
 
 use std::{
     fs,
-    future::IntoFuture,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -126,7 +128,7 @@ pub struct App {
     pub db: Arc<db::Db>,
     pub key: crypto::Key,
     pub sftp: vfs::sftp::Pool,
-    pub limiter: auth::Limiter,
+    pub limiter: &'static auth::Limiter,
     pub assets: assets::Assets,
     pub backup: backup::Runner,
     pub edge: Option<edge::Edge>,
@@ -199,7 +201,7 @@ pub fn open_app(cfg: Config) -> anyhow::Result<App> {
         sftp: vfs::sftp::Pool::new(db.clone()),
         db,
         key,
-        limiter: Default::default(),
+        limiter: crate::limiter::shared(),
         backup: Default::default(),
         asns: Default::default(),
         pics: pictures::Index::new(),
@@ -425,6 +427,9 @@ pub async fn run(mut app: App, extra: Option<Extra>) -> anyhow::Result<()> {
         .merge(users::routes())
         .merge(files::routes())
         .merge(edits::routes())
+        .merge(rooms::routes())
+        .merge(checkout::routes())
+        .merge(craft::routes())
         .merge(live::routes())
         .merge(renditions::routes())
         .merge(comments::routes())
@@ -464,6 +469,8 @@ pub async fn run(mut app: App, extra: Option<Extra>) -> anyhow::Result<()> {
         .layer(middleware::from_fn_with_state(app.clone(), crate::spread::layer));
     // editors that went without a word are closed in the files log
     tokio::spawn(edits::sweep());
+    rooms::start(&app);
+    checkout::start(&app);
     // Round 47: classifications known; the search's index kept (on every node, of what it holds)
     classes::start(&app);
     search::start(&app);
@@ -517,18 +524,14 @@ pub async fn run(mut app: App, extra: Option<Extra>) -> anyhow::Result<()> {
         let listener = edge::TlsListener::bind(bind, tls::config(&app.cfg.data.join("tls"))?).await?;
         tracing::info!("https on {bind}");
         servers.push(Box::pin(
-            axum::serve(listener, https.into_make_service_with_connect_info::<edge::PeerAddr>())
-                .with_graceful_shutdown(stop.clone().cancelled_owned())
-                .into_future(),
+            crate::serve::serve(listener, https, Some(stop.clone())),
         ));
         lan = lan.layer(middleware::from_fn_with_state(app.clone(), to_https));
     }
     let listener = tokio::net::TcpListener::bind(&app.cfg.bind).await?;
     tracing::info!("osada {} on {}, data in {}", env!("CARGO_PKG_VERSION"), app.cfg.bind, app.cfg.data.display());
     servers.push(Box::pin(
-        axum::serve(listener, lan.layer(middleware::from_fn(crate::accesslog::lan)).with_state(app.clone()).into_make_service_with_connect_info::<edge::PeerAddr>())
-            .with_graceful_shutdown(stop.clone().cancelled_owned())
-            .into_future(),
+        crate::serve::serve(listener, lan.layer(middleware::from_fn(crate::accesslog::lan)).with_state(app.clone()), Some(stop.clone())),
     ));
     if let (Some(bind), Some(e)) = (&app.cfg.edge_bind, &app.edge) {
         let edge = router
@@ -538,9 +541,7 @@ pub async fn run(mut app: App, extra: Option<Extra>) -> anyhow::Result<()> {
         let listener = edge::TlsListener::bind(bind, e.tls()).await?;
         tracing::info!("edge listener (tls) on {bind}");
         servers.push(Box::pin(
-            axum::serve(listener, edge.into_make_service_with_connect_info::<edge::PeerAddr>())
-                .with_graceful_shutdown(stop.cancelled_owned())
-                .into_future(),
+            crate::serve::serve(listener, edge, Some(stop)),
         ));
     }
     futures_util::future::try_join_all(servers).await?;

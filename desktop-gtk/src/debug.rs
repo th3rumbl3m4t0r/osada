@@ -97,6 +97,10 @@ async fn handle(v: Value) -> Value {
     if v.get("state").is_some() {
         let c = state::cfg();
         let (loc, path) = files::here();
+        let office: Vec<Value> = crate::craft::snapshot()
+            .iter()
+            .map(|i| json!({"id": i.id, "name": i.name, "loc": i.loc, "path": i.path, "app": i.app, "running": i.running, "pending": i.pending, "view": i.view, "state": i.state, "said": i.said}))
+            .collect();
         let open: Vec<Value> = opened::snapshot()
             .iter()
             .map(|i| {
@@ -108,7 +112,7 @@ async fn handle(v: Value) -> Value {
         let wins: Vec<String> = gtk::Window::list_toplevels().iter().filter(|w| w.is_visible()).map(|w| w.widget_name().to_string()).collect();
         return json!({"server": c.server, "user": c.user, "paired": state::remote().is_some(), "pw_in_file": c.pw_in_file, "browser": c.browser,
                       "types": serde_json::to_value(&c.types).unwrap_or_default(), "files_mount": c.files_mount, "autostart": c.autostart,
-                      "open": open, "notes": state::notes(), "here": [loc, path],
+                      "open": open, "office": office, "pins": crate::craft::pins(), "office_in": c.office_in, "notes": state::notes(), "here": [loc, path],
                       "entries": files::entries().iter().map(|e| json!({"name": e.name, "dir": e.dir, "size": e.size})).collect::<Vec<_>>(),
                       "status": files::status_text(), "windows": wins});
     }
@@ -139,7 +143,7 @@ async fn handle(v: Value) -> Value {
         return json!({"ok": files::menu_choice(n, c)});
     }
     if let Some(o) = v.get("open") {
-        let r = Req { loc: s(o, "loc"), path: s(o, "path"), name: s(o, "path").rsplit('/').next().unwrap_or("").to_string(), ro: o.get("ro").and_then(|x| x.as_bool()).unwrap_or(false) };
+        let r = Req { loc: s(o, "loc"), path: s(o, "path"), name: Some(s(o, "name")).filter(|n| !n.is_empty()).unwrap_or_else(|| s(o, "path").rsplit('/').next().unwrap_or("").to_string()), ro: o.get("ro").and_then(|x| x.as_bool()).unwrap_or(false) };
         let how = s(o, "how");
         let force = (!how.is_empty()).then(|| Choice { how, app: s(o, "app"), app_name: s(o, "app") });
         open::open(r, force).await;
@@ -240,7 +244,7 @@ async fn handle(v: Value) -> Value {
         };
     }
     if v.get("quit").is_some() {
-        let ok = opened::finish_all().await;
+        let ok = crate::craft::close_all().await & opened::finish_all().await;
         if let Some(a) = state::app() {
             glib::idle_add_local_once(move || a.quit());
         }

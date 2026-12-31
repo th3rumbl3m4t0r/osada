@@ -36,4 +36,7 @@ Admin → **dns** lists what every name needs and checks it:
   host (as `osada-setup mail` printed them; they are also in `/opt/stalwart/etc/dns-records.txt`);
 - what is missing or wrong, record by record.
 
+**differs** is also what a second DMARC or SPF policy at a name shows: receivers then use neither.
+Keep one `v=DMARC1` record at `_dmarc.<domain>` and one `v=spf1` at the domain.
+
 osada does not change your DNS itself: set the records at your DNS provider.

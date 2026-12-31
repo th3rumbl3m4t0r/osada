@@ -7,7 +7,10 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc, Mutex as StdMutex,
+    },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -19,11 +22,11 @@ use russh::{
     keys::{self, HashAlg, PrivateKeyWithHashAlg},
 };
 use russh_sftp::{
-    client::{error::Error as SErr, SftpSession},
+    client::{error::Error as SErr, fs::ReadDir, SftpSession},
     protocol::{FileAttributes, OpenFlags, StatusCode},
 };
 use tokio::{
-    io::{AsyncRead, AsyncSeek, AsyncWriteExt, ReadBuf},
+    io::{AsyncRead, AsyncSeek, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::Mutex,
 };
 
@@ -76,10 +79,56 @@ pub struct Conn {
     sftp: SftpSession,
     /// canonical remote path of the mount root, without a trailing slash
     base: String,
+    /// bytes the server sent, and those of them that were a file's content (`dir`)
+    got: Arc<AtomicU64>,
+    content: AtomicU64,
     used: StdMutex<Instant>,
 }
 
+/// A folder's list may be this long on the wire: a server that never ends one would fill the memory
+/// of osada (Round 66).
+const LIST_MAX: u64 = 64 << 20;
+
+/// The channel, with the bytes that come in counted.
+struct Metered<S>(S, Arc<AtomicU64>);
+
+impl<S: AsyncRead + Unpin> AsyncRead for Metered<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let had = buf.filled().len();
+        let r = Pin::new(&mut self.0).poll_read(cx, buf);
+        self.1.fetch_add((buf.filled().len() - had) as u64, Relaxed);
+        r
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, b)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
 impl Conn {
+    /// The entries of a folder, as long as the server ends the list some time.
+    async fn dir(&self, path: String) -> Result<ReadDir, SErr> {
+        let other = || self.got.load(Relaxed).saturating_sub(self.content.load(Relaxed));
+        let from = other();
+        let long = async {
+            while other().saturating_sub(from) < LIST_MAX {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::select! {
+            r = self.sftp.read_dir(path) => r,
+            () = long => Err(SErr::UnexpectedBehavior("the list of the folder is too long".into())),
+        }
+    }
+
     fn at(&self, p: &RelPath) -> String {
         if p.is_root() {
             if self.base.is_empty() { "/".into() } else { self.base.clone() }
@@ -87,6 +136,15 @@ impl Conn {
             format!("{}{}", self.base, p)
         }
     }
+}
+
+/// At most `n` bytes of a name, whole characters.
+fn cut(s: &str, n: usize) -> &str {
+    let mut n = n.min(s.len());
+    while !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    &s[..n]
 }
 
 fn remote(e: impl std::fmt::Display) -> FsError {
@@ -113,6 +171,11 @@ fn is_transport(e: &SErr) -> bool {
 
 /// Connect, log in and start SFTP. Returns the connection and the host key fingerprint.
 pub async fn connect(cfg: &MountCfg) -> Result<(Conn, String), FsError> {
+    let slow = || FsError::Remote(format!("{}:{}: signing in timed out", cfg.host, cfg.port));
+    tokio::time::timeout(Duration::from_secs(60), connect_now(cfg)).await.map_err(|_| slow())?
+}
+
+async fn connect_now(cfg: &MountCfg) -> Result<(Conn, String), FsError> {
     let seen = Arc::new(StdMutex::new(None));
     let handler = Client { expected: cfg.host_key.clone(), seen: seen.clone() };
     let config = Arc::new(client::Config {
@@ -160,7 +223,8 @@ pub async fn connect(cfg: &MountCfg) -> Result<(Conn, String), FsError> {
     }
     let ch = ssh.channel_open_session().await.map_err(remote)?;
     ch.request_subsystem(true, "sftp").await.map_err(remote)?;
-    let sftp = SftpSession::new(ch.into_stream()).await.map_err(sftp_err)?;
+    let got = Arc::new(AtomicU64::new(0));
+    let sftp = SftpSession::new(Metered(ch.into_stream(), got.clone())).await.map_err(sftp_err)?;
     sftp.set_timeout(30);
     let root = match cfg.root.trim() {
         "" => ".",
@@ -177,6 +241,8 @@ pub async fn connect(cfg: &MountCfg) -> Result<(Conn, String), FsError> {
         ssh,
         sftp,
         base: base.trim_end_matches('/').to_string(),
+        got,
+        content: AtomicU64::new(0),
         used: StdMutex::new(Instant::now()),
     };
     Ok((conn, fp.unwrap_or_default()))
@@ -185,7 +251,7 @@ pub async fn connect(cfg: &MountCfg) -> Result<(Conn, String), FsError> {
 /// For the settings page: can we get in, and how many entries are at the root?
 pub async fn probe(cfg: &MountCfg) -> Result<(String, usize), FsError> {
     let (c, fp) = connect(cfg).await?;
-    let n = c.sftp.read_dir(c.at(&RelPath::root())).await.map_err(sftp_err)?.count();
+    let n = c.dir(c.at(&RelPath::root())).await.map_err(sftp_err)?.count();
     let _ = c.ssh.disconnect(russh::Disconnect::ByApplication, "", "en").await;
     Ok((fp, n))
 }
@@ -204,12 +270,15 @@ fn entry(name: String, m: &FileAttributes) -> Entry {
 /// A remote file that keeps its connection alive while it is being read.
 struct Held<T> {
     inner: T,
-    _conn: Arc<Conn>,
+    conn: Arc<Conn>,
 }
 
 impl<T: AsyncRead + Unpin> AsyncRead for Held<T> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        let had = buf.filled().len();
+        let r = Pin::new(&mut self.inner).poll_read(cx, buf);
+        self.conn.content.fetch_add((buf.filled().len() - had) as u64, Relaxed);
+        r
     }
 }
 
@@ -319,7 +388,7 @@ impl Backend for Sftp {
                 let path = c.at(p);
                 async move {
                     let mut out = Vec::new();
-                    for e in c.sftp.read_dir(path.clone()).await? {
+                    for e in c.dir(path.clone()).await? {
                         let name = e.file_name();
                         if name == "." || name == ".." {
                             continue;
@@ -347,13 +416,13 @@ impl Backend for Sftp {
         }
         let c = self.conn().await?;
         let f = c.sftp.open(c.at(p)).await.map_err(sftp_err)?;
-        Ok((e, Box::new(Held { inner: f, _conn: c })))
+        Ok((e, Box::new(Held { inner: f, conn: c })))
     }
 
     async fn write(&self, p: &RelPath, mut data: ByteStream) -> Result<Entry, FsError> {
         let parent = p.parent().ok_or(FsError::Invalid("cannot write the root".into()))?;
         let name = p.name().unwrap_or_default();
-        let part = parent.child(&format!(".{}.osada-part", &name[..name.len().min(200)]))?;
+        let part = parent.child(&format!(".{}.osada-part", cut(name, 200)))?;
         let c = self.conn().await?;
         if !c.sftp.metadata(c.at(&parent)).await.map_err(sftp_err)?.file_type().is_dir() {
             return Err(FsError::NotDir);
@@ -420,7 +489,7 @@ impl Backend for Sftp {
                 continue;
             }
             stack.push((dir.clone(), true));
-            for e in c.sftp.read_dir(dir.clone()).await.map_err(sftp_err)? {
+            for e in c.dir(dir.clone()).await.map_err(sftp_err)? {
                 let name = e.file_name();
                 if name == "." || name == ".." {
                     continue;

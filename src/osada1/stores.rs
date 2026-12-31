@@ -117,7 +117,7 @@ pub fn local_backend(app: &App, owner: &str) -> Res<Arc<dyn Backend>> {
 
 /// The local folder of an owner.
 fn local_dir(app: &App, owner: &str) -> Res<PathBuf> {
-    if let Some(u) = owner.strip_prefix("u:") {
+    if let Some(u) = owner.strip_prefix("u:").filter(|u| super::vfs::valid_name(u)) {
         return Ok(app.user_root(u));
     }
     if let Some(g) = owner.strip_prefix("g:").filter(|g| g.len() == 32 && g.bytes().all(|b| b.is_ascii_hexdigit())) {

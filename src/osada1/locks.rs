@@ -8,7 +8,12 @@
 //! A lock is not given while somebody else edits the file in osada's pages (edits.rs): the one who
 //! asks hears who (423; the desktop app offers to open it read only or a copy of it).
 //!
-//! Kept in memory, as the editings are: a lock lasts its timeout (ten minutes unless the client
+//! Checked out (Round 62): a lock of a person's own rather than of a program's: they work on the file
+//! for days, offline too, and nobody else changes it meanwhile. It is theirs wherever they are signed
+//! in (no token asked for), lasts until they give it back or its days are over, and is kept over a
+//! restart (checkout.rs).
+//!
+//! The others are kept in memory, as the editings are: a lock lasts its timeout (ten minutes unless the client
 //! asks for another, an hour at most) and its client refreshes it. After a restart of the files node
 //! the locks are gone; a token osada does not know is then not held against a request, and the
 //! desktop app takes its lock again at its next refresh.
@@ -27,8 +32,10 @@ use crate::osada1::error::AppError;
 pub const DEFAULT_SECS: u64 = 600;
 /// At most (also for `Infinite`).
 pub const MAX_SECS: u64 = 3600;
-/// Locks at once, all together: past it the oldest of the asker's go.
+/// Locks at once, all together: past it the oldest of whoever has the most go.
 const MAX_LOCKS: usize = 20_000;
+/// One person's, and what one person has checked out (Round 66: nobody pushes out the others').
+const MAX_EACH: usize = 1_000;
 
 #[derive(Clone, Debug)]
 pub struct Lock {
@@ -50,13 +57,15 @@ pub struct Lock {
     pub secs: u64,
     /// since when, seconds since the epoch
     pub since: i64,
-    until_ms: u64,
+    pub until_ms: u64,
+    /// checked out by its person (checkout.rs), not opened in a program
+    pub checkout: bool,
 }
 
 impl Lock {
     /// What the others are told of it: who, in what, since when; `mine` for its owner.
     pub fn json(&self, me: i64) -> Value {
-        json!({ "user": self.user, "app": self.app(), "since": self.since, "mine": self.user_id == me, "deep": self.deep })
+        json!({ "user": self.user, "app": self.app(), "since": self.since, "mine": self.user_id == me, "deep": self.deep, "checkout": self.checkout.then_some(self.until_ms / 1000) })
     }
     /// The program, as its client named it (an owner made of an address names none).
     pub fn app(&self) -> String {
@@ -139,16 +148,16 @@ pub fn blocking(store: &str, path: &str, tree: bool) -> Vec<Lock> {
 /// A change of `path` (`tree`: and of everything in it) by `user_id` carrying `tokens`: Err with the
 /// first lock it does not hold.
 pub fn may_change(store: &str, path: &str, tree: bool, user_id: i64, tokens: &[String]) -> Result<(), Lock> {
-    match blocking(store, path, tree).into_iter().find(|l| !(l.user_id == user_id && tokens.iter().any(|t| t == &l.token))) {
+    match blocking(store, path, tree).into_iter().find(|l| !(l.user_id == user_id && (l.checkout || tokens.iter().any(|t| t == &l.token)))) {
         Some(l) => Err(l),
         None => Ok(()),
     }
 }
 
 /// osada's own pages change `path` (`tree`: a folder with what is in it): they carry no tokens, so
-/// any lock refuses it.
-pub fn web_check(store: &str, path: &str, tree: bool) -> Result<(), AppError> {
-    match blocking(store, path, tree).into_iter().next() {
+/// any lock refuses it but what `user_id` checked out.
+pub fn web_check(store: &str, path: &str, tree: bool, user_id: i64) -> Result<(), AppError> {
+    match blocking(store, path, tree).into_iter().find(|l| !(l.checkout && l.user_id == user_id)) {
         Some(l) => Err(locked_error(&l)),
         None => Ok(()),
     }
@@ -156,6 +165,9 @@ pub fn web_check(store: &str, path: &str, tree: bool) -> Result<(), AppError> {
 
 /// The 423 osada's pages get, with who and in what.
 pub fn locked_error(l: &Lock) -> AppError {
+    if l.checkout {
+        return AppError::new(StatusCode::LOCKED, format!("locked: {} has checked it out", l.user));
+    }
     AppError::new(StatusCode::LOCKED, format!("locked: {} has it open in {}", l.user, l.app()))
 }
 
@@ -183,19 +195,27 @@ pub struct Want<'a> {
 /// one's insides count), or somebody else editing it in osada's pages (`editors`).
 pub fn take(w: &Want, editors: &[Editor]) -> Result<Lock, Holder> {
     let mut m = held();
-    let clash = m.values().filter(|l| covers(l, w.store, w.path) || (w.deep && inside(l, w.store, w.path))).find(|l| l.exclusive || w.exclusive);
+    // what the asker checked out is theirs to open in a program too
+    let clash = m.values().filter(|l| covers(l, w.store, w.path) || (w.deep && inside(l, w.store, w.path))).find(|l| (l.exclusive || w.exclusive) && !(l.checkout && l.user_id == w.user_id));
     if let Some(l) = clash {
         return Err(Holder { user: l.user.clone(), app: l.app(), since: l.since, lock: Some(l.clone()) });
     }
     if let Some(e) = editors.iter().find(|e| e.user_id != w.user_id) {
         return Err(Holder { user: e.user.clone(), app: "osada (in the browser)".into(), since: e.since, lock: None });
     }
-    if m.len() >= MAX_LOCKS {
-        // the asker's oldest goes, else anybody's oldest
-        let k = m.iter().filter(|(_, l)| l.user_id == w.user_id).min_by_key(|(_, l)| l.since).or_else(|| m.iter().min_by_key(|(_, l)| l.since)).map(|(k, _)| k.clone());
-        if let Some(k) = k {
-            m.remove(&k);
-        }
+    let mut each: HashMap<i64, usize> = HashMap::new();
+    m.values().filter(|l| !l.checkout).for_each(|l| *each.entry(l.user_id).or_default() += 1);
+    let whose = if each.get(&w.user_id).is_some_and(|n| *n >= MAX_EACH) {
+        Some(w.user_id)
+    } else if m.len() >= MAX_LOCKS {
+        each.iter().max_by_key(|(_, n)| **n).map(|(u, _)| *u)
+    } else {
+        None
+    };
+    if let Some(u) = whose {
+        // (never what is checked out: that is kept for days)
+        let k = m.iter().filter(|(_, l)| l.user_id == u && !l.checkout).min_by_key(|(_, l)| l.since).map(|(k, _)| k.clone());
+        k.and_then(|k| m.remove(&k));
     }
     let mut r = [0u8; 16];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut r);
@@ -220,9 +240,41 @@ pub fn take(w: &Want, editors: &[Editor]) -> Result<Lock, Holder> {
         secs: w.secs,
         since: (now_ms() / 1000) as i64,
         until_ms: now_ms() + w.secs * 1000,
+        checkout: false,
     };
     m.insert(token, l.clone());
     Ok(l)
+}
+
+/// A lock turned into its person's checkout until `until_ms`, or one kept from before a restart.
+pub fn check_out(mut l: Lock, until_ms: u64) -> Lock {
+    l.checkout = true;
+    l.until_ms = until_ms;
+    LOCKS.lock().unwrap_or_else(|e| e.into_inner()).insert(l.token.clone(), l.clone());
+    l
+}
+
+/// Whether this person has as much checked out as one may.
+pub fn many_checked_out(user_id: i64) -> bool {
+    held().values().filter(|l| l.checkout && l.user_id == user_id).count() >= MAX_EACH
+}
+
+/// Everything checked out now.
+pub fn checked_out() -> Vec<Lock> {
+    held().values().filter(|l| l.checkout).cloned().collect()
+}
+
+/// Gives a checkout back, whoever asks (checkout.rs looked at whether they may).
+pub fn give_back(token: &str) -> Option<Lock> {
+    let mut m = held();
+    if m.get(token).is_some_and(|l| l.checkout) { m.remove(token) } else { None }
+}
+
+/// `path` moved to `to` in the same storage: what is checked out goes along.
+pub fn moved(store: &str, path: &str, to: &str) {
+    for l in held().values_mut().filter(|l| l.checkout && inside(l, store, path)) {
+        l.path = format!("{to}{}", &l.path[path.trim_end_matches('/').len()..]);
+    }
 }
 
 /// The lock `token` of `user_id` again for `secs`; None: no such lock (gone, or not theirs).
@@ -250,7 +302,7 @@ pub fn release(token: &str, user_id: i64) -> Option<Lock> {
 
 /// `path` (and what was in it) was deleted or moved away: its locks go with it.
 pub fn forget(store: &str, path: &str) {
-    held().retain(|_, l| !inside(l, store, path));
+    held().retain(|_, l| l.checkout || !inside(l, store, path));
 }
 
 /// The locks on the entries of folder `dir`, by name (a listing's marks); a deep lock of the folder
@@ -360,7 +412,7 @@ mod tests {
         // the folder deleted: both locks are in the way; another folder: none
         assert_eq!(blocking(s, "/d", true).len(), 2);
         assert!(blocking(s, "/e", true).is_empty());
-        assert!(web_check(s, "/d/a.odt", false).unwrap_err().msg.contains("has it open in LibreOffice"));
+        assert!(web_check(s, "/d/a.odt", false, 1).unwrap_err().msg.contains("has it open in LibreOffice"));
         // the listing's marks
         let (names, all) = in_dir(s, "/d");
         assert!(names.contains_key("a.odt") && names.contains_key("b.odt") && all.is_none());
@@ -392,5 +444,27 @@ mod tests {
         // a deep lock of the root marks everything
         let r = take(&want(s, "/", 9, true, true), &[]).err();
         assert!(r.is_some(), "x.ods and y.ods are locked inside");
+    }
+
+    #[test]
+    fn checked_out_is_its_persons_everywhere() {
+        let s = "lt-store-3";
+        let l = take(&want(s, "/c.docx", 1, true, false), &[]).unwrap();
+        let l = check_out(l, now_ms() + 5 * 86_400_000);
+        assert!(l.json(1)["checkout"].is_u64());
+        // theirs without a token, in the pages too; nobody else's
+        assert!(may_change(s, "/c.docx", false, 1, &[]).is_ok());
+        assert!(web_check(s, "/c.docx", false, 1).is_ok());
+        assert!(web_check(s, "/c.docx", false, 2).unwrap_err().msg.contains("checked it out"));
+        assert!(may_change(s, "/c.docx", false, 2, std::slice::from_ref(&l.token)).is_err());
+        // they open it in a program as well
+        let p = take(&want(s, "/c.docx", 1, true, false), &[]).unwrap();
+        assert!(release(&p.token, 1).is_some());
+        assert!(take(&want(s, "/c.docx", 2, true, false), &[]).is_err());
+        // renamed: still checked out
+        moved(s, "/c.docx", "/d.docx");
+        assert!(web_check(s, "/d.docx", false, 2).is_err() && web_check(s, "/c.docx", false, 2).is_ok());
+        assert!(checked_out().iter().any(|x| x.token == l.token));
+        assert!(give_back(&l.token).is_some() && web_check(s, "/d.docx", false, 2).is_ok());
     }
 }

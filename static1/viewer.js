@@ -92,8 +92,9 @@ function dipLikely() {
    phone, not where the settings turned LibreOffice behind pages off, not ?page=1 (osada's own page
    of the file: its view, comments, versions) */
 function officeFirst(name) {
-  if (!S.me || !S.me.office || offline() || !/^(doc|sheet|slides)$/.test(kindOf(name))) return false;
-  try { if (localStorage.getItem('osada.behind') === 'off' || localStorage.getItem('osada.officeFirst') === 'off') return false; } catch (e) { return false; }
+  const craft = S.me && craftFor(name);
+  if (!craft && (!S.me || !S.me.office || offline() || !/^(doc|sheet|slides)$/.test(kindOf(name)))) return false;
+  try { if (!craft && localStorage.getItem('osada.behind') === 'off' || localStorage.getItem('osada.officeFirst') === 'off') return false; } catch (e) { return false; }
   if ((matchMedia('(pointer: coarse)').matches && !matchMedia('(any-pointer: fine)').matches) || matchMedia('(max-width: 760px)').matches) return false;
   return new URLSearchParams(location.search).get('page') !== '1';
 }

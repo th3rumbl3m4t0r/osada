@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>osada</title>
+<!-- every file's hash, for i18n.js and the parts util.js loads -->
+<meta name="osada-assets" content="{{assets}}">
+<link rel="icon" href="/static/favicon.svg?v={{v}}" type="image/svg+xml">
+<link rel="stylesheet" href="/static/x11.css?v={{v}}">
+<link rel="stylesheet" href="/static/app.css?v={{v}}">
+<link rel="stylesheet" href="/static/craft.css?v={{v}}">
+<script src="/static/i18n.js?v={{v}}"></script>
+<script src="/static/x11.js?v={{v}}"></script>
+<script defer src="/static/util.js?v={{v}}"></script>
+<script defer src="/static/base.js?v={{v}}"></script>
+<script defer src="/static/live.js?v={{v}}"></script>
+<script defer src="/static/craft.js?v={{v}}"></script>
+</head>
+<body class="craft">
+<!-- Round 62: osada's header over a Craft editor (WordCraft, GridCraft, DeckCraft), craft.js -->
+<header id="topbar"><div class="bar">
+  <a class="brand" id="home" href="/files/home/">osada</a>
+  <span class="doc" id="name"></span>
+  <span class="present" id="present" hidden tabindex="0"><span id="present-n"></span>
+    <div class="win present-list"><div class="titlebar" id="present-t"></div><div class="body" id="present-list"></div></div></span>
+  <span class="spacer"></span>
+  <button type="button" id="edit" class="primary" hidden></button>
+  <button type="button" id="share" hidden></button>
+  <button type="button" id="more"></button>
+  <a id="close" class="btn-link" href="/files/home/"></a>
+  <span data-x11-controls></span>
+</div></header>
+<main class="stage" id="stage">
+  <div id="opening"><div class="spinner"></div><div id="opening-text"></div><div id="opening-act"></div></div>
+</main>
+<footer class="statusbar">
+  <span class="mark" id="mark"></span>
+  <span id="msg" class="dim"></span>
+  <span class="spacer"></span>
+  <span id="saves" class="dim"></span>
+</footer>
+<noscript><p class="bad" style="padding:1em">osada needs javascript.</p></noscript>
+</body>
+</html>

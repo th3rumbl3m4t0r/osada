@@ -94,6 +94,16 @@ check("nothing left on home's disk", not left, left[:5])
 pieces = {n: sum(len(fs) for _, _, fs in os.walk(os.path.join(D, n if n != "home" else "home/node", "pieces"))) for n in ["home", "n2", "n3"]}
 check("pieces on all three nodes", all(v > 0 for v in pieces.values()), pieces)
 
+# Round 66: two folders whose names differ only in case are two folders
+for d in ("Docs", "docs", "Docs_x"):
+    a("POST", "/api/mkdir", {"loc": "home", "path": d})
+    a("PUT", f"/api/raw/home/{d}/in-{d}.txt", d.encode())
+s, r = a("POST", "/api/mv", {"loc": "home", "moves": [{"from": "Docs", "to": "Moved"}]})
+check("moving Docs leaves docs alone", s in (200, 204) and a("GET", "/api/raw/home/docs/in-docs.txt", raw=True)[:2] == (200, b"docs") and a("GET", "/api/raw/home/Moved/in-Docs.txt", raw=True)[:2] == (200, b"Docs"), (s, r))
+a("POST", "/api/mkdir", {"loc": "home", "path": "DOCS"})
+s, r = a("POST", "/api/rm", {"loc": "home", "paths": ["DOCS"]})
+check("deleting DOCS leaves docs alone", a("GET", "/api/ls/home/DOCS")[0] == 404 and a("GET", "/api/raw/home/docs/in-docs.txt", raw=True)[:2] == (200, b"docs"), (s, r))
+
 # pictures of a home kept in a group (Round 26 end): listed, dated by its name, a thumbnail made
 import struct, zlib  # noqa: E401
 

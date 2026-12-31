@@ -2,7 +2,7 @@
 Type=Application
 Name=osada
 GenericName=osada's files
-Comment=your osada's files on this computer; its office in the browser
+Comment=your osada's files on this computer; its office, live with everyone
 Exec=osada-desktop
 Icon=io.github.th3rumbl3m4t0r.osada
 Terminal=false

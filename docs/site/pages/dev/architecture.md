@@ -39,7 +39,7 @@ granted over OU subtrees. osada is also an OpenID Connect provider for other pro
 Files live in **stores** behind one interface (a node's disk, a storage group's chunks, SFTP), under
 homes and group folders. Access is resolved per request (home, group, mount, share, everyone, public
 link, federation), then the file's **classification** is checked against the way it was reached.
-Editors save through a three-way merge; the office is LibreOffice compiled to WebAssembly, with
+Editors save through a three-way merge; the office for OpenDocument and the older formats is LibreOffice compiled to WebAssembly, with
 osada's merge of documents, spreadsheets and presentations around it. WebDAV and the files API are
 other doors to the same stores.
 

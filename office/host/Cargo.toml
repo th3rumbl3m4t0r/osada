@@ -1,0 +1,21 @@
+[package]
+name = "osada-host"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "A Craft app's side of osada: its document in a room, what osada's page or desktop program tells it, who else is there"
+publish = false
+
+[dependencies]
+osada-sync = { path = "../sync" }
+egui = { version = "*", default-features = false }
+serde_json = "1"
+log = "0.4"
+web-time = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+
+[lib]
+name = "osada_host"

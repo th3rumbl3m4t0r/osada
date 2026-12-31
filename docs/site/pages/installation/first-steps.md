@@ -35,7 +35,10 @@ See [mail](/installation/mail).
 
 ## 6. The office
 
-The office (LibreOffice in the browser) is a site of its own, of about 380 MB, marked `office`.
+Word, Excel and PowerPoint files open in WordCraft, GridCraft and DeckCraft: the package `osada-office`
+on the node that has the files brings them (dnf installs it with osada; about 40 MB).
+
+For the other formats, LibreOffice in the browser is a site of its own, of about 380 MB, marked `office`.
 The packages do not bring it yet: `deploy/zetaoffice-site.sh` from osada's sources fills its
 folder, then the site is added in admin → web (see [the office site](/admin/web#the-office-site)).
 Without it, documents still open in osada's own viewers, and texts, Markdown, CSV and rich text in

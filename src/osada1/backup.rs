@@ -806,12 +806,25 @@ pub struct Manifest {
     pub files: BTreeMap<String, Rec>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Item {
     /// path inside the snapshot
     pub(crate) remote: String,
     pub(crate) src: PathBuf,
+    /// the folder that was walked, when one was: no link on the way from it is followed
+    pub(crate) top: Option<PathBuf>,
     /// size, mtime seconds and nanoseconds when the walk saw it
     pub(crate) seen: (u64, i64, u32),
+}
+
+impl Item {
+    /// The file, unless a link was put on the way to it meanwhile (Round 66).
+    pub(crate) fn open(&self) -> io::Result<fs::File> {
+        match &self.top {
+            Some(t) => crate::beneath::open_plain(t, self.src.strip_prefix(t).map_err(io::Error::other)?),
+            None => fs::File::open(&self.src),
+        }
+    }
 }
 
 pub(crate) fn seen(m: &fs::Metadata) -> (u64, i64, u32) {
@@ -821,6 +834,10 @@ pub(crate) fn seen(m: &fs::Metadata) -> (u64, i64, u32) {
 /// Regular files and folders below `src`; symlinks and the like are skipped,
 /// as is whatever disappears while we look.
 pub(crate) fn walk(src: &Path, remote: &str, items: &mut Vec<Item>, dirs: &mut Vec<String>) -> io::Result<()> {
+    walk_in(src, src, remote, items, dirs)
+}
+
+fn walk_in(top: &Path, src: &Path, remote: &str, items: &mut Vec<Item>, dirs: &mut Vec<String>) -> io::Result<()> {
     let rd = match fs::read_dir(src) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         r => r?,
@@ -832,10 +849,10 @@ pub(crate) fn walk(src: &Path, remote: &str, items: &mut Vec<Item>, dirs: &mut V
         let Ok(ft) = e.file_type() else { continue };
         let r = format!("{remote}/{name}");
         if ft.is_dir() {
-            walk(&e.path(), &r, items, dirs)?;
+            walk_in(top, &e.path(), &r, items, dirs)?;
         } else if ft.is_file() {
             if let Ok(m) = e.metadata() {
-                items.push(Item { remote: r, src: e.path(), seen: seen(&m) });
+                items.push(Item { remote: r, src: e.path(), top: Some(top.into()), seen: seen(&m) });
             }
         }
     }
@@ -877,9 +894,9 @@ async fn read_remote(b: &dyn Backend, p: &str) -> anyhow::Result<Option<Vec<u8>>
 
 /// Opens and hashes `src`. The file comes back rewound, so what is sent is
 /// what was hashed (osada never rewrites a file in place). None if it is gone.
-async fn hash(src: PathBuf) -> anyhow::Result<Option<(fs::File, Rec)>> {
+async fn hash(it: Item) -> anyhow::Result<Option<(fs::File, Rec)>> {
     let res = tokio::task::spawn_blocking(move || -> io::Result<(fs::File, Rec)> {
-        let mut f = fs::File::open(&src)?;
+        let mut f = it.open()?;
         let m = f.metadata()?;
         let mut h = Sha256::new();
         let mut buf = vec![0; 256 << 10];
@@ -978,7 +995,7 @@ async fn sync(app: &Arc<App>, j: &Job, conf: &Conf, st: &mut Stats, label: &str,
             let (mut items, mut dirs) = (Vec::new(), Vec::new());
             let mut add = |src: PathBuf, remote: &str| {
                 if let Ok(m) = fs::metadata(&src) {
-                    items.push(Item { remote: remote.into(), src, seen: seen(&m) });
+                    items.push(Item { remote: remote.into(), src, top: None, seen: seen(&m) });
                 }
             };
             if let Some(snap) = snap {
@@ -1171,7 +1188,7 @@ async fn snapshot(
                 }
             }
         }
-        let Some((f, rec)) = hash(it.src.clone()).await.with_context(|| format!("reading {}", it.src.display()))? else {
+        let Some((f, rec)) = hash(it.clone()).await.with_context(|| format!("reading {}", it.src.display()))? else {
             continue; // deleted since the walk
         };
         // the same content under another name or in an older snapshot
@@ -1570,8 +1587,8 @@ async fn configure(app: &App, req: ConfReq) -> Res<(String, usize)> {
         return Ok((fp, n));
     }
     let old_secret = match &old {
-        Some(o) => Some(mounts::unseal(app, &o.secret)?),
-        None => None,
+        Some(o) if req.sftp.same_server(&o.host, o.port, &o.username) => Some(mounts::unseal(app, &o.secret)?),
+        _ => None,
     };
     let secret = req.sftp.secret(old_secret);
     let port = req.sftp.port.unwrap_or(22);

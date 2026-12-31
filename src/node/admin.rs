@@ -311,6 +311,43 @@ impl Node {
         inner.dirs.values().any(|d| d.state.grants.values().any(|g| subjects.contains(&g.subject)))
     }
 
+    /// Whether `actor` holds, in every OU, whatever `user` holds there (Round 66): who sets a
+    /// password, takes a second factor off or locks an account must not get, or stop, more than they
+    /// have themselves. One's own account always.
+    pub(super) fn holds_all_of(&self, actor: &Actor, user: &User) -> Result<(), String> {
+        if actor.via.is_none() && actor.user.id == user.id {
+            return Ok(());
+        }
+        let inner = self.lock();
+        let p = &inner.cluster.state().placement;
+        for &ou in p.ous.keys() {
+            let theirs = Self::perms_in(&inner, user, ou);
+            if theirs.is_empty() {
+                continue;
+            }
+            let mine = Self::actor_perms_in(&inner, actor, ou);
+            if let Some(x) = theirs.difference(&mine).next() {
+                return Err(format!("you cannot change {}: the account has {} in {}, and you do not", user.name, perm_name(*x), p.ou_path(ou)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `actor` could give every role the group `g` holds (Round 66): being put into it, or
+    /// out of it, is being given them, or having them taken.
+    pub(super) fn could_grant_all_of(&self, actor: &Actor, g: &Group) -> Result<(), String> {
+        let me = Subject::Group { id: g.id.clone() };
+        let held: Vec<(OuId, Grant)> = self.lock().dirs.iter().flat_map(|(ou, d)| d.state.grants.values().filter(|x| x.subject == me).map(|x| (*ou, x.clone()))).collect();
+        let root = self.root_ou();
+        for (ou, x) in held {
+            let mine = self.actor_perms(actor, ou);
+            if !mine.contains(&Perm::RolesGrant) || x.gives().into_iter().any(|p| (p != Perm::ClusterManage || ou == root) && !mine.contains(&p)) {
+                return Err(format!("you cannot change who is in {}: it holds the role {} in {}, which you could not grant", g.name, x.role, self.ou_path(ou)));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn root_ou(&self) -> OuId {
         self.cluster_state().placement.root().unwrap_or(OuId(1))
     }
@@ -438,6 +475,9 @@ impl Node {
                 return Err(format!("a password has at least {MIN_PASSWORD} characters"));
             }
         }
+        if password.is_some() || disabled.is_some() || outside.is_some() {
+            self.holds_all_of(actor, &user)?;
+        }
         if display.is_some() || disabled.is_some() || outside.is_some() {
             let changes = json!({ "display": display, "disabled": disabled, "outside": outside });
             let op = DirOp::UpdateUser { id: id.into(), display, admin: None, disabled, outside };
@@ -460,6 +500,9 @@ impl Node {
 
     pub async fn create_group(self: &Arc<Self>, actor: &Actor, name: &str, display: &str, ou: OuId) -> Result<Group, String> {
         self.require(actor, Perm::DirectoryManage, ou)?;
+        if !directory::valid_group_name(name) {
+            return Err("a group name is 1 to 64 letters, digits, spaces, '.', '_' and '-', starting with a letter or a digit".into());
+        }
         if self.lock().dirs.values().any(|d| d.state.by_name(name).is_some() || d.state.group_names.contains_key(name)) {
             return Err(format!("there is a user or group {name} already"));
         }
@@ -477,6 +520,7 @@ impl Node {
         let u = self.find_user(user).ok_or("no such user")?;
         self.require(actor, Perm::DirectoryManage, g.ou)?;
         self.require(actor, Perm::DirectoryRead, u.ou)?;
+        self.could_grant_all_of(actor, &g)?;
         let op = serde_json::to_value(DirOp::SetMember { group: group.into(), user: user.into(), member }).map_err(|e| e.to_string())?;
         self.submit(directory::directory_of(g.ou), DIRECTORY, op, &actor.label()).await?;
         let name = if member { "member_added" } else { "member_removed" };
@@ -510,6 +554,9 @@ impl Node {
     /// Grants `role` over `scope` and below to `subject`.
     pub async fn grant(self: &Arc<Self>, actor: &Actor, scope: OuId, role: &str, subject: Subject) -> Result<Grant, String> {
         self.grant_check(actor, scope, role)?;
+        if matches!(subject, Subject::Module { .. }) {
+            return Err("a module's permissions are given in admin → modules".into());
+        }
         self.grant_unchecked(actor, scope, role, subject).await
     }
 
@@ -577,7 +624,9 @@ impl Node {
     /// A new node control, if every part that changed is the actor's to change.
     pub async fn set_placement(self: &Arc<Self>, actor: &Actor, new: Placement) -> Result<(), String> {
         let old = self.cluster_state().placement;
-        rbac::check_change(&old, &new, |perm, ou| self.may(&actor.user, perm, ou)).map_err(|e| format!("you cannot save this: {e}"))?;
+        rbac::check_change(&old, &new, |perm, ou| self.actor_perms(actor, ou).contains(&perm)).map_err(|e| format!("you cannot save this: {e}"))?;
+        self.ous_empty(&old, &new)?;
+        self.own_names_kept(&old, &new)?;
         let changes = summarize(&old, &new);
         if changes.is_empty() {
             return Ok(());
@@ -616,6 +665,40 @@ impl Node {
         Ok(())
     }
 
+    /// An OU taken out, or one whose number is new, holds nobody and no roles (Round 66): what was
+    /// in it would be nobody's to manage, and come back below another OU with the same number.
+    fn ous_empty(&self, old: &Placement, new: &Placement) -> Result<(), String> {
+        let inner = self.lock();
+        let holds = |ou: &OuId| {
+            let d = &inner.dirs.get(ou)?.state;
+            (!d.users.is_empty() || !d.groups.is_empty() || !d.grants.is_empty()).then(|| format!("{} user(s), {} group(s), {} role grant(s)", d.users.len(), d.groups.len(), d.grants.len()))
+        };
+        for (id, o) in old.ous.iter().filter(|(id, _)| !new.ous.contains_key(id)) {
+            if let Some(what) = holds(id) {
+                return Err(format!("not saved: OU {} still has {what}", o.name));
+            }
+        }
+        for (id, o) in new.ous.iter().filter(|(id, _)| !old.ous.contains_key(id)) {
+            if let Some(what) = holds(id) {
+                return Err(format!("not saved: OU {} has the number ({}) of one that had {what}: make it with another", o.name, id.0));
+            }
+        }
+        Ok(())
+    }
+
+    /// osada's own names stay osada's (Round 66): an edge answers a site's or a module's name before
+    /// it passes anything on to osada, so one with osada's name would get its visitors and passwords.
+    fn own_names_kept(&self, old: &Placement, new: &Placement) -> Result<(), String> {
+        let own = self.own_names.get().map(Vec::as_slice).unwrap_or_default();
+        let names = |p: &Placement| -> BTreeSet<(String, String)> {
+            p.modules.iter().flat_map(|(k, m)| m.host.iter().cloned().chain(m.site.iter().flat_map(|s| s.names.clone())).map(|h| (k.clone(), h)).collect::<Vec<_>>()).collect()
+        };
+        match names(new).difference(&names(old)).find(|(_, h)| own.iter().any(|o| o.eq_ignore_ascii_case(h))) {
+            Some((k, h)) => Err(format!("not saved: {k}: {h} is osada's own name")),
+            None => Ok(()),
+        }
+    }
+
     pub async fn set_settings(self: &Arc<Self>, actor: &Actor, mut s: Settings) -> Result<(), String> {
         self.require(actor, Perm::ClusterManage, self.root_ou())?;
         let old = self.cluster_state().settings;
@@ -630,7 +713,11 @@ impl Node {
         // the page never has the secret: an empty one keeps it
         if s.ship.clear_secret {
             s.ship.secret.clear();
-        } else if s.ship.secret.is_empty() {
+        } else if s.ship.secret.is_empty() && !old.ship.secret.is_empty() {
+            let host = |u: &str| u.split('/').take(3).collect::<Vec<_>>().join("/").to_ascii_lowercase();
+            if host(&s.ship.url) != host(&old.ship.url) {
+                return Err("log shipping goes to another server: type its secret again, or clear it".into());
+            }
             s.ship.secret = old.ship.secret.clone();
         }
         s.ship.clear_secret = false;
@@ -677,6 +764,7 @@ impl Node {
         let u = self.find_user(user).ok_or("no such user")?;
         if user != actor.user.id {
             self.require(actor, Perm::AccountLock, u.ou)?;
+            self.holds_all_of(actor, &u)?;
         }
         let ended = {
             let mut inner = self.lock();

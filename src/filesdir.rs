@@ -97,8 +97,11 @@ fn valid_unit(u: &str) -> bool {
 /// The agent's round (root): a request there is done, and answered.
 pub fn agent_round(data: &Path) {
     let f = request_file(data);
-    let Ok(b) = std::fs::read(&f) else { return };
-    let _ = std::fs::remove_file(&f);
+    // in the node's folder with its owner's rights (Round 66, asowner.rs)
+    let Ok(b) = crate::asowner::read(data, &f) else { return };
+    if crate::asowner::remove(data, &f).is_err() {
+        return;
+    }
     let res = (|| -> Result<String, String> {
         let r: Request = serde_json::from_slice(&b).map_err(|e| format!("request: {e}"))?;
         if !valid_unit(&r.unit) {
@@ -114,11 +117,13 @@ pub fn agent_round(data: &Path) {
                 allowed(&dir, &mounts())?;
                 // owned like the node's data folder (its account), not as the request says
                 let meta = std::fs::metadata(data).map_err(|e| format!("{}: {e}", data.display()))?;
-                if dir.exists() && std::fs::metadata(&dir).map_err(|e| e.to_string())?.uid() != meta.uid() {
-                    return Err(format!("{} is there and belongs to someone else", dir.display()));
+                match std::fs::symlink_metadata(&dir) {
+                    Ok(m) if !m.is_dir() => return Err(format!("{} is there and no folder", dir.display())),
+                    Ok(m) if m.uid() != meta.uid() => return Err(format!("{} is there and belongs to someone else", dir.display())),
+                    Ok(_) => {}
+                    Err(_) => std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?,
                 }
-                std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-                std::os::unix::fs::chown(&dir, Some(meta.uid()), Some(meta.gid())).map_err(|e| format!("chown {}: {e}", dir.display()))?;
+                std::os::unix::fs::lchown(&dir, Some(meta.uid()), Some(meta.gid())).map_err(|e| format!("chown {}: {e}", dir.display()))?;
                 std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).map_err(|e| e.to_string())?;
                 // its SELinux label as the data folder's, when there is one
                 let _ = crate::containers::spawn_capture("chcon", &["--reference", &data.display().to_string(), &dir.display().to_string()]);
@@ -146,7 +151,7 @@ pub fn agent_round(data: &Path) {
         Err(e) => serde_json::json!({ "ok": false, "why": e }),
     };
     eprintln!("web-agent: files folder: {}", res.unwrap_or_else(|e| e));
-    let _ = std::fs::write(f.with_file_name("files-dir.done"), done.to_string());
+    let _ = crate::asowner::write(data, &f.with_file_name("files-dir.done"), done.to_string().as_bytes());
 }
 
 #[cfg(test)]

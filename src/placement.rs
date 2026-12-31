@@ -828,6 +828,12 @@ impl Placement {
 
     /// Home, for an edge that relays to it: the authority for files at the
     /// root, else the first voter.
+    /// Whether the node is trusted with what people do (Round 66): it holds the cluster log, signs
+    /// people in, or runs the files service. An edge that only passes requests on is not.
+    pub fn core(&self, id: &NodeId) -> bool {
+        self.nodes.get(id).is_some_and(|n| n.has(Role::Voter) || n.has(Role::Idp)) || self.home_node().as_ref() == Some(id) || self.files_nodes().contains(id)
+    }
+
     pub fn home_node(&self) -> Option<NodeId> {
         self.authority(Domain::Files, crate::cluster::ROOT_OU).ok().map(|a| a.node).or_else(|| self.voters().into_iter().next().cloned())
     }

@@ -17,7 +17,9 @@
 //!   ones (for a minute: another editing of the same file gets the rest), puts them into the
 //!   document, and saves with `x-comments: <ids>`: they are marked as in the file at that version
 //!   (files.rs calls `saved`). When the next view of the file is made (`rendered`), they go from the
-//!   queue: the view has them.
+//!   queue: the view has them. The Craft editors (Round 62), whose document is several people's and
+//!   saved by any of them, say so with `POST /api/comments/taken {edit, loc, path, done}` instead,
+//!   once the file has it.
 //!
 //! Everyone with the file open hears each change at once (`comments`, live.rs via edits.rs).
 //! `@name` in a comment tells that person, when they can open the file: at once in osada
@@ -110,7 +112,10 @@ fn now_ms() -> u64 {
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/api/comments/claim", post(claim))
+        .route("/api/comments/taken", post(taken))
         .route("/api/comments/{loc}", get(list).post(add))
+        // (a file that is itself what is shared)
+        .route("/api/comments/{loc}/", get(list).post(add))
         .route("/api/comments/{loc}/{*path}", get(list).post(add))
 }
 
@@ -443,6 +448,38 @@ pub fn saved(app: &App, store_name: &str, path: &str, etag: &str, user: &User, h
             None => (x, None),
         })
         .collect();
+    applied(app, store_name, path, etag, user, &pairs);
+}
+
+#[derive(Deserialize)]
+struct TakenReq {
+    edit: String,
+    loc: String,
+    path: String,
+    /// Which, and the key of what each made in the file.
+    done: Vec<(String, Option<String>)>,
+}
+
+/// An editing in a room (rooms.rs), whose saves are anybody's in it, put what it claimed into the
+/// document, and that is in the file now.
+async fn taken(State(app): State<Arc<App>>, user: User, Json(req): Json<TakenReq>) -> Res<Json<Value>> {
+    let t = files::resolve(&app, &user, &req.loc, &req.path).await?;
+    let (st, path) = (store_of(&t), t.path.to_string());
+    if !t.write || !crate::osada1::edits::editing(&req.edit, user.id, &st, &path) {
+        return Err(AppError::forbidden());
+    }
+    let etag = t.backend.stat(&t.path).await?.etag();
+    // only what this one took
+    let mine: Vec<(&str, Option<&str>)> = {
+        let claims = CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = |id: &str| claims.get(id).is_some_and(|c| c.0 == req.edit);
+        req.done.iter().take(OPS_MAX).filter(|d| ok(&d.0)).map(|d| (d.0.as_str(), d.1.as_deref().filter(|k| !k.is_empty() && k.len() <= 200))).collect()
+    };
+    applied(&app, &st, &path, &etag, &user, &mine);
+    Ok(Json(json!({ "n": mine.len() })))
+}
+
+fn applied(app: &App, store_name: &str, path: &str, etag: &str, user: &User, pairs: &[(&str, Option<&str>)]) {
     let ids: Vec<&str> = pairs.iter().map(|p| p.0).collect();
     if ids.is_empty() {
         return;

@@ -90,7 +90,7 @@ pub const WEB_MIRROR: &str = "web-mirror";
 pub fn web_mirror_server(data: PathBuf) -> StreamHandler {
     receiver_with(true, Arc::new(move |head: &serde_json::Value| {
         let site = head["site"].as_str().unwrap_or("");
-        let ok = !site.is_empty() && site.len() <= 63 && site.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && site.as_bytes()[0].is_ascii_lowercase();
+        let ok = !site.is_empty() && site.len() <= 63 && site.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && site.as_bytes()[0].is_ascii_lowercase() && !crate::sites::RESERVED.contains(&site);
         if !ok {
             return Err(format!("not a site's name: {site:?}"));
         }

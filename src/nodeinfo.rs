@@ -180,10 +180,14 @@ pub fn request_format(data: &Path, device: &str, label: &str) -> Result<Value, S
 /// checked again; then the heartbeat with the results so far.
 pub fn agent_round(data: &Path, results: &mut Vec<Value>) {
     let dir = data.join("web/actions");
-    let reqs: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("format-") && n.ends_with(".json"))).collect()).unwrap_or_default();
+    // as the owner of the folder (Round 66, asowner.rs)
+    let reqs: Vec<std::path::PathBuf> = crate::asowner::run(data, || std::fs::read_dir(&dir).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("format-") && n.ends_with(".json"))).collect()).unwrap_or_default()).unwrap_or_default();
     for r in reqs {
-        let v: Value = std::fs::read(&r).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
-        let _ = std::fs::remove_file(&r);
+        let v: Value = crate::asowner::read(data, &r).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        // one that cannot be taken away would be done again every round
+        if crate::asowner::remove(data, &r).is_err() {
+            continue;
+        }
         let (Some(dev), Some(label)) = (v["device"].as_str(), v["label"].as_str()) else { continue };
         let res = format(dev, label);
         eprintln!("web-agent: format {dev} as {label}: {}", res.as_ref().map_or_else(|e| e.clone(), |m| m.clone()));
@@ -193,14 +197,7 @@ pub fn agent_round(data: &Path, results: &mut Vec<Value>) {
         }
     }
     let file = data.join("web/agent.json");
-    let tmp = data.join("web/.agent.json.tmp");
-    if std::fs::write(&tmp, json!({ "at": now(), "results": results }).to_string()).is_ok() {
-        if let Ok(meta) = std::fs::metadata(data) {
-            use std::os::unix::fs::MetadataExt;
-            let _ = std::os::unix::fs::chown(&tmp, Some(meta.uid()), Some(meta.gid()));
-        }
-        let _ = std::fs::rename(&tmp, &file);
-    }
+    let _ = crate::asowner::write(data, &file, json!({ "at": now(), "results": results }).to_string().as_bytes());
 }
 
 /// stalwart.service's program and the store of its --config (RocksDB's path), by default
@@ -318,12 +315,5 @@ pub fn stalwart_round(data: &Path) {
     let du = run("du", &["-sb", &store]).ok().and_then(|o| o.split_whitespace().next().and_then(|x| x.parse::<u64>().ok()));
     let out = json!({ "at": now(), "active": active, "version": version, "data_bytes": du, "fs_used": size, "dns": res.as_ref().ok().map(|v| v["domains"].clone()), "error": res.err() });
     let file = data.join("web/stalwart.json");
-    let tmp = data.join("web/.stalwart.json.tmp");
-    if std::fs::write(&tmp, out.to_string()).is_ok() {
-        if let Ok(meta) = std::fs::metadata(data) {
-            use std::os::unix::fs::MetadataExt;
-            let _ = std::os::unix::fs::chown(&tmp, Some(meta.uid()), Some(meta.gid()));
-        }
-        let _ = std::fs::rename(&tmp, &file);
-    }
+    let _ = crate::asowner::write(data, &file, out.to_string().as_bytes());
 }

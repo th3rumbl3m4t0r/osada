@@ -38,6 +38,7 @@ static FILES: &[(&str, &[u8], &str)] = &[
     asset!("skin.css", CSS),
     asset!("skin.js", JS),
     asset!("util.js", JS),
+    asset!("base.js", JS),
     asset!("viewer.js", JS),
     asset!("app.js", JS),
     asset!("public.js", JS),
@@ -109,6 +110,9 @@ static FILES: &[(&str, &[u8], &str)] = &[
     asset!("officeview.css", CSS),
     asset!("officebar.js", JS),
     asset!("officebar.css", CSS),
+    // Round 62: osada's page around the Craft apps (craft.rs)
+    asset!("craft.js", JS),
+    asset!("craft.css", CSS),
     asset!("pdf.min.mjs", JS),
     asset!("pdf.worker.min.mjs", JS),
 ];
@@ -116,6 +120,7 @@ static FILES: &[(&str, &[u8], &str)] = &[
 const TEXTS: &str = include_str!("../../static1/texts.js");
 const INDEX: &str = include_str!("../../static1/index.html");
 const PUBLIC: &str = include_str!("../../static1/public.html");
+const CRAFT: &str = include_str!("../../static1/craft.html");
 const SW: &[u8] = include_bytes!("../../static1/sw.js");
 
 /// Pages only load our own scripts; styles may be inline (editors set them). Frames may
@@ -139,6 +144,7 @@ pub struct Assets {
     files: HashMap<String, Asset>,
     index: String,
     public: String,
+    craft: String,
     sw: Asset,
 }
 
@@ -177,7 +183,7 @@ impl Assets {
             s
         };
         let csp = CSP_HTML.replace("{frames}", &frames.iter().map(|f| format!(" {f}")).collect::<String>());
-        Assets { csp: std::sync::RwLock::new(csp), index: fill(INDEX), public: fill(PUBLIC), files, sw: asset(SW.to_vec(), JS) }
+        Assets { csp: std::sync::RwLock::new(csp), index: fill(INDEX), public: fill(PUBLIC), craft: fill(CRAFT), files, sw: asset(SW.to_vec(), JS) }
     }
 
     fn csp(&self) -> String {
@@ -191,11 +197,18 @@ impl Assets {
 
     /// Inside osada 0.2: the login page hands over to its sign-in (/signin).
     pub fn bridged(&mut self) {
-        self.index = self.index.replacen("<html lang=\"en\">", "<html lang=\"en\" data-signin=\"/signin\">", 1);
+        for p in [&mut self.index, &mut self.craft] {
+            *p = p.replacen("<html lang=\"en\">", "<html lang=\"en\" data-signin=\"/signin\">", 1);
+        }
     }
 
     pub fn index_page(&self) -> Response {
         html(self.index.clone(), StatusCode::OK, &self.csp())
+    }
+
+    /// The page around a Craft app: it alone may run WebAssembly.
+    pub fn craft_page(&self) -> Response {
+        html(self.craft.clone(), StatusCode::OK, &self.csp().replace("script-src 'self'", "script-src 'self' 'wasm-unsafe-eval'"))
     }
 
     pub fn public_page(&self, status: StatusCode) -> Response {
@@ -261,7 +274,7 @@ fn send(a: &Asset, cache: &str, headers: &HeaderMap) -> Response {
 /// Every other GET is a page of the single-page app.
 pub async fn fallback(State(app): State<Arc<App>>, method: Method, uri: Uri) -> Response {
     let p = uri.path();
-    let api = ["/api/", "/s/", "/static/", "/oidc/", "/.well-known/"].iter().any(|x| p.starts_with(x)) || p == "/favicon.ico";
+    let api = ["/api/", "/s/", "/static/", "/oidc/", "/.well-known/", "/craft/"].iter().any(|x| p.starts_with(x)) || p == "/favicon.ico";
     if api || (method != Method::GET && method != Method::HEAD) {
         return AppError::not_found().into_response();
     }
@@ -275,7 +288,7 @@ mod tests {
     #[test]
     fn pages_get_a_version_for_every_file() {
         let a = Assets::new("h", &[]);
-        for page in [&a.index, &a.public] {
+        for page in [&a.index, &a.public, &a.craft] {
             assert!(!page.contains("{{"), "a placeholder is left: {page}");
             for src in page.split("/static/").skip(1) {
                 let name = src.split('?').next().unwrap();

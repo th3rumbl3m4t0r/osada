@@ -33,7 +33,9 @@ The packages:
 | `osada` | the program (`/usr/bin/osada`) and `osada-setup`, which makes a node: the first one, an edge, another node, certificates |
 | `osada-mail` | mail: pulls in `stalwart` (the mail server, upstream's release in `/opt/stalwart`) and what `osada-setup mail` needs |
 | `stalwart` | Stalwart, the mail and groupware server, as released upstream (AGPL-3.0) |
-| `osada-desktop` | the desktop app, EL9 and EL10 (for the people, not the servers): your osada in a window of its own, and its office (LibreOffice with Basic and VBA) for files on the computer, saving by itself |
+| `osada-office` | the office in the browser: WordCraft, GridCraft and DeckCraft, for the node people open osada on; comes with `osada` on EL and Fedora, `apt-get install osada-office` on Debian and Ubuntu |
+| `osada-desktop` | the desktop app (for the people, not the servers), EL 10 and Fedora 44 (GTK 4) and EL 9 (0.2.5): your osada's files on the computer |
+| `osada-craft` | the same office for the desktop app, in windows of its own, EL 10 and Fedora 44 |
 
 Nothing starts by itself: `osada-setup` (below) makes the node, its settings
 (`/etc/osada/osada.env`) and its services. `dnf upgrade` / `apt-get upgrade` bring new versions

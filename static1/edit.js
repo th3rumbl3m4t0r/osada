@@ -468,7 +468,7 @@ async function editPage(loc, path, parts) {
   /* Round 28: documents, spreadsheets, presentations and drawings open in the office (its own page:
      LibreOffice needs a cross-origin isolated one); ?quick=1 keeps the quick editor */
   if (officeEdits(name) && new URLSearchParams(location.search).get('quick') !== '1') {
-    location.replace(officeUrl(loc, path, ls.write, U.files(loc, dir)));
+    location.replace(officeUrl(loc, path, ls.write, splitPath(path).length ? U.files(loc, dir) : '/shared', name));
     return { el: h('section', { class: 'win' }, h('div', { class: 'dlg-text dim', text: tx('opening the office…') })), title: name };
   }
   const kind = editorOf(name);

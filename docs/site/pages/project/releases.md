@@ -3,6 +3,64 @@
 Every version of osada published on [repo.th3rumbl3.com](https://repo.th3rumbl3.com/), newest first, as its
 package's changelog says. Upgrading: [installation → upgrading](/installation/upgrading).
 
+## 0.3.44-1 (2026-12-31)
+
+- security review of every call, link and file path; please upgrade edges and nodes too
+- a sign-in, a session or a sign-in half done ends when the password changes; adding a key, a second
+  factor or an app password asks for the password again; on https the session's cookie belongs to
+  the host alone (`__Host-`)
+- roles: what no right names is refused; nobody hands out, or changes the holder of, rights beyond
+  their own
+- files: nothing leads out of a folder over links on the disk. A link in a home to a place outside of
+  it is followed only when `OSADA_LINKS_TO` (folders, separated by `:`) names that place
+- group storages: moving or deleting "Docs" no longer takes "docs" with it
+- log queries, table filters and rules have bounds: none can take a node's memory
+- limits for locks, chat, shares, uploads, federation and connections; an SFTP server that answers with
+  nonsense or without end is let go
+- changing the server of a mount, a storage or the log shipping asks for its password again: a kept
+  secret does not go to another server
+- the root agent writes its files as the node's own user, so links planted there lead nowhere
+- `osada-setup` puts the services of a new node into a tighter sandbox and lets them take 80 % of the
+  memory; a node that is there already keeps its units: [how to give them the
+  same](/installation/upgrading)
+
+## 0.3.43-1 (2026-12-26)
+
+- chat on a phone: the page is as wide as the screen (a room's last message in the list made it as
+  wide as that message), and the rooms and the open room take turns, with a way back
+
+## 0.3.42-1 (2026-12-26)
+
+- admin, dns: TLSA records are looked up (each was shown as an error), and two DMARC or two SPF
+  policies at one name are shown as wrong: receivers then use neither, even when one of them is the
+  wanted one
+- `osada-office` is also a .deb, for Debian and Ubuntu
+
+## 0.3.41-1 (2026-12-24)
+
+- a mailbox that is a domain's catch-all (*@domain) can also send as any address of the domain nobody
+  else has, from the webmail and from mail programs, signed (DKIM) for that domain, so DMARC passes.
+  Until now such mail went out through the mailbox's main address, and receivers refused it where the
+  domain's DMARC policy says reject. osada sets a sub-addressing rule on the domain in Stalwart
+  (1.2.3 or later) and gives the mailbox an address of its own there when it has none; a rule
+  somebody set themselves is left alone
+
+## 0.3.40-1 (2026-12-23)
+
+- the office for .docx, .xlsx and .pptx is WordCraft, GridCraft and DeckCraft (ArtCraft's, with
+  osada's part built in; the package osada-office): several people in one document at the same time,
+  every change at once with everyone, one's own undo, saved into the file by itself. LibreOffice
+  stays for all the other formats, and for these too where somebody wants it (the editor's menu, or
+  settings → editing documents). [The office](/using/office)
+- the same documents in windows of their own: [osada desktop](/desktop/) 0.4 with the package
+  osada-craft; no web engine and no WebAssembly there
+- without a connection: a file nobody else has goes on being edited and opens again; a shared one is
+  read only until there is one, or it can be checked out for some days (only that person writes it;
+  the others see who has it and until when)
+- what another program writes to a file while people have it open is taken into the document
+- a stream of live events over a connection that is gone is noticed within a minute
+- the log no longer has "Query returned no rows" for people without a chosen skin
+
 ## 0.3.39-1 (2026-12-20)
 
 - new installations get Stalwart 1.3.1 (the `stalwart` package and `osada-setup mail`): the

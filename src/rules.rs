@@ -62,7 +62,7 @@ pub const SEVERITIES: [&str; 4] = ["low", "medium", "high", "critical"];
 /// "15s", "10m", "1h", "1d", "1w" → seconds.
 pub fn secs(s: &str) -> Option<u64> {
     let s = s.trim();
-    let (n, u) = s.split_at(s.len().checked_sub(1)?);
+    let (n, u) = s.split_at_checked(s.len().checked_sub(1)?)?;
     let n: u64 = n.parse().ok()?;
     let k = match u {
         "s" => 1,

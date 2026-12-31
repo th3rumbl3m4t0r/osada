@@ -44,7 +44,9 @@ has the same program and `./osada-setup`, which puts the program at `/usr/local/
 | `osada` | the program (`/usr/bin/osada`) and `osada-setup`, which makes a node: the first one, an edge, another node, certificates. |
 | `osada-mail` | mail: pulls in `stalwart` and what `osada-setup mail` needs |
 | `stalwart` | Stalwart, the mail and groupware server, as released upstream (AGPL-3.0), in `/opt/stalwart` |
-| `osada-desktop` | the [desktop app](/desktop/), EL 10 and Fedora 44 (0.3, GTK 4) and EL 9 (0.2.5), for the people rather than the servers |
+| `osada-office` | [the office](/using/office) for the browser, WordCraft, GridCraft and DeckCraft: only files, for the node people open osada on (EL, Fedora: comes with `osada`; Debian, Ubuntu: `apt-get install osada-office`) |
+| `osada-desktop` | the [desktop app](/desktop/), EL 10 and Fedora 44 (0.4, GTK 4) and EL 9 (0.2.5), for the people rather than the servers |
+| `osada-craft` | the same office for the desktop app, in windows of its own (EL 10 and Fedora 44) |
 | `osada-sync` | [synced folders](/using/sync) on a computer (EL, Fedora, Debian, Ubuntu) |
 | `maildot` | a mail and calendar app for the desktop (GTK 4) for Stalwart over JMAP, EL 10 and Fedora 44 ([source](https://github.com/th3rumbl3m4t0r/jmaildot)) |
 

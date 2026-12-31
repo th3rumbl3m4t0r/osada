@@ -29,6 +29,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/ls/{loc}", get(ls))
         .route("/api/ls/{loc}/{*path}", get(ls))
         .route("/api/raw/{loc}", get(raw_get).put(raw_put))
+        .route("/api/raw/{loc}/", get(raw_get).put(raw_put))
         .route("/api/raw/{loc}/{*path}", get(raw_get).put(raw_put))
         .route("/api/mkdir", post(mkdir))
         .route("/api/rm", post(rm))
@@ -205,7 +206,7 @@ pub async fn resolve(app: &App, user: &User, loc: &str, sub: &str) -> Res<Target
                 .db
                 .opt(|c| {
                     c.query_row(
-                        "SELECT s.group_id, s.path, s.is_dir, s.can_write FROM group_shares s WHERE s.id = ?1 AND s.recipient_id = ?2",
+                        "SELECT s.group_id, s.path, s.is_dir, s.can_write FROM group_shares s WHERE s.id = ?1 AND s.recipient_id = ?2 AND (s.by_id IS NULL OR s.by_id NOT IN (SELECT id FROM users WHERE disabled = 1))",
                         [-sid, user.id],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )
@@ -273,11 +274,20 @@ fn marks(app: &App, t: &Target, dir: &RelPath) -> Res<(HashSet<String>, HashSet<
     let mut out = (HashSet::new(), HashSet::new());
     app.db.with(|c| {
         for (table, set) in [("shares", &mut out.0), ("links", &mut out.1)] {
-            let mut st = c.prepare(&format!(
-                "SELECT DISTINCT path FROM {table} WHERE owner_id = ?1 AND IFNULL(mount_id, 0) = ?2"
-            ))?;
-            for p in st.query_map(rusqlite::params![t.owner, t.mount.unwrap_or(0)], |r| r.get::<_, String>(0))? {
-                let p = p?;
+            // a group's folder: what is shared out of it, not of the asker's home (Round 66)
+            let paths = match &t.group {
+                Some(g) => {
+                    let mut st = c.prepare(&format!("SELECT DISTINCT path FROM group_{table} WHERE group_id = ?1"))?;
+                    let v = st.query_map([g], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                    v
+                }
+                None => {
+                    let mut st = c.prepare(&format!("SELECT DISTINCT path FROM {table} WHERE owner_id = ?1 AND IFNULL(mount_id, 0) = ?2"))?;
+                    let v = st.query_map(rusqlite::params![t.owner, t.mount.unwrap_or(0)], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                    v
+                }
+            };
+            for p in paths {
                 if let Some(rest) = p.strip_prefix(&prefix) {
                     if !rest.is_empty() && !rest.contains('/') {
                         set.insert(rest.to_string());
@@ -310,7 +320,7 @@ async fn ls(State(app): State<Arc<App>>, user: User, Path(p): Path<HashMap<Strin
         if let Some(l) = &lock {
             e["lock"] = l.json(user.id);
         }
-        let write = t.write && lock.is_none();
+        let write = t.write && lock.is_none_or(|l| l.checkout && l.user_id == user.id);
         return Ok(Json(json!({ "file": e, "loc": base["loc"], "path": base["path"], "write": write, "root_name": t.root_name })));
     }
     let entries = t.backend.list(&t.path).await?;
@@ -457,7 +467,7 @@ async fn raw_put(
     // later one silently replaced the earlier one
     let _one = one_writer(format!("{}\u{1}{}", store_of(&t), t.path)).await;
     // somebody has it open in a program (Round 40): osada's pages carry no lock token
-    crate::osada1::locks::web_check(&store_of(&t), &t.path.to_string(), false)?;
+    crate::osada1::locks::web_check(&store_of(&t), &t.path.to_string(), false, user.id)?;
     let cur = t.backend.stat(&t.path).await;
     if cur.is_ok() && q.mode.as_deref() == Some("new") {
         return Err(AppError::conflict("already exists"));
@@ -497,6 +507,7 @@ async fn raw_put(
     }
     // everyone with it open hears at once (Round 31, live.rs)
     let by = headers.get("x-edit-id").and_then(|v| v.to_str().ok());
+    crate::osada1::rooms::written(&store, &t.path.to_string(), &e.etag(), Some(&headers));
     crate::osada1::edits::changed(&store, &t.path.to_string(), &e.etag(), &user, by);
     // comments the editor took into the file with this save (comments.rs, Round 32)
     crate::osada1::comments::saved(&app, &store, &t.path.to_string(), &e.etag(), &user, &headers);
@@ -533,7 +544,7 @@ async fn rm(State(app): State<Arc<App>>, user: User, Json(req): Json<RmReq>) -> 
     }
     for p in &req.paths {
         let at = t.at(p)?;
-        crate::osada1::locks::web_check(&store_of(&t), &at.to_string(), true)?;
+        crate::osada1::locks::web_check(&store_of(&t), &at.to_string(), true, user.id)?;
         remove_item(&app, &t, &at).await?;
         note(1, "delete", &user.username, t.owner, t.mount, t.group.as_deref(), &at, None, None, "web");
     }
@@ -553,10 +564,15 @@ pub async fn remove_item(app: &App, t: &Target, path: &RelPath) -> Res<()> {
         app.quotas.forget_key(&k);
     }
     let s = path.to_string();
-    app.db.with(|c| db::unshare(c, t.owner, t.mount, &s))?;
+    // (a group's folder has shares of its own: not the asker's home's; Round 66)
+    app.db.with(|c| match &t.group {
+        Some(g) => db::group_unshare(c, g, &s),
+        None => db::unshare(c, t.owner, t.mount, &s),
+    })?;
     // its classification and share with everyone go with it (Round 47)
     crate::osada1::classes::removed(app, &store_of(t), &s);
     crate::osada1::everyone::moved(app, t, &s, None);
+    crate::osada1::rooms::moved(&store_of(t), &s, None);
     crate::osada1::search::touch(&store_of(t), &s);
     Ok(())
 }
@@ -575,10 +591,21 @@ pub async fn move_item(app: &App, t: &Target, from: &RelPath, to: &RelPath) -> R
     app.sizes.touch(&store, from);
     app.sizes.touch(&store, to);
     let (f, n) = (from.to_string(), to.to_string());
-    app.db.with(|c| db::repath(c, t.owner, t.mount, &f, &n))?;
+    app.db.with(|c| match &t.group {
+        Some(g) => db::group_repath(c, g, &f, &n),
+        None => db::repath(c, t.owner, t.mount, &f, &n),
+    })?;
     // and so do its classification and share with everyone (Round 47)
     crate::osada1::classes::moved(app, &store_of(t), &f, &n);
     crate::osada1::everyone::moved(app, t, &f, Some(&n));
+    // a room of what was here goes along (Round 62); one of a file this one takes the place of
+    // (programs write a new file and move it over the old one) has a new version of it
+    let store = store_of(t);
+    crate::osada1::rooms::moved(&store, &f, Some((&store, &n)));
+    crate::osada1::locks::moved(&store, &f, &n);
+    if let Ok(e) = t.backend.stat(to).await {
+        crate::osada1::rooms::written(&store, &n, &e.etag(), None);
+    }
     Ok(())
 }
 
@@ -642,8 +669,8 @@ async fn mv(State(app): State<Arc<App>>, user: User, Json(req): Json<MvReq>) -> 
     }
     for m in &req.moves {
         let (from, to) = (t.at(&m.from)?, t.at(&m.to)?);
-        crate::osada1::locks::web_check(&store_of(&t), &from.to_string(), true)?;
-        crate::osada1::locks::web_check(&store_of(&t), &to.to_string(), true)?;
+        crate::osada1::locks::web_check(&store_of(&t), &from.to_string(), true, user.id)?;
+        crate::osada1::locks::web_check(&store_of(&t), &to.to_string(), true, user.id)?;
         move_item(&app, &t, &from, &to).await?;
         crate::osada1::locks::forget(&store_of(&t), &from.to_string());
         note(1, "move", &user.username, t.owner, t.mount, t.group.as_deref(), &from, Some(&to), None, "web");

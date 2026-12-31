@@ -1,0 +1,12 @@
+[package]
+name = "osada-testing"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Several people in one document, for the Craft apps' tests"
+publish = false
+
+[dependencies]
+osada-sync = { path = "../sync" }
+serde_json = "1"
+base64 = "0.22"

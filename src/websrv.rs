@@ -89,7 +89,7 @@ impl Web {
     pub fn root(&self, site: &str, s: &Site) -> Option<PathBuf> {
         match &s.content {
             Content::Static { link: Some(l), .. } => self.links.as_ref().and_then(|f| f(l)),
-            _ => Some(self.folder(site)),
+            _ => Some(real_or(self.folder(site))),
         }
     }
 
@@ -200,7 +200,7 @@ impl Web {
     /// plain 404. ETag, 304, byte ranges.
     #[cfg_attr(not(test), allow(dead_code))]
     async fn files(&self, name: &str, spa: bool, not_found: Option<&str>, req: Request) -> Response {
-        let root = self.folder(name);
+        let root = real_or(self.folder(name));
         self.files_in(&root, spa, not_found, req).await
     }
 
@@ -229,7 +229,7 @@ impl Web {
         // a file inside an Emscripten package (Round 33: LibreOffice's fonts, from the office's engine)
         if !tokio::fs::metadata(&file).await.is_ok_and(|m| m.is_file()) {
             if let Some((pkg, at, len)) = packaged(&root, &rel).await {
-                return send_part(&pkg, &file, (at, len), req.headers(), req.method() == Method::HEAD).await;
+                return send_part(&root, &pkg, &file, (at, len), req.headers(), req.method() == Method::HEAD).await;
             }
         }
         if !tokio::fs::metadata(&file).await.is_ok_and(|m| m.is_file()) {
@@ -265,11 +265,11 @@ impl Web {
                     _ => false,
                 };
                 if ok {
-                    return send_file_as(&c, &file, Some(enc), status, req.headers(), req.method() == Method::HEAD).await;
+                    return send_file_as(&root, &c, &file, Some(enc), status, req.headers(), req.method() == Method::HEAD).await;
                 }
             }
         }
-        send_file(&file, status, req.headers(), req.method() == Method::HEAD).await
+        send_file(&root, &file, status, req.headers(), req.method() == Method::HEAD).await
     }
 }
 
@@ -417,32 +417,50 @@ async fn packaged(root: &Path, rel: &Path) -> Option<(PathBuf, u64, u64)> {
     }
     let pkg = root.join(comps[..=i].iter().collect::<PathBuf>());
     let inner = format!("/{}", comps[i + 1..].join("/"));
-    let meta = tokio::fs::read(root.join(comps[..i].iter().collect::<PathBuf>()).join(format!("{}.js.metadata", comps[i]))).await.ok()?;
+    let mut meta = Vec::new();
+    let said = root.join(comps[..i].iter().collect::<PathBuf>()).join(format!("{}.js.metadata", comps[i]));
+    tokio::io::AsyncReadExt::read_to_end(&mut open_in(root, &said).await?, &mut meta).await.ok()?;
     let v: serde_json::Value = serde_json::from_slice(&meta).ok()?;
     let f = v.get("files")?.as_array()?.iter().find(|f| f.get("filename").and_then(|n| n.as_str()) == Some(inner.as_str()))?;
     let (start, end) = (f.get("start")?.as_u64()?, f.get("end")?.as_u64()?);
     // the package itself is in the root (as any file served)
     let (Ok(c), Ok(r)) = (tokio::fs::canonicalize(&pkg).await, tokio::fs::canonicalize(root).await) else { return None };
     let len = tokio::fs::metadata(&c).await.ok()?.len();
-    (c.starts_with(&r) && end >= start && end <= len).then_some((c, start, end - start))
+    (c.starts_with(&r) && end >= start && end <= len).then_some((pkg, start, end - start))
 }
 
-async fn send_file(file: &Path, status: StatusCode, req: &HeaderMap, head: bool) -> Response {
-    send_file_as(file, file, None, status, req, head).await
+async fn send_file(root: &Path, file: &Path, status: StatusCode, req: &HeaderMap, head: bool) -> Response {
+    send_file_as(root, file, file, None, status, req, head).await
 }
 
 /// A part of `file` (at, length), sent as the file `typed`.
-async fn send_part(file: &Path, typed: &Path, part: (u64, u64), req: &HeaderMap, head: bool) -> Response {
-    send_window(file, typed, None, Some(part), StatusCode::OK, req, head).await
+async fn send_part(root: &Path, file: &Path, typed: &Path, part: (u64, u64), req: &HeaderMap, head: bool) -> Response {
+    send_window(root, file, typed, None, Some(part), StatusCode::OK, req, head).await
 }
 
 /// `file` sent as `typed` (its type from that name); `enc`: the content coding `file` has.
-async fn send_file_as(file: &Path, typed: &Path, enc: Option<&str>, status: StatusCode, req: &HeaderMap, head: bool) -> Response {
-    send_window(file, typed, enc, None, status, req, head).await
+async fn send_file_as(root: &Path, file: &Path, typed: &Path, enc: Option<&str>, status: StatusCode, req: &HeaderMap, head: bool) -> Response {
+    send_window(root, file, typed, enc, None, status, req, head).await
 }
 
-async fn send_window(file: &Path, typed: &Path, enc: Option<&str>, part: Option<(u64, u64)>, status: StatusCode, req: &HeaderMap, head: bool) -> Response {
-    let Ok(mut f) = tokio::fs::File::open(file).await else { return plain(StatusCode::NOT_FOUND, "not found") };
+fn real_or(p: PathBuf) -> PathBuf {
+    std::fs::canonicalize(&p).unwrap_or(p)
+}
+
+/// `file` beneath the site's folder `root` (its real path), whatever was put on the way to it since it was looked
+/// for (a container that has the folder to write to can make links; Round 66). Nothing but a file.
+async fn open_in(root: &Path, file: &Path) -> Option<tokio::fs::File> {
+    let (root, rel) = (root.to_path_buf(), file.strip_prefix(root).ok()?.to_path_buf());
+    let f = tokio::task::spawn_blocking(move || {
+        let f = crate::beneath::open(&root, &rel)?;
+        // the folder itself is where it was found to be (files_in has its real path)
+        if crate::beneath::real(&f, &root.join(&rel))?.starts_with(&root) { Ok(f) } else { Err(std::io::Error::from(std::io::ErrorKind::NotFound)) }
+    });
+    f.await.ok()?.ok().map(tokio::fs::File::from_std)
+}
+
+async fn send_window(root: &Path, file: &Path, typed: &Path, enc: Option<&str>, part: Option<(u64, u64)>, status: StatusCode, req: &HeaderMap, head: bool) -> Response {
+    let Some(mut f) = open_in(root, file).await else { return plain(StatusCode::NOT_FOUND, "not found") };
     let Ok(meta) = f.metadata().await else { return plain(StatusCode::NOT_FOUND, "not found") };
     let (base, size) = part.unwrap_or((0, meta.len()));
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());

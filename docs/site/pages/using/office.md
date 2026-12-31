@@ -1,45 +1,64 @@
 # The office
 
-osada's office is **LibreOffice compiled to WebAssembly**, with its whole interface, running in
-your browser. It edits documents, spreadsheets, presentations and drawings: Word, Excel and
-PowerPoint files and OpenDocument files alike. osada wraps it in its own toolbar and side panel and
-gives it osada's colours by night and by day.
+osada's office is two sets of editors, in the browser and on the computer, for one and the same live
+document:
 
-## Opening a file
+| Files | Editor | Where |
+|---|---|---|
+| `.docx`, `.xlsx`, `.pptx` | **WordCraft**, **GridCraft**, **DeckCraft** (native apps written in Rust) | in the browser; on the computer as [programs of their own](/desktop/#osada-s-office-on-the-computer) |
+| everything else: OpenDocument, macros (`.xlsm`, `.docm`), the old `.doc`/`.xls`/`.ppt`, drawings, CSV, RTF | **LibreOffice** | in the browser |
 
-A file opens **at once**: osada draws it as LibreOffice will (a spreadsheet as Calc's grid, a text
-as Writer's pages, presentations and drawings as Impress and Draw show them) while LibreOffice
-loads underneath. Once it has loaded, LibreOffice takes its place and **edit** is instant.
-
-The first time, the browser fetches LibreOffice (about 40 MB compressed) and keeps it. The
-[desktop app](/desktop/) opens office files in the default browser, which keeps them the same way.
-
-## Saving
-
-The office **saves by itself** after a pause in your work, into the file itself. What others save
-meanwhile is taken in, merged:
-
-- spreadsheets by sheet, row and cell;
-- documents by paragraph and table;
-- presentations and drawings by slide and shape.
+A `.docx`, `.xlsx` or `.pptx` can be opened in LibreOffice as well: **…** → *open in LibreOffice* in the
+editor, or for all of them in **settings → editing documents**.
 
 ## Together
 
-- The toolbar shows **who else has the file open**: a number, and the names on hover.
-- In a **spreadsheet**, cells typed by others show in your copy within half a second. When two people
-  change one cell at once, both are told, in red, in the status bar.
-- **share** in the toolbar opens the share window for the file.
+Several people edit a document **at the same time**, in a browser or in a window of their own, and
+each sees the others' changes and where they are as they happen. There is nothing to merge: what two
+people write in one paragraph, one cell's neighbours or one slide is all there. **Undo** takes back
+your own changes, not theirs.
 
-## Macros
+The document is saved into the file itself, by itself, a moment after a pause. The file is an ordinary
+Word, Excel or PowerPoint file at all times: a program, a sync client or WebDAV may read it, and what
+one of them writes while people have it open is taken into the document too.
 
-Basic and VBA macros (in xlsm, docm and OpenDocument files) run **only when you say so**. osada's
-build of LibreOffice includes the Basic engine and VBA support.
+## Without a connection
+
+- **A file nobody else has** (in your home, not shared) goes on being edited without a connection, and
+  opens again without one, if you had it open on that device before. What osada does not have yet is
+  kept on the device; the file list says so, and it goes to osada when there is a connection again.
+- **A shared file** is read only after a while without a connection, so that nobody writes something
+  the others cannot see. It goes on by itself when the connection is back; what you wrote before is
+  not lost.
+- **Check out** a shared file (**…** → *check out*, in the editor or the file list) to have it for
+  yourself for some days, without a connection too. The others read it, and see who has it and until
+  when. **Check in** gives it back. Its owner can end somebody else's.
+
+If the file was changed elsewhere while you worked without a connection, both changes are in it
+afterwards.
+
+## Comments
+
+A comment made on a file's page in osada (on a phone, by somebody who may only read it) is put into the
+document as theirs, at once when it is open somewhere, else when it is opened next.
 
 ## Read only
 
-A file you may only read, or one that someone has locked in a program, opens read only.
+A file you may only read, one that somebody has checked out, or one that is open in a program over
+WebDAV opens read only. You see the changes as they are made.
+
+## LibreOffice
+
+The other formats open in **LibreOffice compiled to WebAssembly**, with its whole interface. A file
+opens at once: osada draws it as LibreOffice will while LibreOffice loads underneath (about 40 MB
+compressed the first time, then the browser keeps it). It saves by itself; what others save meanwhile
+is merged: spreadsheets by sheet, row and cell, documents by paragraph and table, presentations and
+drawings by slide and shape. In a spreadsheet, cells typed by others show within half a second.
+Basic and VBA macros run **only when you say so**.
 
 ## Where it comes from
 
-The office is a site of the instance, marked `office` (admin → web). If your instance has none,
-documents open in osada's quick editors.
+WordCraft, GridCraft and DeckCraft are [ArtCraft](https://github.com/storytold)'s apps, with osada's
+part built in. The server's package **osada-office** has them for the browser, **osada-craft** for
+[osada desktop](/desktop/). Each osada goes with one version of them. LibreOffice is a site of the
+instance, marked `office` (admin → web). Without either, documents open in osada's quick editors.

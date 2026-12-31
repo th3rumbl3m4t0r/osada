@@ -158,6 +158,45 @@ fn acceptable(site: &str, c: &Container) -> Result<(), String> {
     }
 }
 
+/// Whether the agent would run this job (Round 66): node control's checks again, but for what only
+/// it knows (which sites are static and on this node: what a run leaves is written with the node
+/// account's rights, into a folder of its own).
+fn acceptable_job(job: &str, j: &sites::Job) -> Result<(), String> {
+    use crate::placement::{Module, ModuleKind, Node, Role};
+    if !crate::placement::valid_module_name(job) {
+        return Err(format!("{job:?} is not a job's name"));
+    }
+    let mut p = Placement::default();
+    let me = NodeId("agent".into());
+    p.nodes.insert(me.clone(), Node::new([Role::Worker, Role::EdgeHttp], []));
+    for w in &j.writes {
+        if !crate::placement::valid_module_name(&w.site) || sites::RESERVED.contains(&w.site.as_str()) {
+            return Err(format!("{:?} is not a site's name", w.site));
+        }
+        let mut m = Module::new(ModuleKind::WEB, "", me.clone());
+        m.site = Some(sites::Site { names: vec!["agent.invalid".into()], ..Default::default() });
+        p.modules.insert(w.site.clone(), m);
+    }
+    let mut m = Module::new(ModuleKind::WEB, "", me);
+    m.site = Some(sites::Site { content: Content::Job(sites::Job { egress: None, ..j.clone() }), ..Default::default() });
+    match sites::check(job, &m, &p) {
+        None => Ok(()),
+        Some(why) => Err(why),
+    }
+}
+
+/// A folder inside one that a container writes to is that container's to swap for a link to
+/// anything, between the look at it and podman's: it is not mounted (Round 66).
+fn not_inside(written: &[(String, PathBuf)], binds: Vec<Bind>) -> Result<Vec<Bind>, String> {
+    for b in &binds {
+        let h = Path::new(&b.host);
+        if let Some((s, _)) = written.iter().find(|(_, w)| h.starts_with(w) && h != w) {
+            return Err(format!("{} is inside a folder {s} writes to: give this one the whole folder, or that one another", b.host));
+        }
+    }
+    Ok(binds)
+}
+
 /// The osada folders a container may have (Round 18): each a folder under `<osada data>/users` or
 /// `/groups` (the node folder's parent) as it really is (no link leads out), with no `:` (podman's
 /// separator), at the path inside its folder says. Their real paths.
@@ -395,28 +434,37 @@ fn podman_have(data: &Path) -> Result<BTreeMap<String, Have>, String> {
         .collect())
 }
 
-fn read_json<T: for<'a> Deserialize<'a> + Default>(file: &Path) -> T {
-    std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+/// A file of the node's folder as the agent reads it (Round 66: with the owner's rights, asowner.rs).
+fn read_json<T: for<'a> Deserialize<'a> + Default>(data: &Path, file: &Path) -> T {
+    crate::asowner::read(data, file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-/// Writes a file the node's user reads: owned like the data folder.
+/// What the node asks of the agent, by name: the files of `<data>/web/actions`.
+fn action_files(data: &Path) -> Vec<PathBuf> {
+    let dir = web(data).join("actions");
+    let mut v = crate::asowner::run(data, || {
+        std::fs::read_dir(&dir).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect::<Vec<_>>()).unwrap_or_default()
+    })
+    .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Writes a file the node's user reads: as the owner of the data folder (Round 66).
 fn write_for_node(data: &Path, file: &Path, v: &Value) {
-    let tmp = file.with_extension("tmp");
-    if std::fs::write(&tmp, serde_json::to_vec_pretty(v).unwrap_or_default()).is_ok() {
-        if let Ok(meta) = std::fs::metadata(data) {
-            use std::os::unix::fs::MetadataExt;
-            let _ = std::os::unix::fs::chown(&tmp, Some(meta.uid()), Some(meta.gid()));
-        }
-        let _ = std::fs::rename(&tmp, file);
+    if let Err(e) = crate::asowner::write(data, file, &serde_json::to_vec_pretty(v).unwrap_or_default()) {
+        eprintln!("web-agent: {}: {e}", file.display());
     }
 }
 
 /// One round of the agent: podman made as wanted, actions done, status written.
 pub fn agent_round(data: &Path, log: &mut BTreeMap<String, Value>, egress: &mut crate::egress::Agent) {
     let dir = web(data);
-    let want: BTreeMap<String, Run> = read_json(&dir.join("containers.json"));
-    let mut ports: BTreeMap<String, u16> = read_json(&dir.join("ports.json"));
-    ports.retain(|s, _| want.contains_key(s));
+    let want: BTreeMap<String, Run> = read_json(data, &dir.join("containers.json"));
+    let mut ports: BTreeMap<String, u16> = read_json(data, &dir.join("ports.json"));
+    // the agent's own ports only, each once (the node's account could have written it)
+    let mut seen = std::collections::BTreeSet::new();
+    ports.retain(|s, p| want.contains_key(s) && (FIRST_PORT..=LAST_PORT).contains(p) && seen.insert(*p));
     let mut note = |site: &str, what: String| {
         // the same again (a container that may not run, every round): said once
         if log.get(site).and_then(|v| v["what"].as_str()) == Some(what.as_str()) {
@@ -444,18 +492,15 @@ pub fn agent_round(data: &Path, log: &mut BTreeMap<String, Value>, egress: &mut 
         }
     }
     // actions the portal asked for
-    let mut actions: Vec<PathBuf> = std::fs::read_dir(dir.join("actions"))
-        .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json") && !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("format-"))).collect())
-        .unwrap_or_default();
-    actions.sort();
+    let actions: Vec<PathBuf> = action_files(data).into_iter().filter(|p| !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("format-"))).collect();
     let mut upgrade = Vec::new();
     for a in actions {
-        let v: Value = read_json(&a);
+        let v: Value = read_json(data, &a);
         // a job's run now is the jobs round's (Round 18b)
         if v["action"] == "run" {
             continue;
         }
-        let _ = std::fs::remove_file(&a);
+        let _ = crate::asowner::remove(data, &a);
         let (Some(site), Some(action)) = (v["site"].as_str(), v["action"].as_str()) else { continue };
         if !want.contains_key(site) {
             continue;
@@ -470,12 +515,16 @@ pub fn agent_round(data: &Path, log: &mut BTreeMap<String, Value>, egress: &mut 
             _ => {}
         }
     }
+    let written: Vec<(String, PathBuf)> = want
+        .iter()
+        .flat_map(|(s, r)| r.binds.iter().filter(|b| b.write).filter_map(move |b| Some((s.clone(), std::fs::canonicalize(&b.host).ok()?))))
+        .collect();
     for (site, r) in &want {
         let c = &r.c;
         // not to run now (a osada folder not there), or not as it should be: not left running
         let ok = match &r.blocked {
             Some(why) => Err(why.clone()),
-            None => acceptable(site, c).and_then(|()| binds_ok(data, r)),
+            None => acceptable(site, c).and_then(|()| binds_ok(data, r)).and_then(|b| not_inside(&written, b)),
         };
         let binds = match ok {
             Err(why) => {
@@ -587,7 +636,7 @@ pub fn agent(data: &Path) -> ! {
     let mut egress = crate::egress::Agent::default();
     let mut disk_results = Vec::new();
     let mut stalwart_at = std::time::Instant::now() - Duration::from_secs(3600);
-    let _ = std::fs::create_dir_all(web(data));
+    let _ = crate::asowner::run(data, || std::fs::create_dir_all(web(data)));
     eprintln!("web-agent: containers of {}", web(data).display());
     loop {
         // Stalwart's DNS records and state (T11, T12), every 10 minutes where configured
@@ -644,7 +693,7 @@ pub struct JobState {
 
 impl JobState {
     pub fn load(data: &Path) -> JobState {
-        let v: Value = read_json(&web(data).join("jobs-status.json"));
+        let v: Value = read_json(data, &web(data).join("jobs-status.json"));
         let mut st = JobState::default();
         for (name, j) in v["jobs"].as_object().into_iter().flatten() {
             if let Some(m) = j["started_minute"].as_i64() {
@@ -696,10 +745,6 @@ fn podman_jobs(data: &Path) -> Result<BTreeMap<String, JobRun>, String> {
 fn data_owner(data: &Path) -> (u32, u32) {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(data).map(|m| (m.uid(), m.gid())).unwrap_or((65534, 65534))
-}
-
-fn chown_to(path: &Path, owner: (u32, u32)) {
-    let _ = std::os::unix::fs::chown(path, Some(owner.0), Some(owner.1));
 }
 
 /// A job run's last lines, what it wrote to stdout and stderr (podman logs gives them on its own
@@ -763,7 +808,8 @@ pub fn job_args(data: &Path, job: &str, j: &sites::Job, owner: (u32, u32)) -> Ve
 
 /// A file a job left in /out, into the site's folder (not through a link, not hidden), as the
 /// node's account's; the mode of the file it replaces, else 0640 (as osada's other files).
-fn put_output(data: &Path, job: &str, w: &sites::JobWrite, owner: (u32, u32)) -> Result<u64, String> {
+/// Done with that account's rights (Round 66, asowner.rs).
+fn put_output(data: &Path, job: &str, w: &sites::JobWrite) -> Result<u64, String> {
     use std::os::unix::fs::PermissionsExt;
     let src = web(data).join(".jobs-out").join(job).join(&w.file);
     let m = std::fs::symlink_metadata(&src).map_err(|_| format!("it left no {}", w.file))?;
@@ -778,22 +824,14 @@ fn put_output(data: &Path, job: &str, w: &sites::JobWrite, owner: (u32, u32)) ->
     }
     // the site's folder, made (the node's account's) when it has none yet
     let site_dir = web(data).join(&w.site);
-    if std::fs::symlink_metadata(&site_dir).is_err() && std::fs::create_dir_all(&site_dir).is_ok() {
-        chown_to(&site_dir, owner);
+    if std::fs::symlink_metadata(&site_dir).is_err() {
+        let _ = std::fs::create_dir_all(&site_dir);
     }
     let root = std::fs::canonicalize(&site_dir).map_err(|e| format!("{}'s folder: {e}", w.site))?;
     let dest = root.join(w.path.trim_start_matches('/'));
     let parent = dest.parent().ok_or("no folder")?;
     if std::fs::symlink_metadata(parent).is_err() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        // folders made on the way are the node's account's too
-        let mut d = parent.to_path_buf();
-        while d.starts_with(&root) && d != root {
-            chown_to(&d, owner);
-            if !d.pop() {
-                break;
-            }
-        }
     }
     if !std::fs::canonicalize(parent).is_ok_and(|p| p.starts_with(&root)) {
         return Err(format!("{}:{} leads out of its folder", w.site, w.path));
@@ -804,8 +842,8 @@ fn put_output(data: &Path, job: &str, w: &sites::JobWrite, owner: (u32, u32)) ->
         Err(_) => 0o640,
     };
     let tmp = parent.join(format!(".{}.job-tmp", dest.file_name().and_then(|f| f.to_str()).unwrap_or("x")));
+    let _ = std::fs::remove_file(&tmp);
     let n = std::fs::copy(&src, &tmp).map_err(|e| format!("{}: {e}", w.file))?;
-    chown_to(&tmp, owner);
     let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
     std::fs::rename(&tmp, &dest).map_err(|e| format!("{}:{}: {e}", w.site, w.path))?;
     Ok(n)
@@ -815,7 +853,7 @@ fn put_output(data: &Path, job: &str, w: &sites::JobWrite, owner: (u32, u32)) ->
 /// stopped, a run started when its minute has come (or asked for: run now); status written.
 pub fn jobs_round(data: &Path, st: &mut JobState, egress: &mut crate::egress::Agent) {
     let dir = web(data);
-    let want: BTreeMap<String, sites::Job> = read_json(&dir.join("jobs.json"));
+    let mut want: BTreeMap<String, sites::Job> = read_json(data, &dir.join("jobs.json"));
     if want.is_empty() && st.last.is_empty() && st.started_minute.is_empty() {
         return;
     }
@@ -827,6 +865,10 @@ pub fn jobs_round(data: &Path, st: &mut JobState, egress: &mut crate::egress::Ag
         }
     };
     let owner = data_owner(data);
+    // checked again (Round 66), as the containers are: the file is the node's, which is not trusted
+    // with more than what node control allows
+    let refused: BTreeMap<String, String> = want.iter().filter_map(|(job, j)| acceptable_job(job, j).err().map(|why| (job.clone(), why))).collect();
+    want.retain(|job, _| !refused.contains_key(job));
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let minute = now - now.rem_euclid(60);
     // gone from node control: its run stopped
@@ -838,16 +880,16 @@ pub fn jobs_round(data: &Path, st: &mut JobState, egress: &mut crate::egress::Ag
     }
     have.retain(|j, _| want.contains_key(j));
     st.last.retain(|j, _| want.contains_key(j));
+    for (job, why) in &refused {
+        eprintln!("web-agent: job {job:?}: not run: {why}");
+    }
     st.started_minute.retain(|j, _| want.contains_key(j));
     // run now, from the portal
     let mut asked = Vec::new();
-    for a in std::fs::read_dir(dir.join("actions")).map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>()).unwrap_or_default() {
-        if a.extension().is_none_or(|x| x != "json") {
-            continue;
-        }
-        let v: Value = read_json(&a);
+    for a in action_files(data) {
+        let v: Value = read_json(data, &a);
         if v["action"] == "run" {
-            let _ = std::fs::remove_file(&a);
+            let _ = crate::asowner::remove(data, &a);
             if let Some(job) = v["site"].as_str().filter(|j| want.contains_key(*j)) {
                 asked.push(job.to_string());
             }
@@ -877,7 +919,7 @@ pub fn jobs_round(data: &Path, st: &mut JobState, egress: &mut crate::egress::Ag
             let mut problems = Vec::new();
             if h.exit == 0 {
                 for w in &j.writes {
-                    match put_output(data, job, w, owner) {
+                    match crate::asowner::run(data, || put_output(data, job, w)).unwrap_or_else(|e| Err(e.to_string())) {
                         Ok(n) => written.push(json!({ "site": w.site, "path": w.path, "bytes": n })),
                         Err(why) => problems.push(why),
                     }
@@ -893,14 +935,26 @@ pub fn jobs_round(data: &Path, st: &mut JobState, egress: &mut crate::egress::Ag
         if due || asked.contains(job) {
             let jd = dir.join(job);
             let out = dir.join(".jobs-out").join(job);
-            let _ = std::fs::create_dir_all(&jd);
-            let _ = std::fs::remove_dir_all(&out);
-            let _ = std::fs::create_dir_all(&out);
-            for d in [dir.join(".jobs-out"), out.clone(), jd.clone()] {
-                // its own folder stays as the node made it; out and the folder are the node's account's
-                if std::fs::symlink_metadata(&d).is_ok_and(|m| m.is_dir()) {
-                    chown_to(&d, owner);
+            // the node's account's, all of them (made with its rights, Round 66), and folders, not links
+            let made = crate::asowner::run(data, || {
+                std::fs::create_dir_all(&jd)?;
+                if std::fs::symlink_metadata(&out).is_ok() {
+                    std::fs::remove_dir_all(&out)?;
                 }
+                std::fs::create_dir_all(&out)?;
+                for d in [&dir, &dir.join(".jobs-out"), &out, &jd] {
+                    if !std::fs::symlink_metadata(d)?.is_dir() {
+                        return Err(std::io::Error::other(format!("{} is not a folder", d.display())));
+                    }
+                }
+                Ok(())
+            })
+            .and_then(|r| r);
+            if let Err(e) = made {
+                eprintln!("web-agent: job {job}: its folders: {e}");
+                st.last.insert(job.clone(), json!({ "at": now, "result": format!("not started: its folders: {e}") }));
+                st.started_minute.insert(job.clone(), minute);
+                continue;
             }
             st.started_minute.insert(job.clone(), minute);
             let args = job_args(data, job, j, owner);
@@ -985,6 +1039,29 @@ mod tests {
         assert!(spawn_capture("no-such-program-here", &[]).is_err());
     }
 
+    /// Round 66: jobs.json is the node's; the agent looks again before it runs anything of it.
+    #[test]
+    fn jobs_checked_again() {
+        let good = json!({ "image": "docker.io/library/python:3", "command": ["python3", "x.py"], "schedule": "0 6 * * *", "writes": [{ "file": "a.html", "site": "morning", "path": "/index.html" }] });
+        let job = |v: &Value| serde_json::from_value::<sites::Job>(v.clone()).unwrap();
+        assert_eq!(acceptable_job("fetch", &job(&good)), Ok(()));
+        for name in ["../../../etc", "a/b", "", "actions", "-v", "A"] {
+            assert!(acceptable_job(name, &job(&good)).is_err(), "{name:?}");
+        }
+        let with = |k: &str, x: Value| {
+            let mut v = good.clone();
+            v[k] = x;
+            job(&v)
+        };
+        assert!(acceptable_job("fetch", &with("image", json!("--privileged"))).is_err());
+        assert!(acceptable_job("fetch", &with("image", json!("x -v /:/h"))).is_err());
+        assert!(acceptable_job("fetch", &with("hosts", json!({ "a.example.org:1.2.3.4 --privileged": "1.2.3.4" }))).is_err());
+        assert!(acceptable_job("fetch", &with("env", json!({ "A=B --x": "1" }))).is_err());
+        for (site, path, file) in [("../x", "/a", "a"), ("actions", "/a.json", "a"), ("morning", "/../../a", "a"), ("morning", "/a", "../a")] {
+            assert!(acceptable_job("fetch", &with("writes", json!([{ "file": file, "site": site, "path": path }]))).is_err(), "{site} {path} {file}");
+        }
+    }
+
     #[test]
     fn podman_arguments() {
         let a = run_args("searx", &searx(), 18100);
@@ -1050,6 +1127,11 @@ mod tests {
         assert!(binds_ok(&d.join("node"), &bad).is_err(), "a symlink out of users/");
         bad.binds[0].host = d.join("users").display().to_string();
         assert!(binds_ok(&d.join("node"), &bad).is_err(), "all of users/");
+        let at = |h: &str, write| Bind { host: h.into(), to: "/x".into(), write };
+        let w = vec![("a".to_string(), PathBuf::from("/o/users/anna/Music"))];
+        assert!(not_inside(&w, vec![at("/o/users/anna/Music", true)]).is_ok());
+        assert!(not_inside(&w, vec![at("/o/users/anna", false)]).is_ok());
+        assert!(not_inside(&w, vec![at("/o/users/anna/Music/x", false)]).is_err(), "in a folder a container writes to");
         let mut bad = r.clone();
         bad.binds[0].write = true;
         assert!(binds_ok(&d.join("node"), &bad).is_err(), "written where node control says read");
@@ -1107,10 +1189,10 @@ mod tests {
         let w: BTreeMap<String, Run> = [("searx".to_string(), Run { c: searx(), binds: vec![], blocked: None })].into();
         assert!(write_wanted(&d, &w).unwrap());
         assert!(!write_wanted(&d, &w).unwrap(), "unchanged: not written");
-        let back: BTreeMap<String, Run> = read_json(&d.join("web/containers.json"));
+        let back: BTreeMap<String, Run> = read_json(&d, &d.join("web/containers.json"));
         assert_eq!(back, w);
         // as the agent before Round 18 wrote it: a container alone
-        let old: BTreeMap<String, Container> = read_json(&d.join("web/containers.json"));
+        let old: BTreeMap<String, Container> = read_json(&d, &d.join("web/containers.json"));
         assert_eq!(old["searx"], searx());
         request(&d, "searx", "upgrade").unwrap();
         assert!(request(&d, "searx", "rm -rf").is_err());

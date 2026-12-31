@@ -184,7 +184,7 @@ async fn sync(t: &dyn Backend, items: &[Item], dirs: &[String], manifest: &mut M
         }
     }
     for (n, i) in changed.iter().enumerate() {
-        let f = match tokio::fs::File::open(&i.src).await {
+        let f = match i.open().map(tokio::fs::File::from_std) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("{}: {e}", i.remote)),

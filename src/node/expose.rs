@@ -107,7 +107,7 @@ impl Node {
 
     /// admin → nodes → a node's card: check now.
     pub async fn exposure_now(self: &Arc<Self>, actor: &Actor, node: &str) -> Result<Value, String> {
-        if !self.may(&actor.user, Perm::ClusterManage, crate::cluster::ROOT_OU) {
+        if !self.actor_perms(actor, crate::cluster::ROOT_OU).contains(&Perm::ClusterManage) {
             return Err("you cannot manage the nodes".into());
         }
         let id = self.cluster_state().placement.resolve_node(node).ok_or_else(|| format!("no node {node}"))?;

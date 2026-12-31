@@ -159,9 +159,22 @@ pub fn refresh() {
 
     heading(&b, "osada's office");
     b.append(&note(
-        "Office files open in osada's office in your browser, with everyone in them at once. The system's default browser, unless a browser's command is given here (Firefox, Chromium, Chrome, Edge… not GNOME Web or other WebKit browsers: osada's office does not run in them).",
+        "Office files open in osada's office, with everyone in them at once: .docx, .xlsx and .pptx in its apps on this computer, where they are installed (the package osada-craft); everything else, and all of them without the apps, in your browser. The system's default browser, unless a browser's command is given here (Firefox, Chromium, Chrome, Edge… not GNOME Web or other WebKit browsers: osada's office does not run in them).",
         "",
     ));
+    let pins = crate::craft::pins();
+    let now = match (pins.is_empty(), c.craft_pin.as_str()) {
+        (true, _) => "Its apps are not on this computer.".to_string(),
+        (_, "") => format!("Its apps on this computer: version {}.", pins.join(", ")),
+        (_, p) if pins.iter().any(|x| x == p) => format!("Its apps on this computer: version {p}, as osada's."),
+        (_, p) => format!("Its apps on this computer: version {}; osada's is {p}: update osada-craft. Until then they open in the browser.", pins.join(", ")),
+    };
+    b.append(&note(&now, "office-apps"));
+    if !pins.is_empty() {
+        b.append(&switch_row("In its apps on this computer", "office-in-apps", c.office_in != "browser", |on| {
+            state::change(|c| c.office_in = if on { "" } else { "browser" }.into());
+        }));
+    }
     if c.browser.is_empty() && apps::default_is_webkit() {
         b.append(&note("The default browser here is a WebKit browser: osada's office does not run in it. Name another one below (firefox, chromium…).", "browser-warn"));
     }
@@ -185,6 +198,7 @@ pub fn refresh() {
     for (ext, ch) in &c.types {
         let what = match ch.how.as_str() {
             "office" | "osada" => "osada's office".to_string(),
+            "browser" => "osada's office in the browser".into(),
             "system" => "the system's program".into(),
             "ask" => "ask each time".into(),
             _ => ch.app_name.clone(),
@@ -292,6 +306,7 @@ async fn pair(server: String, user: String, pw: String, is_dav: bool, status: gt
                 c.pw_in_file = in_file;
             });
             state::reset_remote();
+            crate::craft::signed_in();
             state::changed();
             refresh();
             files::load_places();
@@ -314,7 +329,8 @@ async fn unpair(status: gtk::Label) {
     else {
         return;
     };
-    if !opened::finish_all().await {
+    let office = crate::craft::close_all().await;
+    if !opened::finish_all().await || !office {
         status.set_text("Some open files are not saved to osada yet: not signed out.");
         return;
     }
@@ -334,6 +350,7 @@ async fn unpair(status: gtk::Label) {
         c.files_mount = false;
     });
     state::reset_remote();
+    crate::craft::signed_in();
     state::changed();
     refresh();
 }

@@ -1,7 +1,7 @@
 //! The open files: osada's files open in programs here, how each is (saved, not saved yet, a copy
 //! after someone else took it), and "done" for a program that cannot be watched.
 use crate::opened::{self, Item};
-use crate::state;
+use crate::{dialogs, state};
 use gtk::glib;
 use gtk::prelude::*;
 use std::cell::RefCell;
@@ -70,11 +70,34 @@ fn button(label: &str, name: &str, tip: &str, f: impl Fn() + 'static) -> gtk::Bu
     b
 }
 
+/// a row: the file and how it is
+fn line(name: &str, state: &str) -> (gtk::Box, gtk::Label) {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.set_margin_top(8);
+    row.set_margin_bottom(8);
+    row.set_margin_start(10);
+    row.set_margin_end(10);
+    let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    text.set_hexpand(true);
+    let n = gtk::Label::new(Some(name));
+    n.set_xalign(0.0);
+    n.add_css_class("heading");
+    let d = gtk::Label::new(Some(state));
+    d.set_xalign(0.0);
+    d.set_wrap(true);
+    d.add_css_class("dim-label");
+    text.append(&n);
+    text.append(&d);
+    row.append(&text);
+    (row, d)
+}
+
 pub fn refresh() {
     let Some((_, list)) = WIN.with(|x| x.borrow().clone()) else { return };
     list.remove_all();
     let items = opened::snapshot();
-    if items.is_empty() {
+    let office = crate::craft::snapshot();
+    if items.is_empty() && office.is_empty() {
         let l = gtk::Label::new(Some("Nothing of osada's is open in a program here."));
         l.add_css_class("dim-label");
         l.set_margin_top(20);
@@ -82,25 +105,34 @@ pub fn refresh() {
         list.append(&l);
         return;
     }
-    for it in items {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        row.set_margin_top(8);
-        row.set_margin_bottom(8);
-        row.set_margin_start(10);
-        row.set_margin_end(10);
-        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        text.set_hexpand(true);
-        let n = gtk::Label::new(Some(&it.name));
-        n.set_xalign(0.0);
-        n.add_css_class("heading");
-        let d = gtk::Label::new(Some(&describe(&it)));
-        d.set_xalign(0.0);
-        d.set_wrap(true);
-        d.add_css_class("dim-label");
+    for it in office {
+        let (row, d) = line(&it.name, &it.state);
         d.set_widget_name(&format!("state-{}", it.id));
-        text.append(&n);
-        text.append(&d);
-        row.append(&text);
+        let id = it.id.clone();
+        if it.running {
+            row.append(&button("Show", &format!("show-{}", it.id), "its window", move || crate::craft::front(&id)));
+            let id = it.id.clone();
+            row.append(&button("Close", &format!("close-{}", it.id), "its window closes; osada has everything first", move || crate::craft::close(&id)));
+        } else {
+            let (forget, name) = (it.id.clone(), it.name.clone());
+            row.append(&button("Forget…", &format!("forget-{}", it.id), "what is kept here and not in osada goes", move || {
+                let (id, name) = (forget.clone(), name.clone());
+                glib::spawn_future_local(async move {
+                    let q = dialogs::ask(&format!("Forget what is kept of {name}?"), "osada does not have these changes: they are gone then. The file in osada stays as it is.", &["Forget", "Cancel"]).await;
+                    if q == Some(0) {
+                        crate::craft::forget(&id);
+                    }
+                });
+            }));
+            let b = button("Open", &format!("open-{}", it.id), "in its app: osada gets the changes when there is a connection", move || crate::craft::again(&id));
+            b.add_css_class("suggested-action");
+            row.append(&b);
+        }
+        list.append(&row);
+    }
+    for it in items {
+        let (row, d) = line(&it.name, &describe(&it));
+        d.set_widget_name(&format!("state-{}", it.id));
         let id = it.id.clone();
         row.append(&button("Show", &format!("show-{}", it.id), "the folder of the copy here", move || opened::show(&id)));
         let id = it.id.clone();

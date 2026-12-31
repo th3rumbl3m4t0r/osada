@@ -9,5 +9,7 @@
 - Files up to **5 MB** are kept with the room, for its people only. A bigger file goes into your
   files, into `Chat/<room>`, shared read only with the room's people; the message says where it is.
 
+On a phone you see the rooms or one room at a time; the arrow in a room's title goes back to the rooms.
+
 A room is kept by every node with the role `store`, so chat goes on while one of them is away.
 Admin → chat shows the nodes that keep it.

@@ -1,4 +1,5 @@
-//! Opening one of osada's files: in osada's office (the browser, with everyone in it at once), or
+//! Opening one of osada's files: in osada's office (its app on this computer, craft.rs, or the
+//! browser: with everyone in it at once), or
 //! in a program of this computer (locked, a copy here, saves going up: opened.rs), read only, or as
 //! a copy of its own when someone else has it.
 use crate::config::Choice;
@@ -84,13 +85,24 @@ pub async fn ask_how(r: &Req) -> Option<Choice> {
 
 pub async fn open_as(r: Req, how: Choice) -> Result<(), String> {
     match how.how.as_str() {
-        "office" | "osada" => {
-            let what = apps::open_url(&state::cfg().browser, &page_url(&r, r.ro))?;
-            eprintln!("osada desktop: {} in {what}", r.name);
-            Ok(())
-        }
+        "office" | "osada" => office(&r, state::cfg().office_in == "browser").await,
+        "browser" => office(&r, true).await,
         _ => in_program(r, how, 0).await,
     }
+}
+
+/// osada's office: the app on this computer that goes with osada's version, else the browser
+async fn office(r: &Req, browser: bool) -> Result<(), String> {
+    if !browser {
+        match crate::craft::native(&r.name).await {
+            Ok(Some(exe)) => return crate::craft::open(r, exe).await,
+            Ok(None) => {}
+            Err(e) => state::notify(&e),
+        }
+    }
+    let what = apps::open_url(&state::cfg().browser, &page_url(r, r.ro))?;
+    eprintln!("osada desktop: {} in {what}", r.name);
+    Ok(())
 }
 
 async fn who(loc: &str, path: &str) -> Result<Who, String> {
@@ -149,10 +161,7 @@ async fn in_program(mut r: Req, how: Choice, mut round: u32) -> Result<(), Strin
             let b = dialogs::ask(&format!("{} is open", w.name), &body, &buttons).await.map(|i| buttons[i]).unwrap_or("Cancel");
             match b {
                 "Cancel" => return Ok(()),
-                "Join them in osada" => {
-                    apps::open_url(&c.browser, &page_url(&r, false))?;
-                    return Ok(());
-                }
+                "Join them in osada" => return office(&Req { ro: false, ..r }, c.office_in == "browser").await,
                 "Open a copy" => {
                     let (loc, path, name) = copy_of(&r, &w).await?;
                     r = Req { loc, path, name, ro: false };

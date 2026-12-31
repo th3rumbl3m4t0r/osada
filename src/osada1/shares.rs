@@ -20,6 +20,25 @@ use crate::osada1::{
     App,
 };
 
+/// Whether anybody but its owner may change the file (rooms.rs: then it is edited online, or
+/// checked out): shared for writing with a person or with everyone, itself or a folder it is in.
+pub fn anyone(app: &App, t: &Target) -> Res<bool> {
+    let p = t.path.to_string();
+    let under = "(path = ?3 OR substr(?3, 1, length(path) + 1) = rtrim(path, '/') || '/' OR path IN ('', '/'))";
+    app.db.with(|c| {
+        let mut any = false;
+        for table in ["shares", "everyone_shares"] {
+            let own = if table == "shares" { "" } else { "group_id IS NULL AND " };
+            any |= c.query_row(
+                &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE {own}can_write = 1 AND owner_id = ?1 AND IFNULL(mount_id, 0) = ?2 AND {under})"),
+                params![t.owner, t.mount.unwrap_or(0), p],
+                |r| r.get::<_, bool>(0),
+            )?;
+        }
+        Ok(any)
+    })
+}
+
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/api/shares", get(all_shares).post(create_share))

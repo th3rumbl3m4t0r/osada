@@ -529,7 +529,8 @@ fn unescape_into(s: &str, out: &mut String) {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let Some(j) = rest[..rest.len().min(12)].find(';') else {
+        // (by bytes: the twelfth may be in the middle of a letter; Round 66)
+        let Some(j) = rest.bytes().take(12).position(|b| b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -949,7 +950,7 @@ fn places(app: &App, user: &User) -> Res<Vec<Place>> {
              WHERE s.recipient_id = ?1 AND o.disabled = 0 AND s.mount_id IS NULL",
         )?;
         let a = st.query_map([user.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut st = c.prepare("SELECT s.id, s.group_id, IFNULL(u.username, ''), s.path FROM group_shares s LEFT JOIN users u ON u.id = s.by_id WHERE s.recipient_id = ?1")?;
+        let mut st = c.prepare("SELECT s.id, s.group_id, IFNULL(u.username, ''), s.path FROM group_shares s LEFT JOIN users u ON u.id = s.by_id WHERE s.recipient_id = ?1 AND IFNULL(u.disabled, 0) = 0")?;
         let b = st.query_map([user.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok((a, b))
     })?;

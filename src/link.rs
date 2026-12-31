@@ -44,6 +44,52 @@ use crate::{
 
 pub const ALPN: &[u8] = b"shelf-node/1";
 const MAX_FRAME: usize = 16 << 20;
+/// The first frame of a connection, from whoever it may be: a hello, or a join with its keys.
+const FIRST_FRAME: usize = 64 << 10;
+/// Connections whose other end is not known yet: in all, and of one network.
+const ASKING: usize = 256;
+const ASKING_EACH: usize = 16;
+
+static ASKERS: Mutex<(usize, BTreeMap<String, usize>)> = Mutex::new((0, BTreeMap::new()));
+
+/// A connection that has not said who it is yet, counted until it has or is over.
+struct Asking(Option<String>);
+
+impl Asking {
+    /// With how many there are now. Err: too many (true: in all, not of this address).
+    fn of(ip: std::net::IpAddr, routed: bool) -> Result<(Asking, usize), bool> {
+        // (through other nodes only nodes come)
+        if routed {
+            return Ok((Asking(None), 0));
+        }
+        let net = crate::limiter::net(ip.to_canonical());
+        let mut g = ASKERS.lock().unwrap_or_else(|e| e.into_inner());
+        let n = g.1.get(&net).copied().unwrap_or(0);
+        if n >= ASKING_EACH && !ip.is_loopback() {
+            return Err(false);
+        }
+        if g.0 >= ASKING {
+            return Err(true);
+        }
+        g.0 += 1;
+        g.1.insert(net.clone(), n + 1);
+        Ok((Asking(Some(net)), g.0))
+    }
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        let Some(net) = self.0.take() else { return };
+        let mut g = ASKERS.lock().unwrap_or_else(|e| e.into_inner());
+        g.0 = g.0.saturating_sub(1);
+        if let Some(n) = g.1.get_mut(&net) {
+            *n -= 1;
+            if *n == 0 {
+                g.1.remove(&net);
+            }
+        }
+    }
+}
 // a link that is gone is known within IDLE (a peer that stopped says so at once: close_and_wait)
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(15);
@@ -508,9 +554,27 @@ impl Link {
             tokio::spawn(async move {
                 let ep = if routed { link.overlay.clone() } else { link.endpoint.clone() };
                 while let Some(incoming) = ep.accept().await {
+                    // who has not said who it is yet: a few at a time, of one address and in all;
+                    // under a flood only those that show the address is theirs (Round 66)
+                    let from = incoming.remote_address().ip();
+                    let asking = match Asking::of(from, routed) {
+                        Err(true) if !incoming.remote_address_validated() => {
+                            let _ = incoming.retry();
+                            continue;
+                        }
+                        Err(_) => {
+                            incoming.refuse();
+                            continue;
+                        }
+                        Ok((_, n)) if n > ASKING / 4 && !routed && !incoming.remote_address_validated() => {
+                            let _ = incoming.retry();
+                            continue;
+                        }
+                        Ok((a, _)) => a,
+                    };
                     let link = link.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = link.clone().accepted(incoming, routed).await {
+                        if let Err(e) = link.clone().accepted(incoming, routed, asking).await {
                             eprintln!("{}: refused a {}link: {e}", link.me, if routed { "routed " } else { "" });
                         }
                     });
@@ -520,8 +584,8 @@ impl Link {
         self.router.spawn_announce();
     }
 
-    async fn accepted(self: Arc<Self>, incoming: quinn::Incoming, routed: bool) -> Result<(), LinkError> {
-        let conn = incoming.await.map_err(err)?;
+    async fn accepted(self: Arc<Self>, incoming: quinn::Incoming, routed: bool, asking: Asking) -> Result<(), LinkError> {
+        let conn = tokio::time::timeout(IDLE, incoming).await.map_err(|_| LinkError("no handshake in time".into()))?.map_err(err)?;
         let refuse = |why: String| {
             conn.close(REFUSED.into(), why.as_bytes());
             LinkError(why)
@@ -530,7 +594,11 @@ impl Link {
             .await
             .map_err(|_| refuse("nothing said".into()))?
             .map_err(err)?;
-        let first = read_frame(&mut recv).await.map_err(|e| refuse(e.0))?;
+        // whoever it is says it in a few words, soon
+        let first = tokio::time::timeout(IDLE, read_frame_of(&mut recv, FIRST_FRAME))
+            .await
+            .map_err(|_| refuse("not said in time".into()))?
+            .map_err(|e| refuse(e.0))?;
         let node = match (peer_cert(&conn), first) {
             (Some(cert), Frame::Hello { node, .. }) => {
                 if let Err(e) = names(&cert, &node) {
@@ -564,6 +632,7 @@ impl Link {
         write_frame(&mut send, &Frame::Hello { node: self.me.0.clone(), version: crate::VERSION.into() }).await?;
         send.finish().map_err(err)?;
         let peer = NodeId(node);
+        drop(asking);
         if self.register(peer.clone(), conn.clone(), peer.clone(), routed) {
             self.after_hello(&peer, &conn, routed, false, false);
             self.serve(peer, conn, routed).await;
@@ -1561,10 +1630,14 @@ async fn write_frame(send: &mut SendStream, frame: &Frame) -> Result<(), LinkErr
 }
 
 async fn read_frame(recv: &mut RecvStream) -> Result<Frame, LinkError> {
+    read_frame_of(recv, MAX_FRAME).await
+}
+
+async fn read_frame_of(recv: &mut RecvStream, most: usize) -> Result<Frame, LinkError> {
     let mut len = [0u8; 4];
     recv.read_exact(&mut len).await.map_err(err)?;
     let len = u32::from_be_bytes(len) as usize;
-    if len > MAX_FRAME {
+    if len > most {
         return Err(LinkError(format!("a frame of {len} bytes")));
     }
     let mut body = vec![0u8; len];

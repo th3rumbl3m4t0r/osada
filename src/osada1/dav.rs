@@ -142,6 +142,11 @@ fn signed_in(app: &App, h: &HeaderMap, remote: Option<IpAddr>) -> Result<User, R
     Ok(user)
 }
 
+/// The person of a request with Basic credentials (auth.rs: the office of the desktop program).
+pub fn person(app: &App, h: &HeaderMap, remote: Option<IpAddr>) -> Option<User> {
+    signed_in(app, h, remote).ok()
+}
+
 fn plain(status: StatusCode, msg: &str) -> Response {
     (status, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], format!("{msg}\n")).into_response()
 }
@@ -207,7 +212,7 @@ fn places(app: &App, user: &User) -> Res<Places> {
             let (id, p) = r?;
             out.push((seg_name(p.rsplit('/').next().unwrap_or("shared")), format!("s{id}")));
         }
-        let mut st = c.prepare("SELECT id, path FROM group_shares WHERE recipient_id = ?1 ORDER BY created")?;
+        let mut st = c.prepare("SELECT s.id, s.path FROM group_shares s WHERE s.recipient_id = ?1 AND (s.by_id IS NULL OR s.by_id NOT IN (SELECT id FROM users WHERE disabled = 1)) ORDER BY s.created")?;
         for r in st.query_map([user.id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
             let (id, p) = r?;
             out.push((seg_name(p.rsplit('/').next().unwrap_or("shared")), format!("s-{id}")));
@@ -434,6 +439,10 @@ fn want_of(body: &str) -> Res<Want> {
             return Ok(Want::Names);
         }
         if k.is("DAV:", "prop") {
+            // each comes back for each file in the folder
+            if k.kids.len() > 200 || k.kids.iter().map(|p| p.ns.len() + p.name.len()).sum::<usize>() > 8192 {
+                return Err(AppError::new(StatusCode::PAYLOAD_TOO_LARGE, "too many properties asked for at once"));
+            }
             return Ok(Want::Props(k.kids.iter().map(|p| (p.ns.clone(), p.name.clone())).collect()));
         }
     }
@@ -913,6 +922,10 @@ async fn copy_move(app: &Arc<App>, user: &User, at: &At, h: &HeaderMap, moving: 
     if same && (d.t.path == s.t.path || d.t.path.starts_with(&s.t.path)) {
         return Err(AppError::new(StatusCode::FORBIDDEN, "not onto itself or into itself"));
     }
+    // (its folder taken away first, it would be gone before it is moved; Round 66)
+    if same && s.t.path.starts_with(&d.t.path) {
+        return Err(AppError::new(StatusCode::FORBIDDEN, "not over the folder it is in"));
+    }
     let overwrite = !matches!(header_str(h, "overwrite"), Some("F" | "f"));
     let deep = !matches!(depth(h), Some("0")) || moving;
     let toks = tokens(h);
@@ -1108,7 +1121,7 @@ async fn desktop_me(State(app): State<Arc<App>>, req: Request) -> Response {
     let shared: Vec<Value> = pl.shared.iter().map(|(n, l)| json!({ "name": n, "loc": l, "href": format!("{ROOT}/{}/{}", enc(&shared_name), enc(n)) })).collect();
     // Round 59: the look the account chose in osada (the app paints itself the same)
     let look = crate::osada1::users::look_of(&app, &user);
-    Json(json!({ "user": user.username, "version": env!("CARGO_PKG_VERSION"), "dav": format!("{ROOT}/"), "places": top, "shared_folder": shared_name, "shared": shared, "look": look })).into_response()
+    Json(json!({ "user": user.username, "version": env!("CARGO_PKG_VERSION"), "dav": format!("{ROOT}/"), "places": top, "shared_folder": shared_name, "shared": shared, "look": look, "craft": crate::osada1::craft::about() })).into_response()
 }
 
 /// A file's details for the desktop app before it opens it: who has it (`lock`) and who has it
@@ -1230,7 +1243,12 @@ pub mod xml {
         while let Some(i) = rest.find('&') {
             o.push_str(&rest[..i]);
             rest = &rest[i..];
-            let Some(j) = rest.find(';') else { break };
+            // an entity is short: looking for the end of each & further on takes its square (Round 66)
+            let Some(j) = rest.bytes().take(12).position(|b| b == b';') else {
+                o.push('&');
+                rest = &rest[1..];
+                continue;
+            };
             let ent = &rest[1..j];
             let c = match ent {
                 "lt" => Some('<'),
@@ -1296,6 +1314,8 @@ pub mod xml {
         let mut scope: HashMap<String, String> = HashMap::new();
         let mut root: Option<El> = None;
         let mut i = 0;
+        // no request is near these: each element keeps the names it sees
+        let (mut els, mut names) = (0u32, 0u32);
         while i < s.len() {
             let r = &s[i..];
             if r.starts_with('<') {
@@ -1334,6 +1354,7 @@ pub mod xml {
                 let closed = inner.ends_with('/');
                 let inner = inner.trim_end_matches('/');
                 let (qn, rest) = inner.split_once(|c: char| c.is_whitespace()).unwrap_or((inner, ""));
+                els += 1;
                 let saved = scope.clone();
                 for (k, v) in attrs(rest) {
                     if k == "xmlns" {
@@ -1341,6 +1362,12 @@ pub mod xml {
                     } else if let Some(p) = k.strip_prefix("xmlns:") {
                         scope.insert(p.to_string(), v);
                     }
+                }
+                if scope.len() != saved.len() {
+                    names += 1;
+                }
+                if els > 2000 || names > 200 || scope.len() > 40 {
+                    return None;
                 }
                 let (prefix, local) = qn.split_once(':').unwrap_or(("", qn));
                 let el = El { ns: scope.get(prefix).cloned().unwrap_or_default(), name: local.to_string(), ..Default::default() };
@@ -1392,6 +1419,14 @@ mod tests {
         assert!(xml::parse(r#"<!DOCTYPE x [<!ENTITY a "b">]><x>&a;</x>"#).is_none());
         assert!(xml::parse("<a><b></a></b>").is_none());
         assert!(xml::parse("<a>").is_none());
+        // a megabyte made to take long (Round 66)
+        let t = std::time::Instant::now();
+        assert!(xml::parse(&format!("<a>{}</a>", "&".repeat(1 << 20))).is_some());
+        let many: String = (0..5000).map(|i| format!("<b xmlns:n{i}='u'>")).collect();
+        assert!(xml::parse(&many).is_none());
+        assert!(xml::parse(&format!("<a>{}</a>", "<b/>".repeat(200_000))).is_none());
+        assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+        assert_eq!(xml::parse("<a>& \u{159}\u{159}\u{159}\u{159}\u{159}\u{159}\u{159};</a>").unwrap().text, "& \u{159}\u{159}\u{159}\u{159}\u{159}\u{159}\u{159};");
         assert_eq!(xml::parse("<a>&#x41;&#66;&lt;&bogus;</a>").unwrap().text, "AB<&bogus;");
     }
 
